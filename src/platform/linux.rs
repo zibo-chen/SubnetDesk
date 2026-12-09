@@ -39,11 +39,16 @@ use wallpaper;
 pub const PA_SAMPLE_RATE: u32 = 48000;
 static mut UNMODIFIED: bool = true;
 
-#[derive(Clone, Debug)]
-struct ActiveUserLookupCache {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ActiveUserLookupCache {
+    session_id: String,
     uid: String,
     username: String,
+    wayland_greeter: bool,
 }
+
+pub(crate) type ActiveSeatWatch =
+    hbb_common::tokio::sync::watch::Receiver<Option<ActiveUserLookupCache>>;
 
 const INVALID_TERM_VALUES: [&str; 3] = ["", "unknown", "dumb"];
 const SHELL_PROCESSES: [&str; 4] = ["bash", "zsh", "fish", "sh"];
@@ -95,8 +100,9 @@ lazy_static::lazy_static! {
             }
         }
     };
-    static ref ACTIVE_USER_LOOKUP_CACHE: std::sync::Mutex<Option<ActiveUserLookupCache>> =
-        std::sync::Mutex::new(None);
+    static ref ACTIVE_USER_LOOKUP_CACHE: hbb_common::tokio::sync::watch::Sender<
+        Option<ActiveUserLookupCache>,
+    > = hbb_common::tokio::sync::watch::channel(None).0;
     static ref GNOME_MONITOR_LAYOUT_MODE_CACHE: std::sync::Mutex<
         Option<(Instant, Option<GnomeMonitorLayoutMode>)>,
     > = Default::default();
@@ -269,23 +275,45 @@ mod gnome_monitor_layout_tests {
 
 #[inline]
 fn update_active_user_lookup_cache(desktop: &Desktop) {
-    if let Ok(mut cache) = ACTIVE_USER_LOOKUP_CACHE.lock() {
-        if desktop.uid.is_empty() || desktop.username.is_empty() {
-            *cache = None;
-        } else {
-            *cache = Some(ActiveUserLookupCache {
-                uid: desktop.uid.clone(),
-                username: desktop.username.clone(),
-            });
+    let active = (!desktop.uid.is_empty() && !desktop.username.is_empty())
+        .then(|| ActiveUserLookupCache {
+            session_id: desktop.sid.clone(),
+            uid: desktop.uid.clone(),
+            username: desktop.username.clone(),
+            wayland_greeter: desktop.wayland_greeter,
+        });
+    ACTIVE_USER_LOOKUP_CACHE.send_if_modified(|cache| {
+        if *cache == active {
+            return false;
         }
-    }
+        *cache = active;
+        true
+    });
 }
 
 #[inline]
 fn get_active_user_id_name_from_cache() -> Option<(String, String)> {
-    let cache = ACTIVE_USER_LOOKUP_CACHE.lock().ok()?;
+    let cache = ACTIVE_USER_LOOKUP_CACHE.borrow();
     let entry = cache.as_ref()?;
     Some((entry.uid.clone(), entry.username.clone()))
+}
+
+pub(crate) fn watch_active_seat(uid: u32) -> Option<ActiveSeatWatch> {
+    watch_active_session(uid, false)
+}
+
+pub(crate) fn watch_wayland_greeter(uid: u32) -> Option<ActiveSeatWatch> {
+    watch_active_session(uid, true)
+}
+
+fn watch_active_session(uid: u32, greeter_only: bool) -> Option<ActiveSeatWatch> {
+    let active = ACTIVE_USER_LOOKUP_CACHE.subscribe();
+    let matches = active.borrow().as_ref().is_some_and(|seat| {
+        !seat.session_id.is_empty()
+            && seat.uid.parse::<u32>() == Ok(uid)
+            && (!greeter_only || seat.wayland_greeter)
+    });
+    matches.then_some(active)
 }
 
 thread_local! {
@@ -686,8 +714,9 @@ pub fn get_cursor_data(hcursor: u64) -> ResultType<CursorData> {
     }
 }
 
-fn start_uinput_service() {
+pub(crate) fn start_uinput_service(greeter_only: bool) {
     use crate::server::uinput::service;
+    service::set_greeter_only(greeter_only);
     std::thread::spawn(|| {
         service::start_service_control();
     });
@@ -1089,11 +1118,162 @@ fn force_stop_server() {
     sleep_millis(super::SERVICE_INTERVAL);
 }
 
+#[cfg(feature = "drm")]
+const DRM_LOGIND: &str = "org.freedesktop.login1";
+#[cfg(feature = "drm")]
+const DRM_SEAT: &str = "/org/freedesktop/login1/seat/seat0";
+#[cfg(feature = "drm")]
+const DRM_SEAT_IFACE: &str = "org.freedesktop.login1.Seat";
+#[cfg(feature = "drm")]
+const DRM_SESSION_IFACE: &str = "org.freedesktop.login1.Session";
+#[cfg(feature = "drm")]
+const DRM_SEAT_TIMEOUT: Duration = Duration::from_millis(500);
+
+#[cfg(feature = "drm")]
+fn drm_active_seat(bus: &dbus::blocking::Connection) -> ResultType<Desktop> {
+    use dbus::blocking::stdintf::org_freedesktop_dbus::Properties;
+    let seat = bus.with_proxy(DRM_LOGIND, DRM_SEAT, DRM_SEAT_TIMEOUT);
+    let (sid, path): (String, dbus::Path<'static>) = seat.get(DRM_SEAT_IFACE, "ActiveSession")?;
+    if sid.is_empty() {
+        return Ok(Desktop::default());
+    }
+    let session = bus.with_proxy(DRM_LOGIND, path.clone(), DRM_SEAT_TIMEOUT);
+    let (uid, _): (u32, dbus::Path<'static>) = session.get(DRM_SESSION_IFACE, "User")?;
+    let username = session.get(DRM_SESSION_IFACE, "Name")?;
+    let class: String = session.get(DRM_SESSION_IFACE, "Class")?;
+    let protocol: String = session.get(DRM_SESSION_IFACE, "Type")?;
+    let current: (String, dbus::Path<'static>) = seat.get(DRM_SEAT_IFACE, "ActiveSession")?;
+    if current.0 != sid || current.1 != path {
+        return Ok(Desktop::default());
+    }
+    Ok(Desktop {
+        sid,
+        uid: uid.to_string(),
+        username,
+        wayland_greeter: class == "greeter" && protocol == DISPLAY_SERVER_WAYLAND,
+        protocol,
+        ..Default::default()
+    })
+}
+
+#[cfg(feature = "drm")]
+fn watch_drm_seat(bus: &dbus::blocking::Connection, on_change: fn()) -> ResultType<()> {
+    use dbus::blocking::stdintf::org_freedesktop_dbus::PropertiesPropertiesChanged;
+    let signals =
+        dbus::message::MatchRule::new_signal("org.freedesktop.DBus.Properties", "PropertiesChanged")
+            .with_sender(DRM_LOGIND)
+            .with_path(DRM_SEAT);
+    bus.add_match(signals, move |change: PropertiesPropertiesChanged, _, _| {
+        if change.interface_name == DRM_SEAT_IFACE
+            && (change.changed_properties.contains_key("ActiveSession")
+                || change.invalidated_properties.iter().any(|name| name == "ActiveSession"))
+        {
+            on_change();
+        }
+        true
+    })?;
+    Ok(())
+}
+
+#[cfg(feature = "drm")]
+fn track_drm_seat() -> ResultType<()> {
+    let bus = dbus::blocking::Connection::new_system()?;
+    watch_drm_seat(&bus, || update_active_user_lookup_cache(&Desktop::default()))?;
+    loop {
+        update_active_user_lookup_cache(&drm_active_seat(&bus)?);
+        bus.process(DRM_SEAT_TIMEOUT)?;
+    }
+}
+
+#[cfg(feature = "drm")]
+pub(crate) fn run_wayland_drm_service() -> ResultType<()> {
+    if !is_root() {
+        bail!("The Wayland DRM service must run as root");
+    }
+    std::thread::Builder::new()
+        .name("drm-seat".into())
+        .spawn(|| loop {
+            if let Err(err) = track_drm_seat() {
+                update_active_user_lookup_cache(&Desktop::default());
+                log::debug!("DRM active seat is unavailable: {err}");
+                sleep_millis(1000);
+            }
+        })?;
+
+    crate::ipc::start_drm(true)
+}
+
+#[cfg(all(feature = "drm", feature = "flutter"))]
+pub(crate) fn configure_wayland_greeter(username: &str) -> ResultType<()> {
+    use std::io::{BufRead, Read};
+
+    if is_root() || std::env::var_os("SUBNETDESK_DATA_DIR").is_none() {
+        bail!("Configure the greeter credentials as its non-root user with an explicit data directory");
+    }
+    let mut password = Vec::new();
+    std::io::stdin().lock().take(4096).read_until(b'\n', &mut password)?;
+    if password.len() == 4096 {
+        bail!("Greeter password exceeds the input limit");
+    }
+    if password.last() == Some(&b'\n') {
+        password.pop();
+        if password.last() == Some(&b'\r') {
+            password.pop();
+        }
+    }
+    Config::set_lan_credentials(username, &password)?;
+    Ok(())
+}
+
+#[cfg(all(feature = "drm", feature = "flutter"))]
+pub(crate) fn run_wayland_greeter_host() -> ResultType<()> {
+    if is_root() || std::env::var_os("SUBNETDESK_DATA_DIR").is_none() {
+        bail!("The greeter host requires a dedicated non-root profile");
+    }
+    // SAFETY: geteuid has no arguments and reads only the current credentials.
+    let uid = unsafe { hbb_common::libc::geteuid() }.to_string();
+    let bus = dbus::blocking::Connection::new_system()?;
+    let active = loop {
+        let active = drm_active_seat(&bus)?;
+        if active.wayland_greeter && active.uid == uid {
+            break active;
+        }
+        std::thread::sleep(DRM_SEAT_TIMEOUT);
+    };
+    if !Config::lan_credentials_configured() {
+        bail!("No LAN credentials are configured for the Wayland greeter");
+    }
+    if !crate::desktop_runtime::claim()? {
+        bail!("The Wayland greeter profile is already in use");
+    }
+    watch_drm_seat(&bus, || {
+        log::info!("The active Wayland seat changed; closing its greeter host");
+        std::process::exit(0);
+    })?;
+    crate::mark_wayland_greeter();
+    std::thread::Builder::new()
+        .name("greeter-seat".into())
+        .spawn(move || loop {
+            if !drm_active_seat(&bus).is_ok_and(|seat| {
+                seat.wayland_greeter && seat.sid == active.sid && seat.uid == uid
+            }) {
+                log::info!("The active Wayland greeter changed; closing its host");
+                std::process::exit(0);
+            }
+            if let Err(err) = bus.process(DRM_SEAT_TIMEOUT) {
+                log::warn!("Cannot track the active greeter: {err}");
+                std::process::exit(1);
+            }
+        })?;
+    crate::start_server(true, false);
+    Ok(())
+}
+
 pub fn start_os_service() {
     check_if_stop_service();
     stop_rustdesk_servers();
     stop_subprocess();
-    start_uinput_service();
+    start_uinput_service(false);
 
     std::thread::spawn(|| {
         allow_err!(crate::ipc::start(crate::POSTFIX_SERVICE));
@@ -1113,7 +1293,9 @@ pub fn start_os_service() {
     if let Err(err) = std::thread::Builder::new()
         .name("drm-producer".into())
         .spawn(|| {
-            crate::ipc::start_drm();
+            if let Err(err) = crate::ipc::start_drm(false) {
+                log::error!("DRM producer failed: {err:#}");
+            }
         })
     {
         log::warn!(
@@ -1139,8 +1321,7 @@ pub fn start_os_service() {
     let mut cm0 = false;
     let mut last_restart = Instant::now();
     while running.load(Ordering::SeqCst) {
-        desktop.refresh();
-        update_active_user_lookup_cache(&desktop);
+        desktop.refresh_with_seat_update(update_active_user_lookup_cache);
 
         // Duplicate logic here with should_start_server
         // Login wayland will try to start a headless --server.
@@ -1281,7 +1462,10 @@ pub fn get_active_userid_fresh() -> String {
 /// runtime thread and on a hot path (e.g. per-frame re-auth): a cache miss returns `None` for the
 /// caller to treat as "active session momentarily unknown" rather than stalling on a subprocess.
 pub fn get_active_userid_cached() -> Option<u32> {
-    get_active_user_id_name_from_cache().and_then(|(uid, _)| uid.parse::<u32>().ok())
+    ACTIVE_USER_LOOKUP_CACHE
+        .borrow()
+        .as_ref()
+        .and_then(|seat| seat.uid.parse().ok())
 }
 
 fn get_cm() -> bool {
@@ -1379,7 +1563,7 @@ pub fn get_env_var(k: &str) -> String {
     }
 }
 
-fn is_flatpak() -> bool {
+pub(crate) fn is_flatpak() -> bool {
     std::path::PathBuf::from("/.flatpak-info").exists()
 }
 
@@ -2054,6 +2238,7 @@ mod desktop {
         pub dbus: String,
         pub is_rustdesk_subprocess: bool,
         pub wl_display: String,
+        pub wayland_greeter: bool,
     }
 
     impl Desktop {
@@ -2422,7 +2607,12 @@ mod desktop {
         }
 
         pub fn refresh(&mut self) {
+            self.refresh_with_seat_update(|_| {});
+        }
+
+        pub(super) fn refresh_with_seat_update(&mut self, update: impl FnOnce(&Self)) {
             if !self.sid.is_empty() && is_active_and_seat0(&self.sid) {
+                update(self);
                 // Xwayland display and xauth may not be available in a short time after login.
                 if is_xwayland_running(&self.uid) && !self.is_login_wayland() {
                     self.get_display_xauth_xwayland();
@@ -2437,12 +2627,15 @@ mod desktop {
             if seat0_values[0].is_empty() {
                 *self = Self::default();
                 self.is_rustdesk_subprocess = false;
+                update(self);
                 return;
             }
 
             self.sid = seat0_values[0].clone();
             self.uid = seat0_values[1].clone();
             self.username = seat0_values[2].clone();
+            // Invalidate old seat connections before waiting for the new compositor.
+            update(self);
             self.protocol = get_display_server_of_session(&self.sid).into();
             if self.is_login_wayland() {
                 self.display = "".to_owned();

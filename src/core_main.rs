@@ -23,6 +23,11 @@ macro_rules! my_println{
     };
 }
 
+#[cfg(all(target_os = "linux", feature = "drm", feature = "flutter"))]
+const GREETER_HOST_COMMAND: &str = "--wayland-greeter-host";
+#[cfg(all(target_os = "linux", feature = "drm", feature = "flutter"))]
+const CONFIGURE_GREETER_COMMAND: &str = "--configure-wayland-greeter";
+
 /// shared by flutter and sciter main function
 ///
 /// [Note]
@@ -30,9 +35,79 @@ macro_rules! my_println{
 /// If it returns [`Some`], then the process will continue, and flutter gui will be started.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn core_main() -> Option<Vec<String>> {
-    if let Err(err) = hbb_common::app_paths::initialize(&crate::get_app_name(), "com.zibochen") {
+    #[cfg(all(target_os = "linux", feature = "drm", feature = "flutter"))]
+    {
+        let mut args = std::env::args().skip(1);
+        if let Some(command @ (GREETER_HOST_COMMAND | CONFIGURE_GREETER_COMMAND)) =
+            args.next().as_deref()
+        {
+            // Initialization exports the effective directory, even for the default user profile.
+            let explicit_profile = std::env::var_os("SUBNETDESK_DATA_DIR")
+                .is_some_and(|directory| !directory.is_empty())
+                || (command == GREETER_HOST_COMMAND
+                    && args.any(|arg| arg == "--data-dir" || arg.starts_with("--data-dir=")));
+            if !explicit_profile {
+                eprintln!("SubnetDesk {command} failed: set SUBNETDESK_DATA_DIR to the dedicated greeter profile");
+                std::process::exit(1);
+            }
+        }
+    }
+    let paths = initialize_app_paths();
+    #[cfg(windows)]
+    let paths = paths.and_then(crate::config_file::check_writable_profile);
+    if let Err(err) = paths {
         eprintln!("Cannot open SubnetDesk data directory: {err}");
+        #[cfg(windows)]
+        {
+            if is_windows_interactive_startup(std::env::args().skip(1)) {
+                crate::platform::windows::show_data_directory_error(&err);
+            }
+            std::process::exit(1);
+        }
+        #[cfg(not(windows))]
         return None;
+    }
+    #[cfg(all(target_os = "linux", feature = "drm"))]
+    {
+        const DRM_SERVICE_COMMAND: &str = "--wayland-drm-service";
+        if std::env::args().nth(1).as_deref() == Some(DRM_SERVICE_COMMAND) {
+            hbb_common::init_log(false, "wayland-drm-service");
+            if let Err(err) = crate::platform::linux::run_wayland_drm_service() {
+                eprintln!("SubnetDesk {DRM_SERVICE_COMMAND} failed: {err:#}");
+                std::process::exit(1);
+            }
+            return None;
+        }
+    }
+    #[cfg(all(target_os = "linux", feature = "drm", feature = "flutter"))]
+    {
+        let mut args = std::env::args().skip(1);
+        let result = match args.next().as_deref() {
+            Some(GREETER_HOST_COMMAND) => {
+                hbb_common::init_log(false, "wayland-greeter-host");
+                Some((
+                    GREETER_HOST_COMMAND,
+                    crate::platform::linux::run_wayland_greeter_host(),
+                ))
+            }
+            Some(CONFIGURE_GREETER_COMMAND) => Some((
+                CONFIGURE_GREETER_COMMAND,
+                match (args.next(), args.next()) {
+                    (Some(username), None) => {
+                        crate::platform::linux::configure_wayland_greeter(&username)
+                    }
+                    _ => Err(hbb_common::anyhow::anyhow!("Expected one LAN username").into()),
+                },
+            )),
+            _ => None,
+        };
+        if let Some((command, result)) = result {
+            if let Err(err) = result {
+                eprintln!("SubnetDesk {command} failed: {err:#}");
+                std::process::exit(1);
+            }
+            return None;
+        }
     }
     if !crate::common::global_init() {
         return None;
@@ -51,6 +126,8 @@ pub fn core_main() -> Option<Vec<String>> {
     let mut _is_quick_support = false;
     let mut _is_flutter_invoke_new_connection = false;
     let mut background = false;
+    #[cfg(all(target_os = "linux", feature = "flutter"))]
+    let mut software_rendering = false;
     let mut skip_data_dir_value = false;
     for arg in std::env::args() {
         if i > 0 {
@@ -70,6 +147,12 @@ pub fn core_main() -> Option<Vec<String>> {
             }
             if matches!(arg.as_str(), "--background" | "--tray" | "--server") {
                 background = true;
+                i += 1;
+                continue;
+            }
+            #[cfg(all(target_os = "linux", feature = "flutter"))]
+            if arg == "--software-rendering" {
+                software_rendering = true;
                 i += 1;
                 continue;
             }
@@ -107,18 +190,11 @@ pub fn core_main() -> Option<Vec<String>> {
     #[cfg(not(debug_assertions))]
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     register_breakdown_handler(breakdown_callback);
-    #[cfg(target_os = "linux")]
-    #[cfg(feature = "flutter")]
+    #[cfg(all(target_os = "linux", feature = "flutter"))]
+    if software_rendering
+        || config::Config::get_bool_option(keys::OPTION_ALLOW_ALWAYS_SOFTWARE_RENDER)
     {
-        let (k, v) = ("LIBGL_ALWAYS_SOFTWARE", "1");
-        if config::option2bool(
-            "allow-always-software-render",
-            &config::Config::get_option("allow-always-software-render"),
-        ) {
-            std::env::set_var(k, v);
-        } else {
-            std::env::remove_var(k);
-        }
+        std::env::set_var("LIBGL_ALWAYS_SOFTWARE", "1");
     }
     #[cfg(windows)]
     if args.contains(&"--connect".to_string()) || args.contains(&"--view-camera".to_string()) {
@@ -189,10 +265,7 @@ pub fn core_main() -> Option<Vec<String>> {
         }
 
         #[cfg(windows)]
-        {
-            crate::platform::try_remove_temp_update_files();
-            hbb_common::config::PeerConfig::preload_peers();
-        }
+        hbb_common::config::PeerConfig::preload_peers();
         match crate::desktop_runtime::claim() {
             Ok(true) => {},
             Ok(false) => {
@@ -212,6 +285,16 @@ pub fn core_main() -> Option<Vec<String>> {
                 }
             },
             Err(err) => { log::error!("Cannot start desktop runtime: {err:#}"); return None; },
+        }
+        #[cfg(target_os = "linux")]
+        {
+            scrap::wayland::pipewire::use_remote_desktop_portal();
+            if let Err(err) = std::thread::Builder::new()
+                .name("wayland-portal-restore".into())
+                .spawn(crate::host_permissions::maintain_wayland_authorization)
+            {
+                log::warn!("Could not start Wayland authorization restoration: {err}");
+            }
         }
         std::thread::spawn(|| crate::start_server(true, false));
         #[cfg(windows)]
@@ -491,6 +574,127 @@ pub fn core_main() -> Option<Vec<String>> {
     return Some(flutter_args);
     #[cfg(not(feature = "flutter"))]
     return Some(args);
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn initialize_app_paths() -> std::io::Result<&'static hbb_common::app_paths::AppPaths> {
+    validate_data_dir_args(std::env::args().skip(1))?;
+    #[cfg(windows)]
+    {
+        use std::{env, path::PathBuf};
+
+        let executable = env::current_exe()?;
+        let directory = executable
+            .parent()
+            .ok_or_else(|| std::io::Error::other("Executable has no parent directory"))?;
+        let root = directory
+            .parent()
+            .filter(|_| {
+                directory
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.eq_ignore_ascii_case("app"))
+            })
+            .unwrap_or(directory);
+        match (
+            env::var_os("SUBNETDESK_PORTABLE_ROOT").map(PathBuf::from),
+            env::var_os("SUBNETDESK_DATA_DIR"),
+        ) {
+            (None, _) => env::set_var("SUBNETDESK_PORTABLE_ROOT", root),
+            (Some(previous), Some(_)) => {
+                let same_root = previous == root
+                    || matches!(
+                        (previous.canonicalize(), root.canonicalize()),
+                        (Ok(previous), Ok(root)) if previous == root
+                    );
+                if !same_root {
+                    // An already initialized copy exports both variables for its helpers.
+                    env::remove_var("SUBNETDESK_DATA_DIR");
+                    env::set_var("SUBNETDESK_PORTABLE_ROOT", root);
+                }
+            }
+            (Some(_), None) => {}
+        }
+        let paths = hbb_common::app_paths::initialize(&crate::get_app_name(), "com.zibochen")?;
+        // DATA_DIR now carries the effective profile. Helpers still belong to this package.
+        env::set_var("SUBNETDESK_PORTABLE_ROOT", root);
+        Ok(paths)
+    }
+    #[cfg(not(windows))]
+    hbb_common::app_paths::initialize(&crate::get_app_name(), "com.zibochen")
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn validate_data_dir_args(mut args: impl Iterator<Item = String>) -> std::io::Result<()> {
+    while let Some(arg) = args.next() {
+        let missing_path = match arg.as_str() {
+            "--data-dir" => !args
+                .next()
+                .is_some_and(|path| !path.is_empty() && !path.starts_with("--")),
+            "--data-dir=" => true,
+            _ => false,
+        };
+        if missing_path {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "--data-dir requires a non-empty directory path",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn is_windows_interactive_startup(args: impl Iterator<Item = String>) -> bool {
+    let mut args = args.peekable();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--data-dir" => {
+                args.next_if(|path| !path.starts_with("--"));
+            }
+            "--portable" | "--noinstall" => {}
+            arg if arg.starts_with("--data-dir=") || arg.starts_with("subnetdesk://") => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod data_dir_tests {
+    use super::validate_data_dir_args;
+
+    #[test]
+    fn data_dir_requires_a_path_before_creating_a_profile() {
+        for args in [
+            &["--data-dir="][..],
+            &["--data-dir"],
+            &["--data-dir", ""],
+            &["--data-dir", "--background"],
+        ] {
+            let error =
+                validate_data_dir_args(args.iter().map(|arg| (*arg).to_owned())).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        }
+        for args in [
+            &["--background"][..],
+            &["--data-dir", r"D:\SubnetDesk 数据 & 配置"],
+            &["--data-dir=--literal"],
+            &["--data-dir", "."],
+        ] {
+            validate_data_dir_args(args.iter().map(|arg| (*arg).to_owned())).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_missing_data_dir_value_does_not_hide_the_background_flag() {
+        assert!(!super::is_windows_interactive_startup(
+            ["--data-dir", "--background"]
+                .into_iter()
+                .map(str::to_owned)
+        ));
+    }
 }
 
 #[inline]

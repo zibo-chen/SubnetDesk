@@ -11,6 +11,8 @@ use crate::clipboard::try_empty_clipboard_files;
 use crate::clipboard::{update_clipboard, ClipboardSide};
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 use crate::clipboard_file::*;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use crate::common::input::*;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 use crate::flutter::connection_manager::start_channel;
 #[cfg(target_os = "android")]
@@ -27,7 +29,6 @@ use crate::{
     },
     display_service, ipc, privacy_mode, video_service, VERSION,
 };
-#[cfg(target_os = "android")]
 use hbb_common::protobuf::EnumOrUnknown;
 use hbb_common::{
     config::{self, Config},
@@ -56,7 +57,7 @@ use serde_json::{json, value::Value};
 use std::sync::atomic::Ordering;
 use std::{
     collections::HashSet,
-    net::Ipv6Addr,
+    net::{IpAddr, Ipv6Addr},
     num::NonZeroI64,
     path::PathBuf,
     str::FromStr,
@@ -205,11 +206,92 @@ struct InputMouse {
     show_cursor: bool,
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+impl InputMouse {
+    fn dispatch(self) {
+        handle_mouse(
+            &self.msg,
+            self.conn_id,
+            self.username,
+            self.argb,
+            self.simulate,
+            self.show_cursor,
+        );
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[derive(Default)]
+struct MouseButtonHolds {
+    owners: [HashSet<i32>; 5],
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+impl MouseButtonHolds {
+    const BUTTONS: [i32; 5] = [
+        MOUSE_BUTTON_LEFT,
+        MOUSE_BUTTON_RIGHT,
+        MOUSE_BUTTON_WHEEL,
+        MOUSE_BUTTON_BACK,
+        MOUSE_BUTTON_FORWARD,
+    ];
+
+    fn forward(holds: &Mutex<Self>, mut mouse: InputMouse, send: impl FnOnce(InputMouse)) {
+        let event_type = mouse.msg.mask & MOUSE_TYPE_MASK;
+        if !mouse.simulate || !matches!(event_type, MOUSE_TYPE_DOWN | MOUSE_TYPE_UP) {
+            send(mouse);
+            return;
+        }
+        let Some(index) = Self::BUTTONS
+            .iter()
+            .position(|button| *button == mouse.msg.mask >> 3)
+        else {
+            send(mouse);
+            return;
+        };
+
+        // Keep ownership changes and the corresponding simulated events ordered.
+        let mut holds = holds.lock().unwrap();
+        let owners = &mut holds.owners[index];
+        if event_type == MOUSE_TYPE_DOWN {
+            owners.insert(mouse.conn_id);
+        } else {
+            owners.remove(&mouse.conn_id);
+            mouse.simulate = owners.is_empty();
+        }
+        if mouse.simulate || mouse.show_cursor {
+            send(mouse);
+        }
+    }
+
+    fn release_all(&mut self, conn_id: i32, mut send: impl FnMut(InputMouse)) {
+        for (button, owners) in Self::BUTTONS.into_iter().zip(&mut self.owners) {
+            if owners.remove(&conn_id) && owners.is_empty() {
+                send(InputMouse {
+                    msg: MouseEvent {
+                        mask: MOUSE_TYPE_UP | (button << 3),
+                        ..Default::default()
+                    },
+                    conn_id,
+                    username: String::new(),
+                    argb: 0,
+                    simulate: true,
+                    show_cursor: false,
+                });
+            }
+        }
+    }
+}
+
 enum MessageInput {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     Mouse(InputMouse),
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     Key((KeyEvent, bool)),
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    ReleaseInput,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    Disconnect,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     Pointer((PointerDeviceEvent, i32)),
     BlockOn,
@@ -220,6 +302,101 @@ enum MessageInput {
     #[cfg(all(feature = "flutter", feature = "plugin_framework"))]
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     BlockOffPlugin(String),
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum HeldKeyCode {
+    Position(u16),
+    #[cfg(windows)]
+    WindowsVirtual(u16),
+    LegacyControl(i32),
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+impl HeldKeyCode {
+    fn from_event(event: &KeyEvent) -> Option<Self> {
+        let mode = event.mode.enum_value();
+        if !matches!(mode, Ok(KeyboardMode::Map | KeyboardMode::Translate)) {
+            // Only keys supported by the legacy keyboard backend can be held.
+            // Host actions such as LockScreen have no key release.
+            if let Some(key_event::Union::ControlKey(key)) = &event.union {
+                let value = key.value();
+                return control_key_value_to_key(value).map(|_| Self::LegacyControl(value));
+            }
+            return None;
+        }
+        let Some(key_event::Union::Chr(code)) = &event.union else {
+            return None;
+        };
+        #[cfg(windows)]
+        if mode == Ok(KeyboardMode::Translate) && code >> 16 != 0 {
+            return Some(Self::WindowsVirtual((code >> 16) as u16));
+        }
+        u16::try_from(*code).ok().map(Self::Position)
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[derive(Default)]
+struct HeldKeys {
+    releases: HashMap<HeldKeyCode, KeyEvent>,
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+impl HeldKeys {
+    fn forward(
+        &mut self,
+        event: &KeyEvent,
+        holds: &Mutex<HashMap<HeldKeyCode, usize>>,
+        send: impl FnOnce(&KeyEvent),
+    ) {
+        let Some(code) = HeldKeyCode::from_event(event) else {
+            send(event);
+            return;
+        };
+
+        // Keep key ownership and injection ordered across controller threads.
+        let mut holds = holds.lock().unwrap();
+        if event.down {
+            let release = KeyEvent {
+                mode: event.mode,
+                union: event.union.clone(),
+                modifiers: [ControlKey::CapsLock, ControlKey::NumLock]
+                    .into_iter()
+                    .map(EnumOrUnknown::new)
+                    .filter(|key| event.modifiers.contains(key))
+                    .collect(),
+                ..Default::default()
+            };
+            if self.releases.insert(code, release).is_none() {
+                *holds.entry(code).or_default() += 1;
+            }
+        } else {
+            if self.releases.remove(&code).is_some() {
+                if let std::collections::hash_map::Entry::Occupied(mut hold) = holds.entry(code) {
+                    *hold.get_mut() -= 1;
+                    if *hold.get() == 0 {
+                        hold.remove();
+                    }
+                }
+            }
+            if holds.contains_key(&code) {
+                return;
+            }
+        }
+        send(event);
+    }
+
+    fn release_all(
+        &mut self,
+        holds: &Mutex<HashMap<HeldKeyCode, usize>>,
+        mut send: impl FnMut(&KeyEvent),
+    ) {
+        while let Some(event) = self.releases.values().next().cloned() {
+            self.forward(&event, holds, &mut send);
+        }
+    }
 }
 
 #[derive(Clone, Debug, Hash, Eq, PartialEq)]
@@ -261,6 +438,14 @@ impl AuthConnType {
             AuthConnType::PortForward => "port_forward",
             AuthConnType::ViewCamera => "view_camera",
             AuthConnType::Terminal => "terminal",
+        }
+    }
+
+    fn video_source(self) -> Option<VideoSource> {
+        match self {
+            Self::Remote => Some(VideoSource::Monitor),
+            Self::ViewCamera => Some(VideoSource::Camera),
+            Self::FileTransfer | Self::PortForward | Self::Terminal => None,
         }
     }
 }
@@ -357,7 +542,7 @@ pub struct Connection {
     voice_call_request_timestamp: Option<NonZeroI64>,
     voice_calling: bool,
     options_in_login: Option<OptionMessage>,
-    #[cfg(not(any(target_os = "ios")))]
+    #[cfg(target_os = "android")]
     pressed_modifiers: HashSet<rdev::Key>,
     #[cfg(target_os = "linux")]
     linux_headless_handle: LinuxHeadlessHandle,
@@ -369,6 +554,8 @@ pub struct Connection {
     file_remove_log_control: FileRemoveLogControl,
     last_supported_encoding: Option<SupportedEncoding>,
     services_subed: bool,
+    #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+    desktop_sharing: Option<crate::flutter::host_notifications::DesktopSharing<'static>>,
     delayed_read_dir: Option<(String, bool)>,
     #[cfg(target_os = "macos")]
     retina: Retina,
@@ -535,7 +722,7 @@ impl Connection {
             voice_call_request_timestamp: None,
             voice_calling: false,
             options_in_login: None,
-            #[cfg(not(any(target_os = "ios")))]
+            #[cfg(target_os = "android")]
             pressed_modifiers: Default::default(),
             #[cfg(target_os = "linux")]
             linux_headless_handle,
@@ -552,6 +739,8 @@ impl Connection {
             file_remove_log_control: FileRemoveLogControl::new(id),
             last_supported_encoding: None,
             services_subed: false,
+            #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+            desktop_sharing: None,
             delayed_read_dir: None,
             #[cfg(target_os = "macos")]
             retina: Retina::default(),
@@ -583,7 +772,7 @@ impl Connection {
         conn.stream.set_send_timeout(SEND_TIMEOUT_VIDEO);
 
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        std::thread::spawn(move || Self::handle_input(_rx_input, tx_cloned));
+        std::thread::spawn(move || Self::handle_input(id, _rx_input, tx_cloned));
         let mut second_timer = crate::rustdesk_interval(time::interval(Duration::from_secs(1)));
 
         #[cfg(feature = "unix-file-copy-paste")]
@@ -798,7 +987,9 @@ impl Connection {
                 Some((instant, value)) = rx_video.recv() => {
                     if !conn.video_ack_required {
                         if let Some(message::Union::VideoFrame(vf)) = &value.union {
-                            video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
+                            video_service::notify_video_frame_fetched(
+                                conn.video_source(), vf.display as usize, id, Some(instant.into()),
+                            );
                         }
                     }
                     if let Err(err) = conn.stream.send(&value as &Message).await {
@@ -901,15 +1092,13 @@ impl Connection {
                         let mut msg_out = Message::new();
                         msg_out.set_test_delay(TestDelay{
                             last_delay: conn.network_delay,
-                            target_bitrate: video_service::VIDEO_QOS.lock().unwrap().bitrate(),
+                            target_bitrate: conn.video_qos().map_or(0, |qos| qos.lock().unwrap().bitrate()),
                             ..Default::default()
                         });
                         conn.send(msg_out.into()).await;
                     }
-                    if conn.is_authed_remote_conn() || conn.view_camera {
-                        if let Some(last_test_delay) = conn.last_test_delay {
-                            video_service::VIDEO_QOS.lock().unwrap().user_delay_response_elapsed(id, last_test_delay.elapsed().as_millis());
-                        }
+                    if let (Some(qos), Some(last_test_delay)) = (conn.video_qos(), conn.last_test_delay) {
+                        qos.lock().unwrap().user_delay_response_elapsed(id, last_test_delay.elapsed().as_millis());
                     }
                 }
                 clip_file = rx_clip.recv() => match clip_file {
@@ -943,7 +1132,6 @@ impl Connection {
             crate::plugin::EVENT_ON_CONN_CLOSE_SERVER.to_owned(),
             conn.lr.my_id.clone(),
         );
-        video_service::notify_video_frame_fetched_by_conn_id(id, None);
         if let Err(err) = conn.try_port_forward_loop(&mut rx_from_cm).await {
             conn.on_close(&err.to_string(), false).await;
             raii::AuthedConnID::check_remove_session(conn.inner.id(), conn.session_key());
@@ -958,12 +1146,22 @@ impl Connection {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             try_stop_record_cursor_pos();
         }
+        // Remove video subscriptions before waking capture threads so they
+        // cannot enqueue another frame for this connection after the wakeup.
+        video_service::notify_video_frame_fetched_by_conn_id(id, None);
         conn.on_close("End", true).await;
         log::info!("#{} connection loop exited", id);
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    fn handle_input(receiver: std_mpsc::Receiver<MessageInput>, tx: Sender) {
+    fn handle_input(id: i32, receiver: std_mpsc::Receiver<MessageInput>, tx: Sender) {
+        static KEY_HOLDS: std::sync::OnceLock<Mutex<HashMap<HeldKeyCode, usize>>> =
+            std::sync::OnceLock::new();
+        static MOUSE_BUTTON_HOLDS: std::sync::OnceLock<Mutex<MouseButtonHolds>> =
+            std::sync::OnceLock::new();
+        let holds = KEY_HOLDS.get_or_init(Mutex::default);
+        let mouse_holds = MOUSE_BUTTON_HOLDS.get_or_init(Mutex::default);
+        let mut held_keys = HeldKeys::default();
         let mut block_input_mode = false;
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
@@ -976,14 +1174,7 @@ impl Connection {
             match receiver.recv_timeout(std::time::Duration::from_millis(500)) {
                 Ok(v) => match v {
                     MessageInput::Mouse(mouse_input) => {
-                        handle_mouse(
-                            &mouse_input.msg,
-                            mouse_input.conn_id,
-                            mouse_input.username,
-                            mouse_input.argb,
-                            mouse_input.simulate,
-                            mouse_input.show_cursor,
-                        );
+                        MouseButtonHolds::forward(mouse_holds, mouse_input, InputMouse::dispatch);
                     }
                     MessageInput::Key((mut msg, press)) => {
                         // Set the press state to false, use `down` only in `handle_key()`.
@@ -991,12 +1182,20 @@ impl Connection {
                         if press {
                             msg.down = true;
                         }
-                        handle_key(&msg);
+                        held_keys.forward(&msg, holds, handle_key);
                         if press {
                             msg.down = false;
-                            handle_key(&msg);
+                            held_keys.forward(&msg, holds, handle_key);
                         }
                     }
+                    MessageInput::ReleaseInput => {
+                        mouse_holds
+                            .lock()
+                            .unwrap()
+                            .release_all(id, InputMouse::dispatch);
+                        held_keys.release_all(holds, handle_key);
+                    }
+                    MessageInput::Disconnect => break,
                     MessageInput::Pointer((msg, id)) => {
                         handle_pointer(&msg, id);
                     }
@@ -1062,6 +1261,11 @@ impl Connection {
                 }
             }
         }
+        mouse_holds
+            .lock()
+            .unwrap()
+            .release_all(id, InputMouse::dispatch);
+        held_keys.release_all(holds, handle_key);
         #[cfg(target_os = "linux")]
         clear_remapped_keycode();
         log::debug!("Input thread exited");
@@ -1270,6 +1474,13 @@ impl Connection {
             self.inner.id(),
             auth_conn_type,
             self.session_key(),
+            #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+            (auth_conn_type == AuthConnType::Remote
+                && self.file
+                && self.lr.receive_desktop_file_drop
+                && !self.web_client)
+                .then(|| self.inner.tx.as_ref().map(|tx| (self.ip.clone(), tx.clone())))
+                .flatten(),
         ));
         self.session_last_recv_time = SESSIONS
             .lock()
@@ -1598,6 +1809,11 @@ impl Connection {
                 self.auto_disconnect_timer = Self::get_auto_disconenct_timer();
                 s.try_add_monitor_service(self.display_idx);
                 s.add_monitor_connection(self.inner.clone(), &noperms, self.display_idx);
+                #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+                {
+                    self.desktop_sharing =
+                        Some(crate::flutter::host_notifications::DesktopSharing::start());
+                }
             }
         }
     }
@@ -1845,10 +2061,32 @@ impl Connection {
         true
     }
 
+    async fn check_lan_login_source(&mut self) -> bool {
+        let source = self.ip.parse::<IpAddr>().ok();
+        let allowed = source.is_some_and(|ip| {
+            if self.web_client {
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                return crate::web_gateway::web_source_allowed(ip);
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                return false;
+            }
+            crate::lan_server::source_allowed(ip)
+        });
+        if !allowed {
+            let error = crate::lan_protocol::SourceNetworkRejected(source);
+            log::warn!("Rejected LAN login from {}: {error}", self.ip);
+            self.send_login_error(error).await;
+        }
+        allowed
+    }
+
     async fn handle_lan_login_request(&mut self, lr: &LoginRequest) -> bool {
         if !self.stream.is_secured() {
             self.send_login_error("Encrypted LAN session required")
                 .await;
+            return false;
+        }
+        if !self.check_lan_login_source().await {
             return false;
         }
         let Some(login) = lr.lan_login.as_ref() else {
@@ -1856,6 +2094,12 @@ impl Connection {
             return false;
         };
         let is_web_client = self.web_client;
+        let greeter = crate::is_wayland_greeter();
+        if greeter && (is_web_client || lr.union.is_some()) {
+            self.send_login_error("The Wayland greeter only accepts native remote desktop sessions")
+                .await;
+            return false;
+        }
         if is_web_client && lr.union.is_some() {
             self.send_login_error("Web sessions only support remote desktop access")
                 .await;
@@ -1895,6 +2139,9 @@ impl Connection {
                 false
             }
         };
+        if !self.check_lan_login_source().await {
+            return false;
+        }
         if !verified {
             let retry_after = record_lan_auth_failure(&failure_keys);
             self.send_login_error_with_retry(
@@ -1921,13 +2168,13 @@ impl Connection {
             self.privacy_mode = permissions.privacy_mode;
         } else {
             self.keyboard = true;
-            self.clipboard = true;
-            self.audio = true;
-            self.file = true;
-            self.restart = true;
-            self.recording = true;
-            self.block_input = true;
-            self.privacy_mode = true;
+            self.clipboard = !greeter;
+            self.audio = !greeter;
+            self.file = !greeter;
+            self.restart = !greeter;
+            self.recording = !greeter;
+            self.block_input = !greeter;
+            self.privacy_mode = !greeter;
         }
         if !self.configure_lan_connection_scope(lr).await {
             return false;
@@ -1945,12 +2192,12 @@ impl Connection {
         );
 
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        if !should_use_terminal_os_login_scope(self.terminal, &lr.os_login.username) {
+        if !greeter && !should_use_terminal_os_login_scope(self.terminal, &lr.os_login.username) {
             self.try_start_cm_ipc();
         }
 
         #[cfg(target_os = "linux")]
-        {
+        if !greeter {
             let err = self
                 .linux_headless_handle
                 .try_start_desktop(lr.os_login.as_ref());
@@ -1961,10 +2208,13 @@ impl Connection {
             self.linux_headless_handle.wait_desktop_cm_ready().await;
         }
 
-        if !self.send_logon_response_and_keep_alive().await {
+        // Desktop startup may overlap a policy change.
+        if !self.check_lan_login_source().await || !self.send_logon_response_and_keep_alive().await {
             return false;
         }
-        self.try_start_cm(lr.my_id.clone(), lr.my_name.clone(), true);
+        if !greeter {
+            self.try_start_cm(lr.my_id.clone(), lr.my_name.clone(), true);
+        }
         true
     }
 
@@ -1978,6 +2228,7 @@ impl Connection {
             hasher.update(bytes);
         };
         push(lr.my_id.as_bytes());
+        push(&[lr.receive_desktop_file_drop as u8]);
         // Payloads are destructured exhaustively: a new field fails to compile until it is
         // either latched here or deliberately ignored.
         match lr.union.as_ref() {
@@ -2132,10 +2383,11 @@ impl Connection {
                 if let Some(tm) = self.last_test_delay {
                     self.last_test_delay = None;
                     let new_delay = tm.elapsed().as_millis() as u32;
-                    video_service::VIDEO_QOS
-                        .lock()
-                        .unwrap()
-                        .user_network_delay(self.inner.id(), new_delay);
+                    if let Some(qos) = self.video_qos() {
+                        qos.lock()
+                            .unwrap()
+                            .user_network_delay(self.inner.id(), new_delay);
+                    }
                     self.network_delay = new_delay;
                 }
             }
@@ -2316,14 +2568,6 @@ impl Connection {
                         } else {
                             me.press
                         };
-
-                        if let Some(key) = key {
-                            if is_press {
-                                self.pressed_modifiers.insert(key);
-                            } else {
-                                self.pressed_modifiers.remove(&key);
-                            }
-                        }
 
                         if is_press {
                             match me.union {
@@ -2583,10 +2827,10 @@ impl Connection {
                                     file_num: r.file_num,
                                     files: r
                                         .files
-                                        .to_vec()
-                                        .drain(..)
-                                        .map(|f| (f.name, f.modified_time))
+                                        .iter()
+                                        .map(|f| (f.name.clone(), f.modified_time))
                                         .collect(),
+                                    file_sizes: Some(r.files.iter().map(|f| f.size).collect()),
                                     overwrite_detection: od,
                                     total_size: r.total_size,
                                     conn_id: self.inner.id(),
@@ -2655,6 +2899,7 @@ impl Connection {
                                         file_num: r.file_num,
                                         skip: r.skip(),
                                         offset_blk: r.offset_blk(),
+                                        resume_offset_bytes: r.resume_offset_bytes,
                                         conn_id: self.inner.id(),
                                     });
                                 } else {
@@ -2705,6 +2950,7 @@ impl Connection {
                         last_modified: d.last_modified,
                         is_upload: true,
                         is_resume: d.is_resume,
+                        supports_large_resume_offset: d.supports_large_resume_offset,
                     }),
                     Some(file_response::Union::Error(e)) => {
                         self.send_fs(ipc::FS::WriteError {
@@ -2730,6 +2976,10 @@ impl Connection {
                         if !self.view_camera {
                             self.toggle_virtual_display(t).await;
                         }
+                    }
+                    #[cfg(windows)]
+                    Some(misc::Union::VirtualDisplayModeRequest(request)) => {
+                        self.open_virtual_display_with_mode(request).await;
                     }
                     Some(misc::Union::TogglePrivacyMode(t)) => {
                         if !self.view_camera {
@@ -2829,14 +3079,18 @@ impl Connection {
                             crate::plugin::handle_client_event(&p.id, &self.lr.my_id, &p.content);
                         self.send(msg).await;
                     }
-                    Some(misc::Union::AutoAdjustFps(fps)) => video_service::VIDEO_QOS
-                        .lock()
-                        .unwrap()
-                        .user_auto_adjust_fps(self.inner.id(), fps),
-                    Some(misc::Union::ClientRecordStatus(status)) => video_service::VIDEO_QOS
-                        .lock()
-                        .unwrap()
-                        .user_record(self.inner.id(), status),
+                    Some(misc::Union::AutoAdjustFps(fps)) => {
+                        if let Some(qos) = self.video_qos() {
+                            qos.lock()
+                                .unwrap()
+                                .user_auto_adjust_fps(self.inner.id(), fps);
+                        }
+                    }
+                    Some(misc::Union::ClientRecordStatus(status)) => {
+                        if let Some(qos) = self.video_qos() {
+                            qos.lock().unwrap().user_record(self.inner.id(), status);
+                        }
+                    }
                     #[cfg(windows)]
                     Some(misc::Union::SelectedSid(sid)) => {
                         if let Some(current_process_sid) =
@@ -3575,6 +3829,84 @@ impl Connection {
     }
 
     #[cfg(windows)]
+    async fn open_virtual_display_with_mode(&mut self, request: VirtualDisplayModeRequest) {
+        if self.authed_conn_type() != Some(AuthConnType::Remote)
+            || request.session_id.len() != 36
+            || request.request_id.len() != 36
+        {
+            return;
+        }
+        let mut result = VirtualDisplayModeResult {
+            session_id: request.session_id,
+            request_id: request.request_id,
+            ..Default::default()
+        };
+        if !self.keyboard
+            || !virtual_display_manager::is_amyuni_idd()
+            || !virtual_display_manager::is_virtual_display_supported()
+        {
+            result.error = "Virtual display is unavailable on this host.".into();
+        } else if privacy_mode::is_in_privacy_mode() {
+            result.error = "Turn off privacy mode before opening a virtual display.".into();
+        } else {
+            let (width, height) = (request.resolution.width, request.resolution.height);
+            let scale_percent = request.scale_percent;
+            let display_name = request.display_name;
+            let display = hbb_common::tokio::task::spawn_blocking(move || -> ResultType<_> {
+                let (name, scale, displays) = virtual_display_manager::amyuni_idd::open_with_settings(
+                    width,
+                    height,
+                    scale_percent,
+                    &display_name,
+                    |name| {
+                        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                        loop {
+                            if let Ok(displays) = display_service::try_get_displays() {
+                                if displays.iter().any(|d| {
+                                    d.name().trim_end_matches('\0') == name
+                                        && d.is_online()
+                                        && d.width() == width as usize
+                                        && d.height() == height as usize
+                                }) {
+                                    return Ok(displays);
+                                }
+                            }
+                            if std::time::Instant::now() >= deadline {
+                                bail!(
+                                    "The virtual display at {width} × {height} did not become available for capture."
+                                );
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                        }
+                    },
+                )?;
+                Ok((name, display_service::update_sync_displays(&displays), scale))
+            })
+            .await;
+            match display {
+                Ok(Ok((name, displays, scale))) => {
+                    result.display_name = name;
+                    match scale {
+                        Ok(percent) => result.applied_scale_percent = percent,
+                        Err(error) => result.scale_error = error.to_string(),
+                    }
+                    self.send(display_service::displays_to_msg(displays)).await;
+                }
+                Ok(Err(err)) => result.error = err.to_string(),
+                Err(err) => {
+                    log::error!("Virtual display worker failed: {err}");
+                    result.error = "Could not open the virtual display.".into();
+                }
+            }
+        }
+        let mut misc = Misc::new();
+        misc.set_virtual_display_mode_result(result);
+        let mut response = Message::new();
+        response.set_misc(misc);
+        self.send(response).await;
+    }
+
+    #[cfg(windows)]
     async fn toggle_virtual_display(&mut self, t: ToggleVirtualDisplay) {
         let make_msg = |text: String| {
             let mut msg_out = Message::new();
@@ -3594,8 +3926,14 @@ impl Connection {
                 self.send(make_msg("idd_not_support_under_win10_2004_tip".to_string()))
                     .await;
             } else {
-                if let Err(e) = virtual_display_manager::plug_in_monitor(t.display as _, Vec::new())
-                {
+                let display = t.display as u32;
+                let result = hbb_common::tokio::task::spawn_blocking(move || {
+                    virtual_display_manager::plug_in_monitor(display, Vec::new())
+                })
+                .await
+                .map_err(Into::into)
+                .and_then(|result| result);
+                if let Err(e) = result {
                     log::error!("Failed to plug in virtual display: {}", e);
                     self.send(make_msg(format!(
                         "Failed to plug in virtual display: {}",
@@ -3605,7 +3943,14 @@ impl Connection {
                 }
             }
         } else {
-            if let Err(e) = virtual_display_manager::plug_out_monitor(t.display, false, true) {
+            let display = t.display;
+            let result = hbb_common::tokio::task::spawn_blocking(move || {
+                virtual_display_manager::plug_out_monitor(display, false, true)
+            })
+            .await
+            .map_err(Into::into)
+            .and_then(|result| result);
+            if let Err(e) = result {
                 log::error!("Failed to plug out virtual display {}: {}", t.display, e);
                 self.send(make_msg(format!(
                     "Failed to plug out virtual displays: {}",
@@ -3722,29 +4067,21 @@ impl Connection {
 
     async fn update_options(&mut self, o: &OptionMessage) {
         log::info!("Option update: {:?}", o);
-        if let Ok(q) = o.image_quality.enum_value() {
-            let image_quality;
-            if let ImageQuality::NotSet = q {
-                if o.custom_image_quality > 0 {
-                    image_quality = o.custom_image_quality;
+        if let Some(qos) = self.video_qos() {
+            let mut qos = qos.lock().unwrap();
+            if let Ok(quality) = o.image_quality.enum_value() {
+                let image_quality = if quality == ImageQuality::NotSet {
+                    o.custom_image_quality
                 } else {
-                    image_quality = -1;
+                    quality.value()
+                };
+                if image_quality > 0 {
+                    qos.user_image_quality(self.inner.id(), image_quality);
                 }
-            } else {
-                image_quality = q.value();
             }
-            if image_quality > 0 {
-                video_service::VIDEO_QOS
-                    .lock()
-                    .unwrap()
-                    .user_image_quality(self.inner.id(), image_quality);
+            if o.custom_fps > 0 {
+                qos.user_custom_fps(self.inner.id(), o.custom_fps as _);
             }
-        }
-        if o.custom_fps > 0 {
-            video_service::VIDEO_QOS
-                .lock()
-                .unwrap()
-                .user_custom_fps(self.inner.id(), o.custom_fps as _);
         }
         if let Some(q) = o.supported_decoding.clone().take() {
             scrap::codec::Encoder::update(scrap::codec::EncodingUpdate::Update(self.inner.id(), q));
@@ -3848,6 +4185,10 @@ impl Connection {
         }
         if let Ok(q) = o.disable_keyboard.enum_value() {
             if q != BoolOption::NotSet {
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                if q == BoolOption::Yes && self.peer_keyboard_enabled() {
+                    let _ = self.tx_input.send(MessageInput::ReleaseInput);
+                }
                 self.disable_keyboard = q == BoolOption::Yes;
                 if let Some(s) = self.server.upgrade() {
                     s.write().unwrap().subscribe(
@@ -4298,6 +4639,7 @@ impl Connection {
         digest.file_size = file_size;
         digest.is_upload = false; // Server sending to client
         digest.is_resume = is_resume;
+        digest.supports_large_resume_offset = true;
 
         let mut msg = Message::new();
         let mut fr = FileResponse::new();
@@ -4475,14 +4817,6 @@ impl Connection {
         }
     }
 
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    fn release_pressed_modifiers(&mut self) {
-        for modifier in self.pressed_modifiers.iter() {
-            rdev::simulate(&rdev::EventType::KeyRelease(*modifier)).ok();
-        }
-        self.pressed_modifiers.clear();
-    }
-
     fn get_auto_disconenct_timer() -> Option<(Instant, u64)> {
         if Config::get_option("allow-auto-disconnect") == "Y" {
             let mut minute: u64 = Config::get_option("auto-disconnect-timeout")
@@ -4605,6 +4939,10 @@ impl Connection {
         self.authed_conn_id.as_ref().map(|id| id.conn_type())
     }
 
+    fn video_qos(&self) -> Option<&'static Mutex<super::video_qos::VideoQoS>> {
+        self.authed_conn_type()?.video_source().map(VideoSource::qos)
+    }
+
     async fn handle_authorized_scope_violation(&mut self, message: &'static str) -> bool {
         let conn_type = self
             .authed_conn_type()
@@ -4640,6 +4978,20 @@ impl Connection {
         let Some(conn_type) = self.authed_conn_type() else {
             return (!Self::is_connection_housekeeping_message(msg)).then_some("session.auth_type");
         };
+        if crate::is_wayland_greeter() {
+            let allowed = Self::is_connection_housekeeping_message(msg)
+                || matches!(msg.union.as_ref(), Some(
+                    message::Union::KeyEvent(_) | message::Union::MouseEvent(_)
+                        | message::Union::PointerDeviceEvent(_)
+                ))
+                || matches!(msg.misc().union.as_ref(), Some(
+                    misc::Union::Option(_) | misc::Union::SwitchDisplay(_)
+                        | misc::Union::CaptureDisplays(_)
+                        | misc::Union::VideoReceived(_) | misc::Union::AutoAdjustFps(_)
+                        | misc::Union::RefreshVideo(_) | misc::Union::RefreshVideoDisplay(_)
+                ));
+            return (!allowed).then(|| Self::message_family(msg));
+        }
         Self::authorized_message_scope_violation(conn_type, msg)
     }
 
@@ -4963,6 +5315,7 @@ impl Connection {
             Some(misc::Union::ClientRecordStatus(_)) => "misc.client_record_status",
             Some(misc::Union::TogglePrivacyMode(_)) => "misc.toggle_privacy_mode",
             Some(misc::Union::ToggleVirtualDisplay(_)) => "misc.toggle_virtual_display",
+            Some(misc::Union::VirtualDisplayModeRequest(_)) => "misc.virtual_display_mode_request",
             Some(misc::Union::SelectedSid(_)) => "misc.selected_sid",
             Some(misc::Union::ChangeResolution(_)) => "misc.change_resolution",
             Some(misc::Union::ChangeDisplayResolution(_)) => "misc.change_display_resolution",
@@ -5514,7 +5867,7 @@ impl Default for PortableState {
 impl Drop for Connection {
     fn drop(&mut self) {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        self.release_pressed_modifiers();
+        let _ = self.tx_input.send(MessageInput::Disconnect);
 
         if let Some(s) = self.terminal_generic_service.as_ref() {
             s.join();
@@ -5645,6 +5998,50 @@ pub struct AuthedConn {
     pub conn_id: i32,
     pub conn_type: AuthConnType,
     pub session_key: SessionKey,
+    #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+    pub(crate) desktop_file_drop: Option<(String, Sender)>,
+}
+
+#[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+pub(crate) fn desktop_file_drop_targets() -> Vec<Value> {
+    let Ok(connections) = AUTHED_CONNS.lock() else {
+        return Vec::new();
+    };
+    connections
+        .iter()
+        .filter_map(|connection| {
+            let (address, sender) = connection.desktop_file_drop.as_ref()?;
+            (!sender.is_closed()).then(|| {
+                json!({
+                    "id": connection.conn_id,
+                    "name": connection.session_key.name,
+                    "address": address,
+                })
+            })
+        })
+        .collect()
+}
+
+#[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+pub(crate) fn send_desktop_file_drop(
+    conn_id: i32,
+    drop: DesktopFileDrop,
+) -> hbb_common::ResultType<()> {
+    let mut misc = Misc::new();
+    misc.set_desktop_file_drop(drop);
+    let mut message = Message::new();
+    message.set_misc(misc);
+    let connections = AUTHED_CONNS.lock().map_err(|_| {
+        hbb_common::anyhow::anyhow!("Unable to read the current desktop connections")
+    })?;
+    let (_, sender) = connections
+        .iter()
+        .find(|connection| connection.conn_id == conn_id)
+        .and_then(|connection| connection.desktop_file_drop.as_ref())
+        .ok_or_else(|| hbb_common::anyhow::anyhow!("The desktop connection is no longer available"))?;
+    sender
+        .send((Instant::now(), Arc::new(message)))
+        .map_err(|_| hbb_common::anyhow::anyhow!("The desktop connection is no longer available"))
 }
 
 mod raii {
@@ -5686,11 +6083,19 @@ mod raii {
                 .any(|c| Self::is_newer_session_remote(c, id, key))
         }
 
-        pub fn new(conn_id: i32, conn_type: AuthConnType, session_key: SessionKey) -> Self {
+        pub fn new(
+            conn_id: i32,
+            conn_type: AuthConnType,
+            session_key: SessionKey,
+            #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+            desktop_file_drop: Option<(String, Sender)>,
+        ) -> Self {
             AUTHED_CONNS.lock().unwrap().push(AuthedConn {
                 conn_id,
                 conn_type,
                 session_key,
+                #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+                desktop_file_drop,
             });
             Self::check_wake_lock();
             use std::sync::Once;
@@ -5698,11 +6103,8 @@ mod raii {
             _ONCE.call_once(|| {
                 shutdown_hooks::add_shutdown_hook(connection_shutdown_hook);
             });
-            if conn_type == AuthConnType::Remote || conn_type == AuthConnType::ViewCamera {
-                video_service::VIDEO_QOS
-                    .lock()
-                    .unwrap()
-                    .on_connection_open(conn_id);
+            if let Some(source) = conn_type.video_source() {
+                source.qos().lock().unwrap().on_connection_open(conn_id);
             }
             Self(conn_id, conn_type)
         }
@@ -5819,12 +6221,9 @@ mod raii {
 
     impl Drop for AuthedConnID {
         fn drop(&mut self) {
-            if self.1 == AuthConnType::Remote || self.1 == AuthConnType::ViewCamera {
+            if let Some(source) = self.1.video_source() {
                 scrap::codec::Encoder::update(scrap::codec::EncodingUpdate::Remove(self.0));
-                video_service::VIDEO_QOS
-                    .lock()
-                    .unwrap()
-                    .on_connection_close(self.0);
+                source.qos().lock().unwrap().on_connection_close(self.0);
             }
             // Clear per-connection state to avoid stale behavior if conn ids are reused.
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -5862,6 +6261,191 @@ mod raii {
 mod test {
     #[allow(unused)]
     use super::*;
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn releasing_pointer_input_preserves_buttons_held_by_another_connection() {
+        let holds = Mutex::new(MouseButtonHolds::default());
+        let event = |conn_id, button: i32, event_type, simulate, show_cursor| InputMouse {
+            msg: MouseEvent {
+                mask: event_type | (button << 3),
+                ..Default::default()
+            },
+            conn_id,
+            username: String::new(),
+            argb: 0,
+            simulate,
+            show_cursor,
+        };
+        for (conn_id, button, simulate) in [
+            (1, MOUSE_BUTTON_LEFT, true),
+            (1, MOUSE_BUTTON_LEFT, true),
+            (1, MOUSE_BUTTON_RIGHT, true),
+            (1, MOUSE_BUTTON_BACK, false),
+            (2, MOUSE_BUTTON_LEFT, true),
+        ] {
+            MouseButtonHolds::forward(
+                &holds,
+                event(conn_id, button, MOUSE_TYPE_DOWN, simulate, true),
+                |_| {},
+            );
+        }
+
+        let mut sent = Vec::new();
+        let mut send = |mouse: InputMouse| {
+            sent.push((
+                mouse.conn_id,
+                mouse.msg.mask,
+                mouse.simulate,
+                mouse.show_cursor,
+            ));
+        };
+        holds.lock().unwrap().release_all(1, &mut send);
+        MouseButtonHolds::forward(
+            &holds,
+            event(1, MOUSE_BUTTON_LEFT, MOUSE_TYPE_UP, true, true),
+            &mut send,
+        );
+        holds.lock().unwrap().release_all(1, &mut send);
+        holds.lock().unwrap().release_all(2, &mut send);
+        assert_eq!(
+            sent,
+            [
+                (1, MOUSE_TYPE_UP | (MOUSE_BUTTON_RIGHT << 3), true, false),
+                (1, MOUSE_TYPE_UP | (MOUSE_BUTTON_LEFT << 3), false, true),
+                (2, MOUSE_TYPE_UP | (MOUSE_BUTTON_LEFT << 3), true, false),
+            ],
+        );
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn mapped_keys_are_released_on_disconnect_without_releasing_another_controller() {
+        let holds = Mutex::default();
+        let mut first = HeldKeys::default();
+        let mut second = HeldKeys::default();
+        let mut emitted = Vec::new();
+        let event = |code, down| KeyEvent {
+            down,
+            mode: KeyboardMode::Map.into(),
+            union: Some(key_event::Union::Chr(code)),
+            ..Default::default()
+        };
+        let repeated = event(30, true);
+        for key in [&repeated, &repeated, &event(42, true)] {
+            first.forward(key, &holds, |key| emitted.push((key.chr(), key.down)));
+        }
+        second.forward(&repeated, &holds, |key| emitted.push((key.chr(), key.down)));
+        assert_eq!(emitted, [(30, true), (30, true), (42, true), (30, true)]);
+
+        emitted.clear();
+        first.release_all(&holds, |key| emitted.push((key.chr(), key.down)));
+        assert_eq!(emitted, [(42, false)]);
+
+        first.forward(&event(30, false), &holds, |key| emitted.push((key.chr(), key.down)));
+        assert_eq!(emitted, [(42, false)]);
+        second.release_all(&holds, |key| emitted.push((key.chr(), key.down)));
+        assert_eq!(emitted, [(42, false), (30, false)]);
+        assert!(holds.lock().unwrap().is_empty());
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn repeated_legacy_control_keys_are_released_by_their_last_controller() {
+        let holds = Mutex::default();
+        let mut first = HeldKeys::default();
+        let mut second = HeldKeys::default();
+        let mut emitted = Vec::new();
+        let event = |key, down| KeyEvent {
+            down,
+            mode: KeyboardMode::Legacy.into(),
+            union: Some(key_event::Union::ControlKey(EnumOrUnknown::new(key))),
+            ..Default::default()
+        };
+        let arrow_down = event(ControlKey::DownArrow, true);
+        let arrow_up = event(ControlKey::DownArrow, false);
+        let backspace = event(ControlKey::Backspace, true);
+        let action = event(ControlKey::LockScreen, true);
+        let mut send = |key: &KeyEvent| emitted.push((key.control_key(), key.down));
+
+        first.forward(&arrow_down, &holds, &mut send);
+        first.forward(&arrow_down, &holds, &mut send);
+        first.forward(&backspace, &holds, &mut send);
+        second.forward(&arrow_down, &holds, &mut send);
+        first.forward(&action, &holds, &mut send);
+        first.release_all(&holds, &mut send);
+        first.forward(&arrow_up, &holds, &mut send);
+        assert_eq!(emitted.len(), 6);
+        assert_eq!(emitted.last(), Some(&(ControlKey::Backspace, false)));
+        second.release_all(&holds, |key| emitted.push((key.control_key(), key.down)));
+
+        assert_eq!(
+            emitted,
+            [
+                (ControlKey::DownArrow, true),
+                (ControlKey::DownArrow, true),
+                (ControlKey::Backspace, true),
+                (ControlKey::DownArrow, true),
+                (ControlKey::LockScreen, true),
+                (ControlKey::Backspace, false),
+                (ControlKey::DownArrow, false),
+            ]
+        );
+        assert!(holds.lock().unwrap().is_empty());
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn translated_raw_keys_share_hold_ownership_with_mapped_keys() {
+        let holds = Mutex::default();
+        let mut translated = HeldKeys::default();
+        let mut mapped = HeldKeys::default();
+        let mut events = Vec::new();
+        let mut send = |event: &KeyEvent| events.push((event.mode, event.union.clone(), event.down));
+        let raw = |mode: KeyboardMode, code| KeyEvent {
+            down: true,
+            mode: mode.into(),
+            union: Some(key_event::Union::Chr(code)),
+            ..Default::default()
+        };
+        translated.forward(&raw(KeyboardMode::Translate, 42), &holds, &mut send);
+        translated.forward(&raw(KeyboardMode::Translate, 56), &holds, &mut send);
+        translated.forward(&raw(KeyboardMode::Translate, 56), &holds, &mut send);
+        translated.forward(
+            &KeyEvent {
+                down: true,
+                mode: KeyboardMode::Translate.into(),
+                union: Some(key_event::Union::Seq("abc".into())),
+                ..Default::default()
+            },
+            &holds,
+            &mut send,
+        );
+        mapped.forward(&raw(KeyboardMode::Map, 56), &holds, &mut send);
+        translated.release_all(&holds, &mut send);
+        mapped.release_all(&holds, &mut send);
+
+        assert_eq!(events.iter().filter(|(_, _, down)| *down).count(), 5);
+        assert_eq!(
+            events
+                .into_iter()
+                .filter(|(_, _, down)| !*down)
+                .collect::<Vec<_>>(),
+            [
+                (
+                    KeyboardMode::Translate.into(),
+                    Some(key_event::Union::Chr(42)),
+                    false,
+                ),
+                (
+                    KeyboardMode::Map.into(),
+                    Some(key_event::Union::Chr(56)),
+                    false,
+                ),
+            ],
+        );
+        assert!(holds.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn login_scope_latches_session_scope_across_login_retries() {
@@ -6076,6 +6660,12 @@ mod test {
                     (
                         misc_msg(|m| m.set_toggle_virtual_display(ToggleVirtualDisplay::new())),
                         Some("misc.toggle_virtual_display"),
+                    ),
+                    (
+                        misc_msg(|m| {
+                            m.set_virtual_display_mode_request(VirtualDisplayModeRequest::new())
+                        }),
+                        Some("misc.virtual_display_mode_request"),
                     ),
                     (
                         misc_msg(|m| m.set_change_resolution(Resolution::new())),
@@ -6339,6 +6929,8 @@ mod test {
             conn_id,
             conn_type,
             session_key,
+            #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+            desktop_file_drop: None,
         };
         let mine = key(7, "peer");
         let remote = AuthConnType::Remote;
@@ -6357,5 +6949,51 @@ mod test {
         // is all three fields, and either of those is someone else's screen to lock.
         assert!(!replaced_by(&conn(3, remote, key(8, "peer")), 2, &mine));
         assert!(!replaced_by(&conn(3, remote, key(7, "other")), 2, &mine));
+    }
+
+    #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+    #[test]
+    fn desktop_file_offer_goes_only_to_the_selected_connection() {
+        let (selected_tx, mut selected_rx) = mpsc::unbounded_channel();
+        let (other_tx, mut other_rx) = mpsc::unbounded_channel();
+        let selected = i32::MAX - 10;
+        let other = selected - 1;
+        let entries = [(selected, selected_tx), (other, other_tx)];
+        AUTHED_CONNS.lock().unwrap().extend(entries.into_iter().map(
+            |(conn_id, sender)| AuthedConn {
+                conn_id,
+                conn_type: AuthConnType::Remote,
+                session_key: SessionKey {
+                    peer_id: conn_id.to_string(),
+                    name: "Controller".into(),
+                    session_id: conn_id as u64,
+                },
+                desktop_file_drop: Some(("127.0.0.1".into(), sender)),
+            },
+        ));
+        let drop = DesktopFileDrop {
+            items: vec![DesktopFileDropItem {
+                path: "/example/report.txt".into(),
+                name: "report.txt".into(),
+                size: 5,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let delivery = send_desktop_file_drop(selected, drop.clone());
+        let received = selected_rx.try_recv();
+        let unselected = other_rx.try_recv();
+        AUTHED_CONNS
+            .lock()
+            .unwrap()
+            .retain(|entry| entry.conn_id != selected && entry.conn_id != other);
+
+        assert!(delivery.is_ok());
+        assert_eq!(
+            received.unwrap().1.misc().desktop_file_drop(),
+            &drop,
+        );
+        assert!(unselected.is_err());
+        assert!(send_desktop_file_drop(selected, drop).is_err());
     }
 }

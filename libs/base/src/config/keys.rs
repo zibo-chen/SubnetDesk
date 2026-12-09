@@ -52,6 +52,7 @@ pub const OPTION_ALLOW_SCOPE_VIOLATION_CLOSE: &str = "allow-scope-violation-clos
 pub const OPTION_ALLOW_SCOPE_VIOLATION_ALARM: &str = "allow-scope-violation-alarm";
 pub const OPTION_ALLOW_REMOTE_CONFIG_MODIFICATION: &str = "allow-remote-config-modification";
 pub const OPTION_LAN_DEVICE_ADDRESSES: &str = "lan-device-addresses";
+pub const OPTION_LAN_SOCKS5_PROXY: &str = "lan-socks5-proxy";
 pub const OPTION_ENABLE_LAN_DISCOVERY: &str = "lan-discovery-enabled";
 pub const OPTION_WEB_ACCESS_ENABLED: &str = "web-access-enabled";
 pub const OPTION_WEB_LISTEN_PORT: &str = "web-listen-port";
@@ -90,6 +91,8 @@ pub const OPTION_PRESET_DEVICE_USERNAME: &str = "preset-device-username";
 pub const OPTION_PRESET_DEVICE_NAME: &str = "preset-device-name";
 pub const OPTION_PRESET_NOTE: &str = "preset-note";
 pub const OPTION_ENABLE_DIRECTX_CAPTURE: &str = "enable-directx-capture";
+pub const OPTION_ALLOW_INSTALL_VIRTUAL_DISPLAY_DRIVER: &str =
+    "allow-install-virtual-display-driver";
 pub const OPTION_ENABLE_ANDROID_SOFTWARE_ENCODING_HALF_SCALE: &str =
     "enable-android-software-encoding-half-scale";
 pub const OPTION_ENABLE_TRUSTED_DEVICES: &str = "enable-trusted-devices";

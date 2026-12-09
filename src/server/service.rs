@@ -188,6 +188,20 @@ impl<T: Subscriber + From<ConnInner>> ServiceTmpl<T> {
         self.0.read().unwrap().has_subscribes()
     }
 
+    pub(super) fn with_subscriber_ids<R>(
+        &self,
+        read: impl FnOnce(&mut dyn Iterator<Item = i32>) -> R,
+    ) -> R {
+        let state = self.0.read().unwrap();
+        read(
+            &mut state
+                .subscribes
+                .keys()
+                .chain(state.new_subscribes.keys())
+                .copied(),
+        )
+    }
+
     pub fn snapshot<F>(&self, callback: F) -> ResultType<()>
     where
         F: FnMut(ServiceSwap<T>) -> ResultType<()>,

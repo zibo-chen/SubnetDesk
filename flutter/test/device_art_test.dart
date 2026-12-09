@@ -77,7 +77,7 @@ void main() {
           ],
           favorites: const [],
           onConnect: (_, __) {},
-          onFavorite: (_) {},
+          onFavorite: (_, __) {},
           onRefresh: () {},
           onSettings: () {},
         ),

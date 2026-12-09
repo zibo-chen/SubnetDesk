@@ -76,6 +76,16 @@ class Win7InstallerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "outside the runtime"):
                 packager.payload_files(package)
 
+    def test_rejects_a_declared_virtual_display_driver_that_is_missing(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            package = self.fixture(Path(temporary))
+            path = package / "app/build-provenance.json"
+            metadata = json.loads(path.read_text())
+            metadata["virtual_display_driver"] = {"minimum_windows_build": 19041}
+            path.write_text(json.dumps(metadata))
+            with self.assertRaisesRegex(ValueError, "driver payload is incomplete"):
+                packager.payload_files(package)
+
     def test_nsis_paths_escape_literal_dollars_and_quotes(self):
         self.assertEqual('price$$1$\\"', packager.nsis_literal('price$1"'))
 

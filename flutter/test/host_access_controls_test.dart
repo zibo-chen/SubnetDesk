@@ -36,7 +36,7 @@ Widget workspace({
           recent: const [],
           favorites: const [],
           onConnect: (_, __) {},
-          onFavorite: (_) {},
+          onFavorite: (_, __) {},
           onRefresh: () {},
           onSettings: () {},
           hostAccess: state,

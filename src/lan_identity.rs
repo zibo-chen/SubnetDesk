@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use hbb_common::anyhow::Context;
 use hbb_common::{
     anyhow::{anyhow, bail},
     config::{LanIdentity, LocalConfig},
@@ -6,7 +8,9 @@ use hbb_common::{
 };
 use serde::Serialize;
 use uuid::Uuid;
-use zeroize::{Zeroize, Zeroizing};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 const MAX_IDENTITY_NAME_LEN: usize = 64;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -49,10 +53,28 @@ fn validate_identity_id(identity_id: &str) -> ResultType<String> {
     Ok(identity_id)
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn keyring_entry(identity_id: &str) -> ResultType<keyring::Entry> {
     keyring::Entry::new(LAN_IDENTITY_KEYRING_SERVICE, identity_id)
         .map_err(|err| anyhow!("Failed to open the operating system credential store: {err}"))
+}
+
+fn store_password(identity_id: &str, password: &str) -> ResultType<()> {
+    #[cfg(windows)]
+    return crate::windows_lan_credentials::store(
+        LAN_IDENTITY_KEYRING_SERVICE,
+        identity_id,
+        password,
+    );
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    return keyring_entry(identity_id)?
+        .set_password(password)
+        .map_err(|err| anyhow!("Failed to save the LAN identity password: {err}"));
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = (identity_id, password);
+        bail!("LAN identities are not supported on this platform");
+    }
 }
 
 fn ensure_unique_name(name: &str, excluding_id: Option<&str>) -> ResultType<()> {
@@ -89,15 +111,7 @@ pub fn create(
     ensure_unique_name(&name, None)?;
     let identity_id = Uuid::new_v4().to_string();
 
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-    keyring_entry(&identity_id)?
-        .set_password(password)
-        .map_err(|err| anyhow!("Failed to save the LAN identity password: {err}"))?;
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    {
-        let _ = password;
-        bail!("LAN identities are not supported on this platform");
-    }
+    store_password(&identity_id, password)?;
 
     let now = hbb_common::get_time();
     LocalConfig::store_lan_identity(LanIdentity {
@@ -129,15 +143,7 @@ pub fn update(
 
     if let Some(password) = password {
         validate_password(password.as_bytes())?;
-        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-        keyring_entry(&identity_id)?
-            .set_password(password)
-            .map_err(|err| anyhow!("Failed to update the LAN identity password: {err}"))?;
-        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-        {
-            let _ = password;
-            bail!("LAN identities are not supported on this platform");
-        }
+        store_password(&identity_id, password)?;
     }
 
     identity.name = name;
@@ -158,7 +164,9 @@ pub fn delete(identity_id: &str) -> ResultType<()> {
         bail!("LAN identity does not exist");
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    #[cfg(windows)]
+    crate::windows_lan_credentials::delete(LAN_IDENTITY_KEYRING_SERVICE, &identity_id)?;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     match keyring_entry(&identity_id)?.delete_password() {
         Ok(()) | Err(keyring::Error::NoEntry) => {}
         Err(err) => bail!("Failed to delete the LAN identity password: {err}"),
@@ -199,7 +207,19 @@ pub fn load(identity_id: &str) -> ResultType<ResolvedLanIdentity> {
     let identity = LocalConfig::get_lan_identity(&identity_id)
         .ok_or_else(|| anyhow!("LAN identity does not exist"))?;
 
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    #[cfg(windows)]
+    {
+        let password =
+            crate::windows_lan_credentials::load(LAN_IDENTITY_KEYRING_SERVICE, &identity_id)?
+                .context("LAN identity password is missing")?;
+        validate_password(&password)?;
+        Ok(ResolvedLanIdentity {
+            id: identity_id,
+            username: identity.username,
+            password: password.to_vec(),
+        })
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let mut password =
             keyring_entry(&identity_id)?

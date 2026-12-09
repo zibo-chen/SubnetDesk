@@ -14,6 +14,7 @@ def required_assets(version):
         f"{prefix}-x86_64-setup.exe",
         f"{prefix}-universal-signed.apk",
         f"{prefix}-ios-arm64-unsigned.ipa",
+        f"subnetdesk-unattended-wayland-{version}-x86_64.deb",
         "subnetdesk-ios-installation.md",
     }
     for arch in ("x86_64", "aarch64"):

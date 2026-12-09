@@ -6,10 +6,14 @@ import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
+import 'package:flutter_hbb/common/widgets/subnet_ui.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/input_model.dart';
+import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/desktop/pages/remote_page.dart';
+import 'package:flutter_hbb/desktop/widgets/file_transfer_drop.dart';
+import 'package:flutter_hbb/desktop/widgets/remote_screen_wall.dart';
 import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
 import 'package:flutter_hbb/desktop/widgets/material_mod_popup_menu.dart'
@@ -21,6 +25,7 @@ import 'package:get/get.dart';
 import 'package:bot_toast/bot_toast.dart';
 
 import '../../common/widgets/dialog.dart';
+import '../../models/input_model.dart';
 import '../../models/platform_model.dart';
 
 class _MenuTheme {
@@ -43,10 +48,14 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
   final tabController =
       Get.put(DesktopTabController(tabType: DesktopTabType.remoteScreen));
   final contentKey = UniqueKey();
+  final _showScreenWall = false.obs;
+  final _wallInputSession = Rxn<FFI>();
+  final _openingFileOffer = false.obs;
   static const IconData selectedIcon = Icons.desktop_windows_sharp;
   static const IconData unselectedIcon = Icons.desktop_windows_outlined;
 
   String? peerId;
+  FFI? _activeInputSession;
   bool _isScreenRectSet = false;
   int? _display;
 
@@ -63,18 +72,24 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
     _isScreenRectSet = screenRect != null;
     _display = display as int?;
     tryMoveToScreenAndSetFullscreen(screenRect);
+    tabController.onSelected = (id) {
+      final state = tabController.state.value;
+      if (state.tabs.isEmpty || state.selectedTabInfo.key != id) return;
+      final remotePage = tabController.widget(id);
+      final ffi = remotePage is RemotePage ? remotePage.mountedFfi : null;
+      if (ffi != null && _showScreenWall.isFalse) {
+        if (_activeInputSession != ffi) {
+          _releaseActiveInput();
+          _activeInputSession = ffi;
+        }
+        bind.setCurSessionId(sessionId: ffi.sessionId);
+      }
+      WindowController.fromWindowId(params['windowId'])
+          .setTitle(getWindowNameWithId(id));
+      UnreadChatCountState.find(id).value = 0;
+    };
     if (peerId != null) {
       ConnectionTypeState.init(peerId!);
-      tabController.onSelected = (id) {
-        final remotePage = tabController.widget(id);
-        if (remotePage is RemotePage) {
-          final ffi = remotePage.ffi;
-          bind.setCurSessionId(sessionId: ffi.sessionId);
-        }
-        WindowController.fromWindowId(params['windowId'])
-            .setTitle(getWindowNameWithId(id));
-        UnreadChatCountState.find(id).value = 0;
-      };
       tabController.add(TabInfo(
         key: peerId!,
         label: peerId!,
@@ -136,11 +151,23 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
           mainAxisSize: MainAxisSize.min,
           children: [
             _RelativeMouseModeHint(tabController: tabController),
+            Obx(() {
+              final active = _showScreenWall.value;
+              if (!active && tabController.state.value.tabs.length < 2) {
+                return const SizedBox.shrink();
+              }
+              return ActionIcon(
+                message: active ? 'List View' : 'Grid View',
+                icon: active ? Icons.view_agenda_outlined : Icons.grid_view,
+                iconSize: 16,
+                onTap: active ? _closeScreenWall : _openScreenWall,
+              );
+            }),
             const AddButton(),
           ],
         ),
         selectedBorderColor: MyTheme.accent,
-        pageViewBuilder: (pageView) => pageView,
+        pageViewBuilder: _buildSessionViews,
         labelGetter: DesktopTab.tablabelGetter,
         tabBuilder: (key, icon, label, themeConf) => Obx(() {
           final connectionType = ConnectionTypeState.find(key);
@@ -236,6 +263,220 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
               enableResizeEdges: subWindowManagerEnableResizeEdges,
               windowId: stateGlobal.windowId,
             ));
+  }
+
+  Widget _buildSessionViews(Widget tabView) => Obx(() {
+        final visible = _showScreenWall.value;
+        final state = tabController.state.value;
+        final recipient = _desktopFileRecipient();
+        final wall = RemoteScreenWall(
+          tabView: tabView,
+          visible: visible,
+          tiles: visible
+              ? [
+                  for (final (index, tab) in state.tabs.indexed)
+                    _buildScreenWallTile(tab, index == state.selected),
+                ]
+              : const [],
+        );
+        return RemoteDesktopFileDrop(
+          enabled: recipient != null,
+          recipient: recipient,
+          onDrop: (paths) async {
+            if (recipient == null || _desktopFileRecipient() != recipient) {
+              return;
+            }
+            try {
+              await connect(context, recipient.fingerprint,
+                  isFileTransfer: true, droppedFiles: paths);
+            } catch (e) {
+              debugPrint('Could not open file transfer for dropped files: $e');
+              if (mounted) {
+                showToast(subnetText(
+                    context, '无法打开文件传输窗口', 'Could not open file transfer'));
+              }
+            }
+          },
+          child: Stack(
+            fit: StackFit.passthrough,
+            children: [
+              wall,
+              if (recipient != null)
+                Positioned(
+                  bottom: 20,
+                  left: 20,
+                  right: 20,
+                  child: _incomingFileOffer(recipient.session),
+                ),
+            ],
+          ),
+        );
+      });
+
+  Widget _incomingFileOffer(FFI ffi) {
+    final offers = ffi.ffiModel.desktopFileDrops;
+    if (offers.isEmpty) return const SizedBox.shrink();
+    final offer = offers.first;
+    final items = receivedDesktopFiles(
+      offer,
+      isWindows: ffi.ffiModel.pi.platform == kPeerPlatformWindows,
+    ).items;
+    final opened = _openingFileOffer.value;
+    final names = items.map((item) => item.name).join(', ');
+    String label(String zh, String en) => subnetText(context, zh, en);
+    return Align(
+      alignment: Alignment.bottomCenter,
+      child: Material(
+        color: Theme.of(context).colorScheme.secondaryContainer,
+        borderRadius: BorderRadius.circular(8),
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(items.isEmpty
+                  ? label('无法读取对方提供的文件', 'The offered files could not be read')
+                  : label('对方发送了 ${items.length} 项文件', '${items.length} items offered')),
+              if (names.isNotEmpty)
+                Text(names, maxLines: 2, overflow: TextOverflow.ellipsis),
+              Wrap(
+                spacing: 8,
+                children: [
+                  TextButton(
+                    onPressed: opened ? null : () => offers.remove(offer),
+                    child: Text(label('忽略', 'Dismiss')),
+                  ),
+                  FilledButton(
+                    onPressed: opened || items.isEmpty
+                        ? null
+                        : () => _openFileOffer(ffi, offer),
+                    child: Text(label('选择保存位置', 'Choose where to save')),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openFileOffer(FFI ffi, String offer) async {
+    final recipient = _desktopFileRecipient();
+    if (_openingFileOffer.value ||
+        recipient == null ||
+        recipient.session != ffi) {
+      return;
+    }
+    _openingFileOffer.value = true;
+    try {
+      final accepted = await connect(context, recipient.fingerprint,
+          isFileTransfer: true, offeredFiles: offer);
+      if (accepted == true) {
+        ffi.ffiModel.desktopFileDrops.remove(offer);
+      } else if (mounted) {
+        showToast(subnetText(
+            context,
+            '文件传输窗口暂时无法接收，请稍后重试',
+            'File transfer could not accept these files. Try again shortly.'));
+      }
+    } catch (e) {
+      debugPrint('Could not open file transfer for offered files: $e');
+      if (mounted) {
+        showToast(subnetText(
+            context, '无法打开文件传输窗口', 'Could not open file transfer'));
+      }
+    } finally {
+      if (mounted) _openingFileOffer.value = false;
+    }
+  }
+
+  ({FFI session, String fingerprint})? _desktopFileRecipient() {
+    final state = tabController.state.value;
+    if (_showScreenWall.value || state.tabs.isEmpty) return null;
+    final page = state.selectedTabInfo.page as RemotePage;
+    final ffi = page.mountedFfi;
+    if (ffi == null ||
+        ffi.closed ||
+        !ffi.ffiModel.pi.isSet.value ||
+        ffi.ffiModel.waitForFirstImage.value ||
+        ffi.ffiModel.viewOnly ||
+        ffi.inputModel.relativeMouseMode.value) {
+      return null;
+    }
+    final fingerprint = FingerprintState.find(page.id).value;
+    return fingerprint.isEmpty ? null : (session: ffi, fingerprint: fingerprint);
+  }
+
+  Widget _buildScreenWallTile(TabInfo tab, bool selected) {
+    final ffi = (tab.page as RemotePage).mountedFfi;
+    final controlling = ffi != null && identical(_wallInputSession.value, ffi);
+    final canControl = ffi != null && RemoteScreenWallPreview.canControl(ffi);
+    return RemoteScreenWallTile(
+      key: ValueKey(tab.key),
+      label: DesktopTab.tablabelGetter(tab.key).value,
+      openLabel: translate('Open'),
+      selected: selected && _wallInputSession.value == null,
+      controlling: controlling,
+      controlLabel: controlling
+          ? subnetText(context, '停止控制', 'Stop controlling')
+          : subnetText(context, '控制此设备', 'Control this device'),
+      onControl: controlling || canControl
+          ? () => _setWallInputSession(controlling ? null : ffi)
+          : null,
+      onOpen: () {
+        _setWallInputSession(null);
+        _showScreenWall.value = false;
+        tabController.jumpToByKey(tab.key);
+      },
+      preview: ffi == null
+          ? null
+          : RemoteScreenWallPreview(
+              ffi: ffi,
+              acceptsInput: controlling && canControl
+                  ? () => _showScreenWall.isTrue &&
+                      identical(_wallInputSession.value, ffi) &&
+                      RemoteScreenWallPreview.canControl(ffi)
+                  : null,
+            ),
+    );
+  }
+
+  void _setWallInputSession(FFI? next) {
+    final previous = _wallInputSession.value;
+    if (identical(next, previous)) return;
+    if (next != null && !RemoteScreenWallPreview.canControl(next)) return;
+    if (previous != null) previous.inputModel.setScreenWallFocus(false);
+    _wallInputSession.value = next;
+  }
+
+  void _openScreenWall() {
+    if (tabController.length < 2) return;
+    final page = tabController.state.value.selectedTabInfo.page as RemotePage;
+    _releaseActiveInput(fallback: page.mountedFfi);
+    InputModel.clearDesktopSystemKeyTarget();
+    FocusManager.instance.primaryFocus?.unfocus();
+    _showScreenWall.value = true;
+  }
+
+  void _releaseActiveInput({FFI? fallback}) {
+    final active = _activeInputSession ?? fallback;
+    _activeInputSession = null;
+    if (active == null || active.closed) return;
+    final input = active.inputModel;
+    if (input.relativeMouseMode.value) {
+      input.exitRelativeMouseModeWithKeyRelease();
+    }
+    input.enterOrLeave(false, releaseImmediately: true);
+  }
+
+  void _closeScreenWall() {
+    _setWallInputSession(null);
+    _showScreenWall.value = false;
+    final state = tabController.state.value;
+    if (state.tabs.isNotEmpty) {
+      tabController.onSelected?.call(state.selectedTabInfo.key);
+    }
   }
 
   // Note: Some dup code to ../widgets/remote_toolbar
@@ -356,7 +597,10 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
   }
 
   void onRemoveId(String id) async {
+    if (_wallInputSession.value?.id == id) _setWallInputSession(null);
     if (tabController.state.value.tabs.isEmpty) {
+      _showScreenWall.value = false;
+      _activeInputSession = null;
       // Keep calling until the window status is hidden.
       //
       // Workaround for Windows:
@@ -432,13 +676,16 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
       final displays = args['displays'];
       final screenRect = parseParamScreenRect(args);
       final prePeerCount = tabController.length;
+      if (prePeerCount == 0) _showScreenWall.value = false;
       Future.delayed(Duration.zero, () async {
         if (stateGlobal.fullscreen.isTrue) {
           await WindowController.fromWindowId(windowId()).setFullscreen(false);
           stateGlobal.setFullscreen(false, procWnd: false);
         }
-        await setNewConnectWindowFrame(windowId(), id!, prePeerCount,
-            WindowType.RemoteDesktop, display, screenRect);
+        if (_showScreenWall.isFalse) {
+          await setNewConnectWindowFrame(windowId(), id!, prePeerCount,
+              WindowType.RemoteDesktop, display, screenRect);
+        }
         Future.delayed(Duration(milliseconds: isWindows ? 100 : 0), () async {
           await windowOnTop(windowId());
         });
@@ -479,6 +726,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
     } else if (call.method == kWindowEventActiveSession) {
       final jumpOk = tabController.jumpToByKey(call.arguments);
       if (jumpOk) {
+        if (_showScreenWall.isTrue) _closeScreenWall();
         windowOnTop(windowId());
       }
       return jumpOk;
@@ -488,6 +736,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
       final display = args['display'];
       final jumpOk = tabController.jumpToByKeyAndDisplay(id, display);
       if (jumpOk) {
+        if (_showScreenWall.isTrue) _closeScreenWall();
         windowOnTop(windowId());
       }
       return jumpOk;
@@ -519,6 +768,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
         tabController.closeBy(id);
       }
     } else if (call.method == kWindowEventRemoteWindowCoords) {
+      if (_showScreenWall.isTrue || tabController.length == 0) return null;
       final remotePage =
           tabController.state.value.selectedTabInfo.page as RemotePage;
       final ffi = remotePage.ffi;

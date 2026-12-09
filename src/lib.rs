@@ -14,8 +14,11 @@ pub use self::server::*;
 mod client;
 #[cfg(target_os = "android")]
 mod android_credentials;
+#[cfg(windows)]
+mod windows_lan_credentials;
 /// cbindgen:ignore
 pub mod common;
+mod config_file;
 #[cfg(not(any(target_os = "ios")))]
 pub mod ipc;
 #[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
@@ -27,6 +30,7 @@ mod lan_identity;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod lan_mdns;
 mod lan_protocol;
+mod lan_proxy;
 mod lan_ui;
 mod host_permissions;
 mod lan_server;
@@ -55,6 +59,23 @@ mod clipboard;
 pub mod core_main;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod desktop_runtime;
+#[cfg(all(target_os = "linux", feature = "drm", feature = "flutter"))]
+static WAYLAND_GREETER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn is_wayland_greeter() -> bool {
+    #[cfg(all(target_os = "linux", feature = "drm", feature = "flutter"))]
+    return WAYLAND_GREETER.load(std::sync::atomic::Ordering::Acquire);
+    #[cfg(not(all(target_os = "linux", feature = "drm", feature = "flutter")))]
+    false
+}
+
+#[cfg(all(target_os = "linux", feature = "drm", feature = "flutter"))]
+pub(crate) fn mark_wayland_greeter() {
+    WAYLAND_GREETER.store(true, std::sync::atomic::Ordering::Release);
+}
+
+#[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+mod desktop_file_drop;
 mod lang;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod port_forward;
@@ -80,3 +101,5 @@ pub mod privacy_mode;
 
 #[cfg(windows)]
 pub mod virtual_display_manager;
+#[cfg(any(windows, test))]
+mod virtual_display_dpi;

@@ -1,12 +1,11 @@
-import 'dart:async';
-import 'dart:io';
 import 'dart:math';
 
 import 'package:extended_text/extended_text.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
+import 'package:flutter_hbb/common/widgets/subnet_ui.dart';
 import 'package:flutter_hbb/desktop/widgets/dragable_divider.dart';
+import 'package:flutter_hbb/desktop/widgets/file_transfer_drop.dart';
 import 'package:percent_indicator/percent_indicator.dart';
-import 'package:desktop_drop/desktop_drop.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -62,6 +61,28 @@ class FileManagerPage extends StatefulWidget {
   final String? password;
   final DesktopTabController? tabController;
   final SimpleWrapper<State<FileManagerPage>?> _lastState = SimpleWrapper(null);
+  final _droppedFiles = ValueNotifier<List<String>>([]);
+  final _offeredFiles = ValueNotifier<List<String>>([]);
+
+  void queueDroppedFiles(Iterable<String> paths) {
+    final files = nativeFileDropPaths(paths);
+    if (files.isEmpty) return;
+    _droppedFiles.value = {..._droppedFiles.value, ...files}.toList();
+  }
+
+  bool queueOfferedFiles(String? offer) {
+    final pending = _offeredFiles.value;
+    if (offer == null || pending.contains(offer)) return true;
+    if (pending.length >= 8) return false;
+    _offeredFiles.value = [...pending, offer];
+    return true;
+  }
+
+  void dismissFileOffer(String offer) {
+    _offeredFiles.value = _offeredFiles.value
+        .where((pending) => pending != offer)
+        .toList();
+  }
 
   FFI get ffi => (_lastState.value! as _FileManagerPageState)._ffi;
 
@@ -77,11 +98,11 @@ class _FileManagerPageState extends State<FileManagerPage>
     with AutomaticKeepAliveClientMixin, WidgetsBindingObserver {
   final _mouseFocusScope = Rx<MouseFocusScope>(MouseFocusScope.none);
 
-  final _dropMaskVisible = false.obs; // TODO impl drop mask
   final _overlayKeyState = OverlayKeyState();
   final _uniqueKey = UniqueKey();
 
   late FFI _ffi;
+  final _sendingDrop = false.obs;
 
   FileModel get model => _ffi.fileModel;
   JobController get jobController => model.jobController;
@@ -113,6 +134,8 @@ class _FileManagerPageState extends State<FileManagerPage>
 
   @override
   void dispose() {
+    widget._droppedFiles.dispose();
+    widget._offeredFiles.dispose();
     model.close().whenComplete(() {
       _ffi.close();
       _ffi.dialogManager.dismissAll();
@@ -159,13 +182,28 @@ class _FileManagerPageState extends State<FileManagerPage>
             children: [
               if (!isWeb)
                 Flexible(
-                    flex: 3,
-                    child: dropArea(FileManagerView(
-                        model.localController, _ffi, _mouseFocusScope))),
+                  flex: 3,
+                  child: Column(
+                    children: [
+                      _queuedTransfer(upload: false),
+                      Expanded(
+                        child: dropArea(FileManagerView(
+                            model.localController, _ffi, _mouseFocusScope)),
+                      ),
+                    ],
+                  ),
+                ),
               Flexible(
                   flex: 3,
-                  child: dropArea(FileManagerView(
-                      model.remoteController, _ffi, _mouseFocusScope))),
+                  child: Column(
+                    children: [
+                      if (!isWeb) _queuedTransfer(upload: true),
+                      Expanded(
+                        child: dropArea(FileManagerView(
+                            model.remoteController, _ffi, _mouseFocusScope)),
+                      ),
+                    ],
+                  )),
               Flexible(flex: 2, child: statusList())
             ],
           ),
@@ -174,17 +212,150 @@ class _FileManagerPageState extends State<FileManagerPage>
     ]);
   }
 
+  Widget _queuedTransfer({required bool upload}) =>
+      ValueListenableBuilder<List<String>>(
+    valueListenable: upload ? widget._droppedFiles : widget._offeredFiles,
+    builder: (context, files, _) {
+      if (files.isEmpty) return const SizedBox.shrink();
+      return Obx(() {
+        final controller = upload ? model.remoteController : model.localController;
+        final data = controller.directoryData();
+        final destination = data.directory.path;
+        final canTransfer = data.canReceiveFiles(destination) &&
+            _ffi.ffiModel.pi.isSet.value &&
+            (upload || model.remoteController.directory.value.path.isNotEmpty) &&
+            !_ffi.closed;
+        final sending = _sendingDrop.value;
+        String label(String zh, String en) => subnetText(context, zh, en);
+        return Material(
+          color: Theme.of(context).colorScheme.secondaryContainer,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(upload
+                    ? label('${files.length} 项等待上传',
+                        '${files.length} items to upload')
+                    : label('收到文件，可选择本机保存位置',
+                        'Files offered. Choose a folder on this device.')),
+                Text(
+                  canTransfer
+                      ? destination
+                      : upload
+                          ? label('请选择远端文件夹', 'Choose a remote folder')
+                          : label('请选择本机文件夹', 'Choose a local folder'),
+                  overflow: TextOverflow.ellipsis,
+                ),
+                Wrap(
+                  alignment: WrapAlignment.end,
+                  spacing: 8,
+                  children: [
+                    TextButton(
+                      onPressed: sending
+                          ? null
+                          : () {
+                              if (upload) {
+                                widget._droppedFiles.value = [];
+                              } else {
+                                widget.dismissFileOffer(files.first);
+                              }
+                            },
+                      child: Text(translate('Cancel')),
+                    ),
+                    FilledButton(
+                      onPressed: sending || !canTransfer
+                          ? null
+                          : () => _transferDroppedFiles(
+                                upload: upload,
+                                files: upload ? files : [files.first],
+                              ),
+                      child: Text(upload
+                          ? label('上传到此文件夹', 'Upload here')
+                          : label('保存到此文件夹', 'Save here')),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        );
+      });
+    },
+  );
+
+  Future<void> _transferDroppedFiles({
+    required bool upload,
+    required List<String> files,
+  }) async {
+    final queue = upload ? widget._droppedFiles : widget._offeredFiles;
+    final source = upload ? model.localController : model.remoteController;
+    final destination = (upload ? model.remoteController : model.localController)
+        .directoryData();
+    final destinationPath = destination.directory.path;
+    if (_sendingDrop.value ||
+        _ffi.closed ||
+        !_ffi.ffiModel.pi.isSet.value ||
+        (!upload && source.directory.value.path.isEmpty) ||
+        files.isEmpty ||
+        !files.every(queue.value.contains) ||
+        !destination.canReceiveFiles(destinationPath)) {
+      return;
+    }
+    _sendingDrop.value = true;
+    try {
+      final items = upload
+          ? await readNativeFileDrop(files)
+          : receivedDesktopFiles(files.single, isWindows: source.options.value.isWindows);
+      if (!mounted || _ffi.closed) return;
+      if (items.items.isEmpty) {
+        showToast(subnetText(
+            context, '无法读取拖入的文件', 'Could not read the dropped files'));
+        return;
+      }
+      final submittedPaths = await source.sendFiles(items, destination,
+          destinationPath: destinationPath);
+      if (!mounted || submittedPaths.isEmpty) return;
+      if (upload) {
+        queue.value = queue.value
+            .where((file) => !submittedPaths.contains(file))
+            .toList();
+      } else {
+        final remaining = remainingDesktopFileOffer(items, submittedPaths);
+        queue.value = {
+          for (final offer in queue.value)
+            if (offer != files.single)
+              offer
+            else if (remaining != null)
+              remaining,
+        }.toList();
+      }
+    } catch (e) {
+      debugPrint('Could not transfer dropped files: $e');
+      if (mounted) {
+        showToast(subnetText(
+            context, '无法传输拖入的文件', 'Could not transfer the dropped files'));
+      }
+    } finally {
+      if (mounted) _sendingDrop.value = false;
+    }
+  }
+
   Widget dropArea(FileManagerView fileView) {
-    return DropTarget(
-        onDragDone: (detail) =>
-            handleDragDone(detail, fileView.controller.isLocal),
-        onDragEntered: (enter) {
-          _dropMaskVisible.value = true;
-        },
-        onDragExited: (exit) {
-          _dropMaskVisible.value = false;
-        },
-        child: fileView);
+    if (isWeb) return fileView;
+    final destination = fileView.controller;
+    final target = FileTransferDropTarget(
+      source:
+          destination.isLocal ? model.remoteController : model.localController,
+      destination: destination,
+      child: fileView,
+    );
+    if (destination.isLocal) return target;
+    return NativeFileTransferDropTarget(
+      source: model.localController,
+      destination: destination,
+      child: target,
+    );
   }
 
   Widget generateCard(Widget child) {
@@ -226,7 +397,9 @@ class _FileManagerPageState extends State<FileManagerPage>
           controller: ScrollController(),
           itemBuilder: (BuildContext context, int index) {
             final item = jobs[index];
-            final status = item.getStatus();
+            final status = item.hasConflictingDestination
+                ? '${subnetText(context, '目标与另一项传输冲突', 'Destination conflicts with another transfer')} · ${item.to}'
+                : item.getStatus();
             return Padding(
               padding: const EdgeInsets.only(bottom: 5),
               child: generateCard(
@@ -316,7 +489,8 @@ class _FileManagerPageState extends State<FileManagerPage>
                           mainAxisAlignment: MainAxisAlignment.end,
                           children: [
                             Offstage(
-                              offstage: item.state != JobState.paused,
+                              offstage: item.state != JobState.paused ||
+                                  item.restoring,
                               child: MenuButton(
                                 tooltip: translate("Resume"),
                                 onPressed: () {
@@ -336,10 +510,13 @@ class _FileManagerPageState extends State<FileManagerPage>
                                 "assets/close.svg",
                                 colorFilter: svgColor(Colors.white),
                               ),
-                              onPressed: () {
-                                jobController.jobTable.removeAt(index);
-                                jobController.cancelJob(item.id);
-                              },
+                              onPressed: item.restoring
+                                  ? null
+                                  : () {
+                                      if (jobController.jobTable.remove(item)) {
+                                        jobController.cancelJob(item.id);
+                                      }
+                                    },
                               color: MyTheme.accent,
                               hoverColor: MyTheme.accent80,
                             ),
@@ -388,23 +565,6 @@ class _FileManagerPageState extends State<FileManagerPage>
                 : statusListView(jobController.jobTable),
           )),
     );
-  }
-
-  void handleDragDone(DropDoneDetails details, bool isLocal) {
-    if (isLocal) {
-      // ignore local
-      return;
-    }
-    final items = SelectedItems(isLocal: false);
-    for (var file in details.files) {
-      final f = File(file.path);
-      items.add(Entry()
-        ..path = file.path
-        ..name = file.name
-        ..size = FileSystemEntity.isDirectorySync(f.path) ? 0 : f.lengthSync());
-    }
-    final otherSideData = model.localController.directoryData();
-    model.remoteController.sendFiles(items, otherSideData);
   }
 }
 
@@ -1172,7 +1332,7 @@ class _FileManagerViewState extends State<FileManagerView> {
                 details.globalPosition.dy);
           }
 
-          return Padding(
+          final row = Padding(
             padding: EdgeInsets.symmetric(vertical: 1),
             child: Obx(() => Container(
                 decoration: BoxDecoration(
@@ -1299,6 +1459,21 @@ class _FileManagerViewState extends State<FileManagerView> {
                     ),
                   ],
                 ))),
+          );
+          if (isWeb || entry.isDrive) return row;
+          final draggable = FileTransferDraggable(
+            source: controller,
+            entry: entry,
+            child: row,
+          );
+          if (!entry.isDirectory) return draggable;
+          return FileTransferDropTarget(
+            source: isLocal
+                ? _ffi.fileModel.remoteController
+                : _ffi.fileModel.localController,
+            destination: controller,
+            folder: entry,
+            child: draggable,
           );
         });
 

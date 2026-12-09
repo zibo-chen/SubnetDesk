@@ -4,7 +4,15 @@ use base::message_proto::{message, video_frame, EncodedVideoFrame, Message};
 use hbb_common::anyhow::anyhow;
 use hbb_common::{bail, chrono, log, ResultType};
 #[cfg(feature = "hwcodec")]
-use hwcodec::mux::{MuxContext, Muxer};
+use hwcodec::mux::{
+    hwcodec_free_muxer, hwcodec_new_muxer, hwcodec_write_tail, hwcodec_write_video_frame,
+};
+#[cfg(feature = "hwcodec")]
+use std::{
+    convert::TryFrom,
+    ffi::{c_void, CString},
+    ptr::NonNull,
+};
 use std::{
     fs::{File, OpenOptions},
     io,
@@ -371,63 +379,98 @@ impl Drop for WebmRecorder {
 
 #[cfg(feature = "hwcodec")]
 struct HwRecorder {
-    muxer: Option<Muxer>,
+    muxer: NonNull<c_void>,
     ctx: RecorderContext,
     ctx2: RecorderContext2,
     written: bool,
-    key: bool,
+    first_pts: Option<i64>,
+    last_pts: i64,
     start: Instant,
 }
 
 #[cfg(feature = "hwcodec")]
 impl RecorderApi for HwRecorder {
     fn new(ctx: RecorderContext, ctx2: RecorderContext2) -> ResultType<Self> {
-        let muxer = Muxer::new(MuxContext {
-            filename: ctx2.filename.clone(),
-            width: ctx2.width,
-            height: ctx2.height,
-            is265: ctx2.format == CodecFormat::H265,
-            framerate: crate::hwcodec::DEFAULT_FPS as _,
+        let filename = CString::new(ctx2.filename.as_str())?;
+        let width = i32::try_from(ctx2.width)?;
+        let height = i32::try_from(ctx2.height)?;
+        // The native muxer opens the file before returning and owns the handle.
+        let muxer = NonNull::new(unsafe {
+            hwcodec_new_muxer(
+                filename.as_ptr(),
+                width,
+                height,
+                i32::from(ctx2.format == CodecFormat::H265),
+                crate::hwcodec::DEFAULT_FPS,
+            )
         })
-        .map_err(|_| anyhow!("Failed to create hardware muxer"))?;
+        .ok_or_else(|| anyhow!("Failed to create hardware muxer"))?;
         Ok(HwRecorder {
-            muxer: Some(muxer),
+            muxer,
             ctx,
             ctx2,
             written: false,
-            key: false,
+            first_pts: None,
+            last_pts: 0,
             start: Instant::now(),
         })
     }
 
     fn write_video(&mut self, frame: &EncodedVideoFrame) -> bool {
-        if frame.key {
-            self.key = true;
-        }
-        if self.key {
-            let ok = self
-                .muxer
-                .as_mut()
-                .map(|m| m.write_video(&frame.data, frame.key).is_ok())
-                .unwrap_or_default();
-            if ok {
-                self.written = true;
+        let Ok(length) = i32::try_from(frame.data.len()) else {
+            return false;
+        };
+        let pts = match self.first_pts {
+            Some(first) => {
+                let (Some(pts), Some(next)) =
+                    (frame.pts.checked_sub(first), self.last_pts.checked_add(1))
+                else {
+                    return false;
+                };
+                // The MP4 muxer requires increasing timestamps. Keep equal
+                // source timestamps one millisecond apart instead of a frame at 30 FPS.
+                pts.max(next)
             }
-            ok
-        } else {
-            false
+            None if frame.key => {
+                self.first_pts = Some(frame.pts);
+                0
+            }
+            None => return false,
+        };
+        self.last_pts = pts;
+        // The native muxer consumes the borrowed frame synchronously.
+        let result = unsafe {
+            hwcodec_write_video_frame(
+                self.muxer.as_ptr(),
+                frame.data.as_ptr(),
+                length,
+                pts,
+                i32::from(frame.key),
+            )
+        };
+        if result != 0 {
+            log::error!("Could not write recording frame: {result}");
+            return false;
         }
+        self.written = true;
+        true
     }
 }
 
 #[cfg(feature = "hwcodec")]
 impl Drop for HwRecorder {
     fn drop(&mut self) {
-        self.muxer.as_mut().map(|m| m.write_tail().ok());
+        // Finalize and close the file before trying to remove it on Windows.
+        let result = unsafe {
+            let result = hwcodec_write_tail(self.muxer.as_ptr());
+            hwcodec_free_muxer(self.muxer.as_ptr());
+            result
+        };
+        if result != 0 {
+            log::error!("Could not finalize recording: {result}");
+        }
         let mut state = RecordState::WriteTail;
         if !self.written || self.start.elapsed().as_secs() < MIN_SECS {
-            // The process cannot access the file because it is being used by another process
-            self.muxer = None;
             std::fs::remove_file(&self.ctx2.filename).ok();
             state = RecordState::RemoveFile;
         }

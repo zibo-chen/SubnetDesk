@@ -133,17 +133,15 @@ class DesktopTabController {
     if (!isDesktop) return;
     final len = state.value.tabs.length;
     if (index < 0 || index > len - 1) return;
-    final key = state.value.tabs[index].key;
     final currentSelected = state.value.selected;
-    int toIndex = 0;
-    if (index == len - 1) {
-      toIndex = max(0, currentSelected - 1);
-    } else if (index < len - 1 && index < currentSelected) {
-      toIndex = max(0, currentSelected - 1);
-    }
-    state.value.tabs.removeAt(index);
-    state.value.scrollController.itemCount = state.value.tabs.length;
-    jumpTo(toIndex);
+    final key = state.value.tabs.removeAt(index).key;
+    final remaining = state.value.tabs.length;
+    state.value.scrollController.itemCount = remaining;
+    // Keep the same tab selected after a different tab closes. If the selected
+    // tab closes, take its neighbor at the same index or the last tab.
+    final nextSelected =
+        index < currentSelected ? currentSelected - 1 : currentSelected;
+    jumpTo(max(0, min(nextSelected, remaining - 1)));
     onRemoved?.call(index, key);
   }
 
@@ -169,8 +167,8 @@ class DesktopTabController {
         }));
       }
     });
-    if ((isDesktop && (bind.isIncomingOnly() || bind.isOutgoingOnly())) ||
-        callOnSelected) {
+    if (callOnSelected ||
+        (isDesktop && (bind.isIncomingOnly() || bind.isOutgoingOnly()))) {
       if (state.value.tabs.length > index) {
         final key = state.value.tabs[index].key;
         onSelected?.call(key);
@@ -547,6 +545,34 @@ class _DesktopTabState extends State<DesktopTab>
 
   List<Widget> _tabWidgets = [];
   Widget _buildPageView() {
+    if (tabType == DesktopTabType.remoteScreen) {
+      return ColoredBox(
+        color: kColorCanvas,
+        child: Obx(() {
+          final tabs = state.value.tabs;
+          if (tabs.isEmpty) return const SizedBox.expand();
+          final selected = state.value.selected;
+          // A remote page starts its session on mount. The screen wall needs
+          // those sessions even when their tabs have never been selected.
+          // Keep the keys on direct stack children so closing another tab
+          // cannot remount a surviving page when its index changes.
+          return Stack(
+            fit: StackFit.expand,
+            children: [
+              for (final (index, tab) in tabs.indexed)
+                Offstage(
+                  key: ObjectKey(tab.page),
+                  offstage: index != selected,
+                  child: ExcludeFocus(
+                    excluding: index != selected,
+                    child: tab.page,
+                  ),
+                ),
+            ],
+          );
+        }),
+      );
+    }
     final child = Container(
         child: Obx(() => PageView(
             controller: state.value.pageController,
@@ -578,11 +604,7 @@ class _DesktopTabState extends State<DesktopTab>
                 return newList;
               }
             }())));
-    if (tabType == DesktopTabType.remoteScreen) {
-      return Container(color: kColorCanvas, child: child);
-    } else {
-      return child;
-    }
+    return child;
   }
 
   /// Check whether to show ListView

@@ -70,10 +70,10 @@ lazy_static::lazy_static! {
 lazy_static::lazy_static! {
     static ref OPTION_SYNCED: Arc<Mutex<bool>> = Default::default();
     static ref OPTIONS : Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(Config::get_options()));
-    static ref LAN_SERVER_RUNTIME_STATUS: Arc<Mutex<(String, String)>> = Arc::new(Mutex::new((
-        crate::lan_server::RUNTIME_STATE_STARTING.to_owned(),
-        String::new(),
-    )));
+    static ref LAN_SERVER_RUNTIME_STATUS: Mutex<crate::lan_server::LanServerRuntimeStatus> =
+        Mutex::new(crate::lan_server::LanServerRuntimeStatus::new(
+            crate::lan_server::RUNTIME_STATE_STARTING, String::new(),
+        ));
     pub static ref SENDER : Mutex<mpsc::UnboundedSender<ipc::Data>> = Mutex::new(check_connect_status(true));
     static ref CHILDREN : Children = Default::default();
 }
@@ -257,7 +257,11 @@ pub fn set_kb_layout_type(kb_layout_type: String) {
 
 #[inline]
 pub fn get_peer_option(id: String, name: String) -> String {
-    let c = PeerConfig::load(&id);
+    let c = if name == "alias" {
+        get_peer(id)
+    } else {
+        PeerConfig::load(&id)
+    };
     c.options.get(&name).unwrap_or(&"".to_owned()).to_owned()
 }
 
@@ -282,13 +286,27 @@ pub fn set_peer_flutter_option(id: String, name: String, value: String) {
 
 #[inline]
 pub fn set_peer_option(id: String, name: String, value: String) {
-    let mut c = PeerConfig::load(&id);
+    if name == "alias" {
+        if let Err(err) = set_peer_alias(id, value) {
+            log::error!("Saving device alias: {err}");
+        }
+        return;
+    }
+    store_peer_option(&id, name, value);
+}
+
+pub(crate) fn set_peer_alias(id: String, alias: String) -> hbb_common::ResultType<()> {
+    crate::lan_devices::set_alias(&id, alias)
+}
+
+fn store_peer_option(id: &str, name: String, value: String) {
+    let mut c = PeerConfig::load(id);
     if value.is_empty() {
         c.options.remove(&name);
     } else {
         c.options.insert(name, value);
     }
-    c.store(&id);
+    c.store(id);
 }
 
 #[inline]
@@ -494,43 +512,48 @@ pub fn get_connect_status() -> UiStatus {
 
 #[inline]
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn get_lan_server_runtime_status() -> (String, String) {
+pub(crate) fn get_lan_server_runtime_status() -> crate::lan_server::LanServerRuntimeStatus {
     if crate::desktop_runtime::is_host() {
-        let status = crate::lan_server::LanServer::runtime_status();
-        return (status.state, status.last_error);
+        return crate::lan_server::LanServer::runtime_status();
     }
     LAN_SERVER_RUNTIME_STATUS.lock().unwrap().clone()
 }
 
 #[inline]
 pub fn get_peer(id: String) -> PeerConfig {
-    PeerConfig::load(&id)
+    let mut config = PeerConfig::load(&id);
+    if let Some(alias) = crate::lan_devices::alias(&id) {
+        config.options.insert("alias".to_owned(), alias);
+    }
+    config
 }
 
 #[inline]
 pub fn get_fav() -> Vec<String> {
-    LocalConfig::get_fav()
+    crate::lan_devices::favorites_for_ui()
+}
+
+pub(crate) fn remove_saved_peer(id: &str) -> hbb_common::ResultType<()> {
+    let stable_id = crate::lan_devices::remove_recent(id)?;
+    PeerConfig::remove(&stable_id);
+    if stable_id != id {
+        PeerConfig::remove(id);
+    }
+    LocalConfig::remove_recent_lan_endpoint(&stable_id);
+    Ok(())
 }
 
 #[inline]
 pub fn store_fav(fav: Vec<String>) {
-    let previous = LocalConfig::get_fav();
-    let mut saved = Vec::new();
-    for id in fav {
-        let id = if crate::lan_devices::valid_fingerprint(&id) {
-            id.to_ascii_lowercase()
-        } else if previous.contains(&id) {
-            // Preserve unresolved legacy favorites until their identity is verified.
-            id
-        } else {
-            log::warn!("Cannot favorite a device without a fingerprint");
-            continue;
-        };
-        if !saved.contains(&id) {
-            saved.push(id);
-        }
+    if let Err(err) = crate::lan_devices::replace_favorites(fav) {
+        log::error!("Saving favorite devices: {err}");
     }
-    LocalConfig::set_fav(saved);
+}
+
+pub(crate) fn get_saved_lan_peers(favorites_only: bool) -> Vec<serde_json::Value> {
+    let discovered = crate::lan::load_discovered_peers();
+    let now = hbb_common::get_time();
+    crate::lan_devices::saved_peers(favorites_only, &discovered, now)
 }
 
 #[inline]
@@ -640,11 +663,8 @@ pub fn peer_exists(id: &str) -> bool {
 #[inline]
 pub fn get_lan_peers() -> Vec<serde_json::Value> {
     let now = hbb_common::get_time();
-    let peers = config::LanPeers::load().peers;
-    crate::lan_devices::discovered_peers(&peers, now).unwrap_or_else(|err| {
-        log::error!("Loading discovered devices: {err}");
-        peers.iter().map(|peer| discovery_peer_to_json(peer, now)).collect()
-    })
+    let peers = crate::lan::load_discovered_peers();
+    crate::lan_devices::discovered_peers(&peers, now)
 }
 
 pub(crate) fn discovery_peer_to_json(peer: &config::DiscoveryPeer, now: i64) -> serde_json::Value {
@@ -694,9 +714,12 @@ mod discovery_payload_tests {
 
 #[inline]
 pub fn remove_discovered(id: String) {
-    let mut peers = config::LanPeers::load().peers;
-    peers.retain(|x| x.id != id && !x.fingerprint.eq_ignore_ascii_case(&id));
-    config::LanPeers::store(&peers);
+    if let Err(err) = crate::lan::update_discovery_cache(|mut peers| {
+        peers.retain(|peer| peer.id != id && !peer.fingerprint.eq_ignore_ascii_case(&id));
+        peers
+    }) {
+        log::warn!("Could not remove the discovered device: {err}");
+    }
 }
 
 #[inline]
@@ -1101,6 +1124,7 @@ async fn check_connect_status_(reconnect: bool, rx: mpsc::UnboundedReceiver<ipc:
 
     loop {
         if let Ok(mut c) = ipc::connect(1000, "").await {
+            let mut legacy_lan_status = false;
             let mut timer = crate::rustdesk_interval(time::interval(time::Duration::from_secs(1)));
             loop {
                 tokio::select! {
@@ -1126,8 +1150,27 @@ async fn check_connect_status_(reconnect: bool, rx: mpsc::UnboundedReceiver<ipc:
                             Ok(Some(ipc::Data::VideoConnCount(Some(n)))) => {
                                 video_conn_count = n;
                             }
-                            Ok(Some(ipc::Data::LanServerStatus(Some(status)))) => {
-                                *LAN_SERVER_RUNTIME_STATUS.lock().unwrap() = status;
+                            Ok(Some(ipc::Data::Config((name, value)))) if name == ipc::LAN_SERVER_RUNTIME_KEY => {
+                                let snapshot = value.and_then(|value| {
+                                    match serde_json::from_str(&value) {
+                                        Ok(snapshot) => Some(snapshot),
+                                        Err(err) => {
+                                            log::warn!("Could not read LAN server status: {err}");
+                                            None
+                                        }
+                                    }
+                                });
+                                if let Some(snapshot) = snapshot {
+                                    *LAN_SERVER_RUNTIME_STATUS.lock().unwrap() = snapshot;
+                                } else {
+                                    // An older host returns an empty value for unknown configuration keys.
+                                    legacy_lan_status = true;
+                                    c.send(&ipc::Data::LanServerStatus(None)).await.ok();
+                                }
+                            }
+                            Ok(Some(ipc::Data::LanServerStatus(Some((state, last_error))))) => {
+                                *LAN_SERVER_RUNTIME_STATUS.lock().unwrap() =
+                                    crate::lan_server::LanServerRuntimeStatus::new(&state, last_error);
                             }
                             Ok(Some(ipc::Data::OnlineStatus(Some((mut x, _c))))) => {
                                 if x > 0 {
@@ -1162,7 +1205,12 @@ async fn check_connect_status_(reconnect: bool, rx: mpsc::UnboundedReceiver<ipc:
                         {
                             c.send(&ipc::Data::VideoConnCount(None)).await.ok();
                         }
-                        c.send(&ipc::Data::LanServerStatus(None)).await.ok();
+                        let status_query = if legacy_lan_status {
+                            ipc::Data::LanServerStatus(None)
+                        } else {
+                            ipc::Data::Config((ipc::LAN_SERVER_RUNTIME_KEY.to_owned(), None))
+                        };
+                        c.send(&status_query).await.ok();
                     }
                 }
             }
@@ -1185,12 +1233,11 @@ async fn check_connect_status_(reconnect: bool, rx: mpsc::UnboundedReceiver<ipc:
             #[cfg(feature = "flutter")]
             video_conn_count,
         };
-        {
-            *LAN_SERVER_RUNTIME_STATUS.lock().unwrap() = (
-                crate::lan_server::RUNTIME_STATE_FAILED.to_owned(),
+        *LAN_SERVER_RUNTIME_STATUS.lock().unwrap() =
+            crate::lan_server::LanServerRuntimeStatus::new(
+                crate::lan_server::RUNTIME_STATE_FAILED,
                 "Unable to communicate with the background service".to_owned(),
             );
-        }
         sleep(1.).await;
     }
 }

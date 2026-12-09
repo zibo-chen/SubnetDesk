@@ -1,6 +1,7 @@
 #include "my_application.h"
 
 #include "bump_mouse.h"
+#include "graphics_runtime.h"
 
 #include <flutter_linux/flutter_linux.h>
 #ifdef GDK_WINDOWING_X11
@@ -20,6 +21,7 @@ struct _MyApplication {
   FlMethodChannel* host_channel;
   GtkStatusIcon* tray_icon;
   FlValue* tray_options;
+  gboolean startup_failed;
 };
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
@@ -30,6 +32,17 @@ GtkWidget *find_gl_area(GtkWidget *widget);
 void try_set_transparent(GtkWindow* window, GdkScreen* screen, FlView* view);
 
 extern bool gIsConnectionManager;
+
+static bool can_center_window() {
+#ifdef GDK_WINDOWING_X11
+  GdkDisplay* display = gdk_display_get_default();
+  if (!GDK_IS_X11_DISPLAY(display)) return false;
+  GdkSeat* seat = gdk_display_get_default_seat(display);
+  return seat && gdk_seat_get_pointer(seat);
+#else
+  return false;
+#endif
+}
 
 // GTK3 notification-area integration shares the application's existing event loop.
 G_GNUC_BEGIN_IGNORE_DEPRECATIONS
@@ -66,6 +79,12 @@ static void tray_popup(GtkStatusIcon* icon, guint button, guint time, gpointer u
 }
 
 static bool configure_tray(MyApplication* self, FlValue* options) {
+  // GtkStatusIcon needs an X11 notification area.
+#ifdef GDK_WINDOWING_X11
+  if (!GDK_IS_X11_DISPLAY(gdk_display_get_default())) return false;
+#else
+  return false;
+#endif
   if (self->tray_options) fl_value_unref(self->tray_options);
   self->tray_options = fl_value_ref(options);
   if (!self->tray_icon) {
@@ -160,6 +179,14 @@ GtkWidget *find_gl_area(GtkWidget *widget);
 // Implements GApplication::activate.
 static void my_application_activate(GApplication* application) {
   MyApplication* self = MY_APPLICATION(application);
+  const gchar* const* args = self->dart_entrypoint_arguments;
+  const bool background = args != nullptr &&
+      (g_strv_contains(args, "--background") || g_strv_contains(args, "--tray") ||
+       g_strv_contains(args, "--server"));
+  if (!report_graphics_runtime(!background)) {
+    self->startup_failed = TRUE;
+    return;
+  }
 
   GtkWindow* window =
       GTK_WINDOW(gtk_application_window_new(GTK_APPLICATION(application)));
@@ -203,7 +230,8 @@ static void my_application_activate(GApplication* application) {
 
   // auto bdw = bitsdojo_window_from(window); // <--- add this line
   // bdw->setCustomFrame(true);               // <-- add this line
-  int width = 800, height = 600;
+  // Match Flutter's first frame to the native window before resizing is possible.
+  int width = kMainWindowWidth, height = kMainWindowHeight;
   if (gIsConnectionManager) {
     width = 300;
     height = 490;
@@ -264,7 +292,7 @@ static gboolean my_application_local_command_line(GApplication* application, gch
   }
 
   g_application_activate(application);
-  *exit_status = 0;
+  *exit_status = self->startup_failed ? 1 : 0;
 
   return TRUE;
 }
@@ -310,6 +338,9 @@ void host_channel_call_handler(FlMethodChannel* channel, FlMethodCall* method_ca
   } else if (strcmp(fl_method_call_get_name(method_call), "terminate") == 0) {
     fl_method_call_respond_success(method_call, nullptr, nullptr);
     g_application_quit(G_APPLICATION(user_data));
+  } else if (strcmp(fl_method_call_get_name(method_call), "canCenterWindow") == 0) {
+    g_autoptr(FlValue) result = fl_value_new_bool(can_center_window());
+    fl_method_call_respond_success(method_call, result, nullptr);
   } else if (strcmp(fl_method_call_get_name(method_call), "bumpMouse") == 0) {
     FlValue *args = fl_method_call_get_args(method_call);
 

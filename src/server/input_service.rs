@@ -8,6 +8,11 @@ use base::message_proto::{
     pointer_device_event::Union::TouchEvent, touch_event::Union::ScaleUpdate,
 };
 #[cfg(target_os = "macos")]
+use core_graphics::{
+    event::{CGEvent, EventField},
+    event_source::CGEventSource,
+};
+#[cfg(target_os = "macos")]
 use dispatch::Queue;
 use enigo::{Enigo, Key, KeyboardControllable, MouseButton, MouseControllable};
 use hbb_common::{get_time, protobuf::EnumOrUnknown};
@@ -609,6 +614,7 @@ lazy_static::lazy_static! {
 #[cfg(target_os = "macos")]
 struct VirtualInputState {
     virtual_input: VirtualInput,
+    keyboard_repeat_source: Option<CGEventSource>,
     capslock_down: bool,
 }
 
@@ -634,6 +640,8 @@ impl VirtualInputState {
         )
         .map(|virtual_input| Self {
             virtual_input,
+            keyboard_repeat_source: CGEventSource::new(CGEventSourceStateID::CombinedSessionState)
+                .ok(),
             capslock_down: false,
         })
         .ok()
@@ -643,6 +651,41 @@ impl VirtualInputState {
     fn simulate(&self, event_type: &EventType) -> ResultType<()> {
         Ok(self.virtual_input.simulate(&event_type)?)
     }
+
+    fn repeat_event(&self, code: KeyCode) -> Option<CGEvent> {
+        let source = self.keyboard_repeat_source.as_ref()?.clone();
+        let event = CGEvent::new_keyboard_event(source, code, true).ok()?;
+        event.set_integer_value_field(EventField::KEYBOARD_EVENT_AUTOREPEAT, 1);
+        Some(event)
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn mapped_repeat_posts_a_key_down_with_the_native_repeat_flag() {
+    use core_graphics::event::CGEventType;
+
+    let key = KeysDown::RdevKey(RawKey::MacVirtualKeycode(u16::MAX));
+    assert!(!record_pressed_key(key, true));
+    assert!(record_pressed_key(key, true));
+    assert!(!record_pressed_key(key, false));
+    assert!(!record_pressed_key(key, true));
+    assert!(!record_pressed_key(key, false));
+
+    let code = rdev::kVK_UpArrow;
+    let event = VirtualInputState::new()
+        .unwrap()
+        .repeat_event(code)
+        .unwrap();
+    assert!(matches!(event.get_type(), CGEventType::KeyDown));
+    assert_eq!(
+        event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE),
+        i64::from(code)
+    );
+    assert_eq!(
+        event.get_integer_value_field(EventField::KEYBOARD_EVENT_AUTOREPEAT),
+        1
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -677,31 +720,32 @@ pub async fn setup_uinput(minx: i32, maxx: i32, miny: i32, maxy: i32) -> ResultT
 
 #[cfg(target_os = "linux")]
 pub async fn setup_rdp_input() -> ResultType<(), Box<dyn std::error::Error>> {
+    let rdp_info_lock = RDP_SESSION_INFO.lock()?;
+    let rdp_info = rdp_info_lock
+        .as_ref()
+        .filter(|info| info.can_control())
+        .ok_or("Wayland portal input is unavailable")?;
+    let stream = *rdp_info.streams.first().ok_or("Wayland portal has no display")?;
+    let resolution = rdp_info
+        .resolution
+        .lock()
+        .unwrap()
+        .unwrap_or(stream.get_size());
+    let keyboard = RdpInputKeyboard::new(rdp_info.conn.clone(), rdp_info.session.clone())?;
+    let mouse = RdpInputMouse::new(
+        rdp_info.conn.clone(),
+        rdp_info.session.clone(),
+        stream,
+        resolution,
+    )?;
+    drop(rdp_info_lock);
+
     let mut en = ENIGO.lock()?;
     // Same as `setup_uinput`: the caller is gated on `wayland_use_rdp_input()`.
     en.set_is_x11(false);
-    let rdp_info_lock = RDP_SESSION_INFO.lock()?;
-    let rdp_info = rdp_info_lock.as_ref().ok_or("RDP session is None")?;
-
-    let keyboard = RdpInputKeyboard::new(rdp_info.conn.clone(), rdp_info.session.clone())?;
     en.set_custom_keyboard(Box::new(keyboard));
-    log::info!("RdpInput keyboard created");
-
-    if let Some(stream) = rdp_info.streams.clone().into_iter().next() {
-        let resolution = rdp_info
-            .resolution
-            .lock()
-            .unwrap()
-            .unwrap_or(stream.get_size());
-        let mouse = RdpInputMouse::new(
-            rdp_info.conn.clone(),
-            rdp_info.session.clone(),
-            stream,
-            resolution,
-        )?;
-        en.set_custom_mouse(Box::new(mouse));
-        log::info!("RdpInput mouse created");
-    }
+    en.set_custom_mouse(Box::new(mouse));
+    log::info!("Wayland portal keyboard and pointer initialized");
 
     Ok(())
 }
@@ -1450,7 +1494,11 @@ fn sim_rdev_rawkey_position(code: KeyCode, keydown: bool) {
     let rawkey = RawKey::MacVirtualKeycode(code);
 
     // map mode(1): Send keycode according to the peer platform.
-    record_pressed_key(KeysDown::RdevKey(rawkey), keydown);
+    let _repeated = record_pressed_key(KeysDown::RdevKey(rawkey), keydown);
+    #[cfg(target_os = "macos")]
+    if _repeated && simulate_raw_key_repeat(code) {
+        return;
+    }
 
     let event_type = if keydown {
         EventType::KeyPress(RdevKey::RawKey(rawkey))
@@ -1458,6 +1506,21 @@ fn sim_rdev_rawkey_position(code: KeyCode, keydown: bool) {
         EventType::KeyRelease(RdevKey::RawKey(rawkey))
     };
     simulate_(&event_type);
+}
+
+#[cfg(target_os = "macos")]
+fn simulate_raw_key_repeat(code: KeyCode) -> bool {
+    unsafe {
+        let _lock = VIRTUAL_INPUT_MTX.lock();
+        if let Some(event) = VIRTUAL_INPUT_STATE
+            .as_ref()
+            .and_then(|input| input.repeat_event(code))
+        {
+            event.post(CGEventTapLocation::Session);
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(target_os = "windows")]
@@ -1525,7 +1588,7 @@ fn simulate_(event_type: &EventType) {
 }
 
 #[inline]
-fn control_key_value_to_key(value: i32) -> Option<Key> {
+pub(super) fn control_key_value_to_key(value: i32) -> Option<Key> {
     KEY_MAP.get(&value).and_then(|k| Some(*k))
 }
 
@@ -1646,10 +1709,18 @@ fn sync_modifiers(en: &mut Enigo, key_event: &KeyEvent, _to_release: &mut Vec<Ke
     }
 }
 
-fn process_control_key(en: &mut Enigo, ck: &EnumOrUnknown<ControlKey>, down: bool) {
+fn press_enigo_key(en: &mut Enigo, key: Key, _repeated: bool) -> enigo::ResultType {
+    #[cfg(target_os = "macos")]
+    if _repeated {
+        return en.key_repeat(key);
+    }
+    en.key_down(key)
+}
+
+fn process_control_key(en: &mut Enigo, ck: &EnumOrUnknown<ControlKey>, down: bool, repeated: bool) {
     if let Some(key) = control_key_value_to_key(ck.value()) {
         if down {
-            en.key_down(key).ok();
+            press_enigo_key(en, key, repeated).ok();
         } else {
             en.key_up(key);
         }
@@ -1661,7 +1732,7 @@ fn need_to_uppercase(en: &mut Enigo) -> bool {
     get_modifier_state(Key::Shift, en) || get_modifier_state(Key::CapsLock, en)
 }
 
-fn process_chr(en: &mut Enigo, chr: u32, down: bool, _hotkey: bool) {
+fn process_chr(en: &mut Enigo, chr: u32, down: bool, _hotkey: bool, repeated: bool) {
     // On Wayland with uinput mode:
     // - ASCII printable: input via key events (custom keyboard path, e.g. portal keysym)
     // - Non-ASCII: input via clipboard paste
@@ -1702,7 +1773,7 @@ fn process_chr(en: &mut Enigo, chr: u32, down: bool, _hotkey: bool) {
     let key = char_value_to_key(chr);
 
     if down {
-        if en.key_down(key).is_ok() {
+        if press_enigo_key(en, key, repeated).is_ok() {
         } else {
             if let Ok(chr) = char::try_from(chr) {
                 let mut s = chr.to_string();
@@ -1934,12 +2005,13 @@ fn release_keys(en: &mut Enigo, to_release: &Vec<Key>) {
     }
 }
 
-fn record_pressed_key(record_key: KeysDown, down: bool) {
+fn record_pressed_key(record_key: KeysDown, down: bool) -> bool {
     let mut key_down = KEYS_DOWN.lock().unwrap();
     if down {
-        key_down.insert(record_key, Instant::now());
+        key_down.insert(record_key, Instant::now()).is_some()
     } else {
         key_down.remove(&record_key);
+        false
     }
 }
 
@@ -2033,8 +2105,8 @@ fn legacy_keyboard_mode(evt: &KeyEvent) {
                 return;
             }
             let record_key = ck.value() as u64;
-            record_pressed_key(KeysDown::EnigoKey(record_key), down);
-            process_control_key(&mut en, &ck, down)
+            let repeated = record_pressed_key(KeysDown::EnigoKey(record_key), down);
+            process_control_key(&mut en, &ck, down, repeated)
         }
         Some(key_event::Union::Chr(chr)) => {
             // For character input in Legacy mode, we need to release Shift first.
@@ -2045,8 +2117,8 @@ fn legacy_keyboard_mode(evt: &KeyEvent) {
             release_shift_for_char_input(&mut en);
 
             let record_key = chr as u64 + KEY_CHAR_START;
-            record_pressed_key(KeysDown::EnigoKey(record_key), down);
-            process_chr(&mut en, chr, down, has_hotkey_modifiers(evt))
+            let repeated = record_pressed_key(KeysDown::EnigoKey(record_key), down);
+            process_chr(&mut en, chr, down, has_hotkey_modifiers(evt), repeated)
         }
         Some(key_event::Union::Unicode(chr)) => {
             // Same as Chr: release Shift for Unicode input
@@ -2212,16 +2284,60 @@ fn is_hot_key_modifiers_down(en: &mut Enigo) -> bool {
 
 #[cfg(target_os = "windows")]
 fn simulate_win2win_hotkey(code: u32, down: bool) {
-    let unicode: u16 = (code & 0x0000FFFF) as u16;
-    if down {
-        if rdev::simulate_key_unicode(unicode, false).is_ok() {
-            return;
-        }
-    }
+    replay_win2win_hotkey(
+        code,
+        down,
+        |unicode| rdev::simulate_key_unicode(unicode, false).is_ok(),
+        |scan, pressed| match rdev::simulate_code(None, Some(scan), pressed) {
+            Ok(()) => true,
+            Err(err) => {
+                log::error!("Could not send Windows shortcut scan code {scan:#x}: {err:?}");
+                false
+            }
+        },
+    );
+}
 
-    let keycode: u16 = ((code >> 16) & 0x0000FFFF) as u16;
-    let scan = rdev::vk_to_scancode(keycode as _);
-    allow_err!(rdev::simulate_code(None, Some(scan), down));
+#[cfg(target_os = "windows")]
+fn replay_win2win_hotkey(
+    code: u32,
+    down: bool,
+    try_unicode: impl FnOnce(u16) -> bool,
+    mut send_scan: impl FnMut(u32, bool) -> bool,
+) {
+    // A translated shortcut is a tap, even when the layout requires the
+    // original scan code. The controller's key-up has nothing left to release.
+    if !down || try_unicode(code as u16) {
+        return;
+    }
+    let scan = rdev::vk_to_scancode(code >> 16);
+    if scan != 0 && send_scan(scan, true) {
+        send_scan(scan, false);
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+#[test]
+fn translated_windows_shortcuts_complete_each_press() {
+    let virtual_key = 0x41;
+    let scan = rdev::vk_to_scancode(virtual_key);
+    assert_ne!(scan, 0);
+    let mut events = Vec::new();
+    let mut send_scan = |scan, down| {
+        events.push((scan, down));
+        true
+    };
+    let code = (virtual_key << 16) | u32::from('a');
+
+    // Two repeat events complete even when no key-up arrives from the controller.
+    replay_win2win_hotkey(code, true, |_| false, &mut send_scan);
+    replay_win2win_hotkey(code, true, |_| false, &mut send_scan);
+    replay_win2win_hotkey(virtual_key << 16, false, |_| panic!(), &mut send_scan);
+    replay_win2win_hotkey(code, true, |value| value == u16::from(b'a'), &mut send_scan);
+    assert_eq!(
+        events,
+        [(scan, true), (scan, false), (scan, true), (scan, false)]
+    );
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
@@ -2374,13 +2490,16 @@ fn send_sas() -> ResultType<()> {
 #[inline]
 #[cfg(target_os = "linux")]
 pub fn wayland_use_uinput() -> bool {
-    !crate::platform::is_x11() && crate::is_server() && !crate::desktop_runtime::is_host()
+    crate::is_wayland_greeter()
+        || (!crate::platform::is_x11() && crate::is_server() && !crate::desktop_runtime::is_host())
 }
 
 #[inline]
 #[cfg(target_os = "linux")]
 pub fn wayland_use_rdp_input() -> bool {
-    !crate::platform::is_x11() && (!crate::is_server() || crate::desktop_runtime::is_host())
+    !crate::is_wayland_greeter()
+        && !crate::platform::is_x11()
+        && (!crate::is_server() || crate::desktop_runtime::is_host())
 }
 
 #[cfg(target_os = "linux")]

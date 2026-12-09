@@ -38,7 +38,58 @@ lazy_static::lazy_static! {
 #[derive(Clone, Default)]
 pub struct SciterHandler {
     element: Arc<Mutex<Option<Element>>>,
+    selection: Arc<Mutex<SciterDisplaySelection>>,
     close_state: HashMap<String, String>,
+}
+
+#[derive(Default)]
+struct SciterDisplaySelection {
+    index: usize,
+    available: bool,
+}
+
+impl SciterDisplaySelection {
+    fn recovered_display<'a>(&mut self, displays: &'a [DisplayInfo]) -> Option<&'a DisplayInfo> {
+        let display = displays
+            .get(self.index)
+            .filter(|display| display.width > 0 && display.height > 0);
+        let was_available = std::mem::replace(&mut self.available, display.is_some());
+        if was_available {
+            None
+        } else {
+            display
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn returning_display_initializes_the_selected_video_surface_once() {
+        let mut selection = SciterDisplaySelection {
+            index: 1,
+            available: true,
+        };
+        let displays = [
+            DisplayInfo {
+                width: 1920,
+                height: 1080,
+                ..Default::default()
+            },
+            DisplayInfo {
+                width: 800,
+                height: 600,
+                ..Default::default()
+            },
+        ];
+        assert!(selection.recovered_display(&[]).is_none());
+        assert!(selection.recovered_display(&displays[..1]).is_none());
+        let display = selection.recovered_display(&displays).unwrap();
+        assert_eq!((display.width, display.height), (800, 600));
+        assert!(selection.recovered_display(&displays).is_none());
+    }
 }
 
 impl SciterHandler {
@@ -304,6 +355,10 @@ impl InvokeUiSession for SciterHandler {
     }
 
     fn set_peer_info(&self, pi: &PeerInfo) {
+        *self.selection.lock().unwrap() = SciterDisplaySelection {
+            index: pi.current_display as usize,
+            available: pi.displays.get(pi.current_display as usize).is_some(),
+        };
         let mut pi_sciter = Value::map();
         pi_sciter.set_item("username", pi.username.clone());
         pi_sciter.set_item("hostname", pi.hostname.clone());
@@ -319,10 +374,22 @@ impl InvokeUiSession for SciterHandler {
     }
 
     fn set_displays(&self, displays: &Vec<DisplayInfo>) {
+        let recovered = self.selection.lock().unwrap().recovered_display(displays);
         self.call(
             "updateDisplays",
             &make_args!(Self::make_displays_array(displays)),
         );
+        // A headless login has no video surface to resume when outputs return.
+        if let Some(display) = recovered {
+            self.set_display(
+                display.x,
+                display.y,
+                display.width,
+                display.height,
+                display.cursor_embedded,
+                display.scale,
+            );
+        }
     }
 
     fn set_platform_additions(&self, _data: &str) {
@@ -370,6 +437,10 @@ impl InvokeUiSession for SciterHandler {
     }
 
     fn switch_display(&self, display: &SwitchDisplay) {
+        *self.selection.lock().unwrap() = SciterDisplaySelection {
+            index: display.display as usize,
+            available: display.width > 0 && display.height > 0,
+        };
         self.call("switchDisplay", &make_args!(display.display));
     }
 
@@ -417,6 +488,12 @@ impl InvokeUiSession for SciterHandler {
 }
 
 pub struct SciterSession(Session<SciterHandler>);
+
+impl SciterSession {
+    fn switch_display(&self, display: i32) {
+        self.0.switch_display(display, true);
+    }
+}
 
 impl Deref for SciterSession {
     type Target = Session<SciterHandler>;

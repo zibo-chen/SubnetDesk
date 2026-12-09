@@ -453,7 +453,6 @@ class ConnectionManager extends StatelessWidget {
       icon: const Icon(Icons.close),
       onPressed: () {
         bind.cmCloseConnection(connId: client.id);
-        gFFI.invokeMethod("cancel_notification", client.id);
       },
       label: Text(translate("Disconnect")),
     );
@@ -469,7 +468,6 @@ class ConnectionManager extends StatelessWidget {
           label: Text(translate("Stop")),
           onPressed: () {
             bind.cmCloseVoiceCall(id: client.id);
-            gFFI.invokeMethod("cancel_notification", client.id);
           },
         ),
       );

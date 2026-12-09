@@ -17,9 +17,11 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     ffi::c_void,
+    io::{self, ErrorKind},
     net::SocketAddr,
     ops::Deref,
     sync::{
+        atomic::{AtomicUsize, Ordering},
         mpsc::{self, RecvTimeoutError},
         Arc, Mutex, RwLock,
     },
@@ -46,11 +48,11 @@ use hbb_common::{
         self, Config, LocalConfig, PeerConfig, PeerInfoSerde, Resolution, CONNECT_TIMEOUT,
         READ_TIMEOUT,
     },
+    futures::{stream::FuturesUnordered, StreamExt},
     get_version_number, log,
     protobuf::{Enum, Message as _, MessageField},
     rand,
     rendezvous_proto::*,
-    socket_client::connect_tcp_local,
     timeout,
     tokio::{
         self,
@@ -153,7 +155,20 @@ pub(crate) fn load_remembered_lan_credential_for_fingerprint(
     if hbb_common::lan::validate_username(&username).is_err() {
         return None;
     }
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    #[cfg(windows)]
+    {
+        match crate::windows_lan_credentials::load(LAN_CREDENTIAL_KEYRING_SERVICE, &config_id) {
+            Ok(Some(password)) if hbb_common::lan::validate_password(&password).is_ok() => {
+                Some((username, password.to_vec()))
+            }
+            Ok(_) => None,
+            Err(err) => {
+                log::warn!("Failed to read the remembered LAN credential: {err}");
+                None
+            }
+        }
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let entry = match keyring::Entry::new(LAN_CREDENTIAL_KEYRING_SERVICE, &config_id) {
             Ok(entry) => entry,
@@ -190,7 +205,20 @@ pub(crate) fn clear_remembered_lan_credential_for_fingerprint(fingerprint: &str)
         if let Err(err) = crate::android_credentials::delete(&fingerprint.to_ascii_lowercase()) {
             log::warn!("Failed to delete the remembered LAN credential: {err}");
         }
-        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        #[cfg(windows)]
+        if PeerConfig::load(&config_id)
+            .options
+            .contains_key(LAN_CREDENTIAL_USERNAME_OPTION)
+        {
+            if let Err(err) = crate::windows_lan_credentials::delete(
+                LAN_CREDENTIAL_KEYRING_SERVICE,
+                &config_id,
+            ) {
+                log::warn!("Failed to delete the remembered LAN credential: {err}");
+                return;
+            }
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         match keyring::Entry::new(LAN_CREDENTIAL_KEYRING_SERVICE, &config_id)
             .and_then(|entry| entry.delete_password())
         {
@@ -264,13 +292,20 @@ pub fn get_key_state(key: enigo::Key) -> bool {
 impl Client {
     const CLIENT_CLIPBOARD_NAME: &'static str = "client-clipboard";
     const KNOWN_DEVICE_CONNECT_TIMEOUT: u64 = 5_000;
+    const DIRECT_FALLBACK_DELAY: Duration = Duration::from_millis(250);
 
     /// Start a new encrypted LAN connection.
-    pub async fn start(
+    pub(crate) async fn start(
         peer: &str,
         _conn_type: ConnType,
         interface: impl Interface,
-    ) -> ResultType<(Stream, Vec<u8>, String)> {
+    ) -> ResultType<(
+        Stream,
+        Vec<u8>,
+        String,
+        Option<crate::lan_proxy::ActiveProxy>,
+        Option<String>,
+    )> {
         if config::is_incoming_only() {
             bail!("Incoming only mode");
         }
@@ -281,65 +316,129 @@ impl Client {
             );
         }
         debug_assert!(peer == interface.get_id());
-        interface.update_direct(Some(true));
         interface.update_received(false);
 
-        let saved = if crate::lan_devices::valid_fingerprint(peer) {
-            let id = peer.to_owned();
-            tokio::task::spawn_blocking(move || crate::lan_devices::connection(&id)).await?
-        } else { None };
-        let requested = if crate::lan_devices::valid_fingerprint(peer) {
-            if saved.is_none() { bail!("Saved device address is unavailable"); }
+        let saved_device_requested = crate::lan_devices::valid_fingerprint(peer);
+        let requested = if saved_device_requested {
             peer.to_ascii_lowercase()
         } else {
             hbb_common::lan::Endpoint::parse(peer)?.authority().to_owned()
         };
-        let (expected_fingerprint, mut candidates) = crate::lan::connection_candidates_async(requested.clone()).await?;
-        let allow_discovery = saved.map(|saved| saved.automatic).unwrap_or(true);
-        let mut discovery = expected_fingerprint.as_ref().filter(|_| allow_discovery).map(|_| {
-            tokio::spawn(async {
-                if let Err(err) = crate::lan::discover_async().await {
-                    log::debug!("LAN discovery during connection fallback failed: {err}");
-                }
-            })
-        });
+        let crate::lan::ConnectionCandidates {
+            fingerprint: expected_fingerprint,
+            addresses: mut candidates,
+            mut allow_discovery,
+        } = crate::lan::connection_candidates_async(requested.clone()).await?;
+        if saved_device_requested && candidates.is_empty() {
+            bail!("Saved device address is unavailable");
+        }
+        let mut proxy = match tokio::task::spawn_blocking(crate::lan_proxy::ProxySettings::load).await?? {
+            Some(settings) => Some(settings.activate().await?),
+            None => None,
+        };
+        interface.update_direct(Some(proxy.is_none()));
+        let mut discovery = expected_fingerprint
+            .as_ref()
+            .filter(|_| allow_discovery)
+            .map(|_| tokio::spawn(crate::lan::discover_async()));
         let mut attempted = HashSet::new();
+        let mut retry_after_discovery = HashSet::new();
         let mut errors = Vec::new();
+        let mut source_network_error = None;
+        let timeout = if expected_fingerprint.is_some() {
+            Self::KNOWN_DEVICE_CONNECT_TIMEOUT
+        } else {
+            CONNECT_TIMEOUT
+        };
 
         loop {
+            // Saved automatic routes all require the same fingerprint. Give a slow
+            // address a head start without blocking a working interface for seconds.
+            let race_direct = saved_device_requested && allow_discovery && proxy.is_none();
+            let mut endpoints = Vec::new();
             for candidate in std::mem::take(&mut candidates) {
-                if !attempted.insert(candidate.clone()) {
-                    continue;
+                match hbb_common::lan::Endpoint::parse(&candidate) {
+                    Ok(endpoint) => {
+                        if attempted.insert(endpoint.authority().to_owned()) {
+                            endpoints.push(endpoint);
+                        }
+                    }
+                    Err(err) => errors.push(format!("{candidate}: {err}")),
                 }
-                let timeout = if expected_fingerprint.is_some() {
-                    Self::KNOWN_DEVICE_CONNECT_TIMEOUT
+            }
+            let mut endpoints = endpoints.into_iter().peekable();
+            let mut direct_attempts = FuturesUnordered::new();
+            let mut next_direct_start = Instant::now();
+            loop {
+                let (endpoint, result) = if race_direct {
+                    let start_at = if direct_attempts.is_empty() {
+                        Instant::now()
+                    } else {
+                        next_direct_start
+                    };
+                    tokio::select! {
+                        biased;
+                        Some(result) = direct_attempts.next(), if !direct_attempts.is_empty() => result,
+                        _ = tokio::time::sleep_until(start_at), if direct_attempts.len() < 2 && endpoints.peek().is_some() => {
+                            let Some(endpoint) = endpoints.next() else { break; };
+                            direct_attempts.push(async move {
+                                let result = crate::lan_proxy::ActiveProxy::connect_lan(
+                                    None, &endpoint, timeout,
+                                ).await;
+                                (endpoint, result)
+                            });
+                            next_direct_start = Instant::now() + Self::DIRECT_FALLBACK_DELAY;
+                            continue;
+                        }
+                        else => break,
+                    }
                 } else {
-                    CONNECT_TIMEOUT
+                    let Some(endpoint) = endpoints.next() else {
+                        break;
+                    };
+                    let result = crate::lan_proxy::ActiveProxy::connect_lan(
+                        proxy.as_mut(),
+                        &endpoint,
+                        timeout,
+                    )
+                    .await;
+                    (endpoint, result)
                 };
-                let endpoint = match hbb_common::lan::Endpoint::parse(&candidate) {
-                    Ok(endpoint) => endpoint,
+                let (stream, identity) = match result {
+                    Ok(connected) => connected,
                     Err(err) => {
-                        errors.push(format!("{candidate}: {err}"));
+                        if crate::lan_proxy::is_proxy_authentication_error(&err) {
+                            return Err(err.context(
+                                "SOCKS5 proxy authentication failed. Check the proxy settings.",
+                            ));
+                        }
+                        let detail = format!("{endpoint}: {err:#}");
+                        if err.is::<crate::lan_protocol::SourceNetworkRejected>() {
+                            source_network_error.get_or_insert(detail);
+                        } else {
+                            if race_direct
+                                && discovery.is_some()
+                                && err.downcast_ref::<io::Error>().is_some_and(|error| {
+                                    matches!(
+                                        error.kind(),
+                                        ErrorKind::ConnectionRefused | ErrorKind::UnexpectedEof
+                                    )
+                                })
+                            {
+                                retry_after_discovery.insert(endpoint.authority().to_owned());
+                            }
+                            errors.push(detail);
+                        }
                         continue;
                     }
                 };
-                let mut stream = match connect_tcp_local(endpoint.authority(), None, timeout).await
+                let connected_endpoint = endpoint.authority().to_owned();
+                let mut previous_fingerprint = None;
+                if let Some(expected) = expected_fingerprint
+                    .as_ref()
+                    .filter(|expected| !identity.fingerprint.eq_ignore_ascii_case(expected))
                 {
-                    Ok(stream) => stream,
-                    Err(err) => {
-                        errors.push(format!("{endpoint}: {err}"));
-                        continue;
-                    }
-                };
-                let identity = match crate::lan_protocol::client_handshake(&mut stream).await {
-                    Ok(identity) => identity,
-                    Err(err) => {
-                        errors.push(format!("{endpoint}: {err}"));
-                        continue;
-                    }
-                };
-                if let Some(expected) = expected_fingerprint.as_ref() {
-                    if !identity.fingerprint.eq_ignore_ascii_case(expected) {
+                    if saved_device_requested || connected_endpoint != requested {
                         log::warn!(
                             "LAN endpoint {} presented fingerprint {}, expected {}; refusing a different device",
                             endpoint,
@@ -349,9 +448,11 @@ impl Client {
                         errors.push(format!("{endpoint}: device identity changed"));
                         continue;
                     }
+                    // The user entered this address directly. Keep the previous identity
+                    // for the confirmation prompt before sending any login credentials.
+                    previous_fingerprint = Some(expected.clone());
                 }
 
-                let connected_endpoint = endpoint.authority().to_owned();
                 interface.get_lch().write().unwrap().lan_connected_endpoint =
                     connected_endpoint.clone();
                 log::info!(
@@ -359,29 +460,34 @@ impl Client {
                     endpoint,
                     identity.fingerprint
                 );
-                return Ok((stream, identity.device_public_key, connected_endpoint));
+                return Ok((
+                    stream,
+                    identity.device_public_key,
+                    connected_endpoint,
+                    proxy,
+                    previous_fingerprint,
+                ));
             }
 
             if let Some(discovery) = discovery.take() {
-                if let Err(err) = discovery.await {
-                    log::debug!("LAN discovery fallback task failed: {err}");
+                match discovery.await {
+                    Ok(Ok(())) => {
+                        // A listener can come back on the same address during this scan.
+                        attempted.retain(|endpoint| !retry_after_discovery.contains(endpoint));
+                    }
+                    Ok(Err(err)) => log::debug!("LAN discovery during connection fallback failed: {err}"),
+                    Err(err) => log::debug!("LAN discovery fallback task failed: {err}"),
                 }
-                let (_, refreshed) = crate::lan::connection_candidates_async(requested.clone()).await?;
-                candidates = refreshed;
-                if candidates
-                    .iter()
-                    .all(|candidate| attempted.contains(candidate))
-                {
-                    break;
-                }
+                let refreshed = crate::lan::connection_candidates_async(requested.clone()).await?;
+                candidates = refreshed.addresses;
+                allow_discovery = refreshed.allow_discovery;
             } else {
                 break;
             }
         }
 
-        let detail = errors
-            .last()
-            .cloned()
+        let detail = source_network_error
+            .or_else(|| errors.pop())
             .unwrap_or_else(|| "no usable LAN endpoint was found".to_owned());
         bail!("Failed to connect to {requested}: {detail}")
     }
@@ -1080,6 +1186,7 @@ impl VideoHandler {
         }
         match &vf.union {
             Some(frame) => {
+                let waiting_for_av1_keyframe = self.decoder.waiting_for_av1_keyframe();
                 let res = self.decoder.handle_video_frame(
                     frame,
                     &mut self.rgb,
@@ -1087,11 +1194,15 @@ impl VideoHandler {
                     pixelbuffer,
                     chroma,
                 );
+                let failed_software_keyframe = waiting_for_av1_keyframe && res.is_err();
                 if res.as_ref().is_ok_and(|x| *x) {
                     self.fail_counter = 0;
-                } else {
+                } else if failed_software_keyframe || !self.decoder.awaiting_decoded_image() {
                     if self.fail_counter < usize::MAX {
-                        if self.first_frame && self.fail_counter < MAX_DECODE_FAIL_COUNTER {
+                        if self.first_frame
+                            && !failed_software_keyframe
+                            && self.fail_counter < MAX_DECODE_FAIL_COUNTER
+                        {
                             log::error!("decode first frame failed");
                             self.fail_counter = MAX_DECODE_FAIL_COUNTER;
                         } else {
@@ -1130,8 +1241,14 @@ impl VideoHandler {
         self.rgb.set_align(crate::get_dst_align_rgba());
         let luid = Self::get_adapter_luid();
         let format = format.unwrap_or(self.decoder.format());
-        self.decoder = Decoder::new(format, luid);
-        self.fail_counter = 0;
+        let continuing_av1_recovery =
+            format == CodecFormat::AV1 && self.decoder.waiting_for_av1_keyframe();
+        self.decoder.reset(format, luid);
+        // A refresh requested for a bad keyframe can reset the video handler.
+        // Count failed software keyframes across these refreshes until decoding succeeds.
+        if !continuing_av1_recovery {
+            self.fail_counter = 0;
+        }
         self.first_frame = true;
     }
 
@@ -1189,6 +1306,76 @@ pub struct LoginConfigHandler {
     pub record_permission: bool,
 }
 
+#[cfg(all(test, feature = "flutter"))]
+mod frame_rate_tests {
+    use super::*;
+
+    #[test]
+    fn login_restores_saved_fps_with_standard_quality_presets() {
+        let mut handler = LoginConfigHandler::default();
+        handler
+            .config
+            .options
+            .insert(keys::OPTION_CUSTOM_FPS.into(), "120".into());
+        for quality in ["balanced", "best", "low"] {
+            handler.config.image_quality = quality.into();
+            assert_eq!(handler.get_option_message(true).unwrap().custom_fps, 120);
+        }
+        assert_eq!(*handler.custom_fps.lock().unwrap(), Some(120));
+    }
+
+    #[test]
+    fn legacy_peer_inherits_default_fps_without_overriding_saved_values() {
+        const CHILD: &str = "SUBNETDESK_TEST_LEGACY_PEER_FPS";
+        if std::env::var_os(CHILD).is_none() {
+            let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+            std::fs::create_dir(&root).unwrap();
+            let test_name = "client::frame_rate_tests::legacy_peer_inherits_default_fps_without_overriding_saved_values";
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test_name])
+                .env("SUBNETDESK_DATA_DIR", &root)
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            std::fs::remove_dir_all(root).unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        hbb_common::app_paths::initialize("SubnetDesk", "com.zibochen").unwrap();
+        let key = keys::OPTION_CUSTOM_FPS;
+        crate::ui_interface::set_user_default_option(key.to_owned(), "120.0".into());
+        let id = "legacy-fps-test";
+        let mut config = PeerConfig::default();
+        config.options.remove(key);
+        config.store(id);
+
+        let mut handler = LoginConfigHandler::default();
+        handler.initialize(id.to_owned(), ConnType::DEFAULT_CONN, None);
+        assert_eq!(handler.get_option_message(true).unwrap().custom_fps, 120);
+        assert_eq!(handler.get_option(key), "120");
+        assert_eq!(*handler.custom_fps.lock().unwrap(), Some(120));
+
+        crate::ui_interface::set_user_default_option(key.to_owned(), "60".into());
+        assert_eq!(handler.get_option(key), "120");
+        handler.initialize(id.to_owned(), ConnType::DEFAULT_CONN, None);
+        assert_eq!(handler.get_option(key), "60");
+        assert_eq!(handler.get_option_message(true).unwrap().custom_fps, 60);
+
+        config.options.insert(key.to_owned(), "90.0".into());
+        config.store(id);
+        handler.initialize(id.to_owned(), ConnType::DEFAULT_CONN, None);
+        assert_eq!(handler.get_option_message(true).unwrap().custom_fps, 90);
+        assert_eq!(handler.get_option(key), "90");
+        assert_eq!(*handler.custom_fps.lock().unwrap(), Some(90));
+    }
+}
+
 impl Deref for LoginConfigHandler {
     type Target = PeerConfig;
 
@@ -1198,6 +1385,13 @@ impl Deref for LoginConfigHandler {
 }
 
 impl LoginConfigHandler {
+    #[cfg(all(test, feature = "flutter", any(windows, target_os = "macos")))]
+    pub(crate) fn set_test_keyboard_settings(&mut self, platform: &str, mode: &str) {
+        self.config.info.platform = platform.into();
+        self.config.keyboard_mode = mode.into();
+        self.version = hbb_common::get_version_number("2.4.1");
+    }
+
     /// Initialize the login config handler.
     ///
     /// # Arguments
@@ -1224,6 +1418,8 @@ impl LoginConfigHandler {
         self.direct = None;
         self.received = false;
         self.auth_retry_until = None;
+        *self.custom_fps.lock().unwrap() = None;
+        self.last_auto_fps = None;
         self.adapter_luid = adapter_luid;
         self.selected_windows_session_id = None;
         self.lan_fingerprint.clear();
@@ -1304,7 +1500,17 @@ impl LoginConfigHandler {
             .ok_or_else(|| anyhow!("LAN device fingerprint is not available"))?;
         let username = hbb_common::lan::validate_username(username)?;
         hbb_common::lan::validate_password(password)?;
-        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        #[cfg(windows)]
+        {
+            let password = std::str::from_utf8(password)
+                .map_err(|_| anyhow!("LAN password is not valid UTF-8"))?;
+            crate::windows_lan_credentials::store(
+                LAN_CREDENTIAL_KEYRING_SERVICE,
+                &config_id,
+                password,
+            )?;
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let password = std::str::from_utf8(password)
                 .map_err(|_| anyhow!("LAN password is not valid UTF-8"))?;
@@ -1590,17 +1796,17 @@ impl LoginConfigHandler {
             }
             .into();
         } else {
-            let is_set = self
+            let is_set = config
                 .options
                 .get(&name)
                 .map(|o| !o.is_empty())
                 .unwrap_or(false);
             if is_set {
-                self.config.options.remove(&name);
+                config.options.remove(&name);
             } else {
-                self.config.options.insert(name, "Y".to_owned());
+                config.options.insert(name, "Y".to_owned());
             }
-            self.config.store(&self.id);
+            self.save_config(config);
             return None;
         }
 
@@ -1659,12 +1865,12 @@ impl LoginConfigHandler {
                 config.custom_image_quality[0]
             };
             msg.custom_image_quality = quality << 8;
-            #[cfg(feature = "flutter")]
-            if let Some(custom_fps) = self.options.get("custom-fps") {
-                let custom_fps = custom_fps.parse().unwrap_or(60);
-                msg.custom_fps = custom_fps;
-                *self.custom_fps.lock().unwrap() = Some(custom_fps as _);
-            }
+        }
+        #[cfg(feature = "flutter")]
+        {
+            let custom_fps = self.requested_frame_rate();
+            msg.custom_fps = custom_fps;
+            *self.custom_fps.lock().unwrap() = Some(custom_fps as _);
         }
         let view_only = self.get_toggle_option("view-only");
         if view_only {
@@ -1847,13 +2053,27 @@ impl LoginConfigHandler {
         self.save_config(config);
     }
 
-    /// Create a [`Message`] for saving custom fps.
-    ///
-    /// # Arguments
-    ///
-    /// * `fps` - The given fps.
-    /// * `save_config` - Save the config.
-    pub fn set_custom_fps(&mut self, fps: i32, save_config: bool) -> Message {
+    #[cfg(feature = "flutter")]
+    fn requested_frame_rate(&self) -> i32 {
+        let key = keys::OPTION_CUSTOM_FPS;
+        let parse = |value: &str| {
+            value
+                .parse::<f64>()
+                .ok()
+                .filter(|fps| (5.0..=120.0).contains(fps))
+                .map(|fps| fps.round() as i32)
+        };
+        self.options
+            .get(key)
+            .map(String::as_str)
+            .and_then(parse)
+            .or_else(|| parse(&config::UserDefaultConfig::load().get(key)))
+            .unwrap_or(60)
+    }
+
+    /// Save the requested FPS and send it independently of image quality.
+    pub fn set_custom_fps(&mut self, fps: i32) -> Message {
+        let fps = fps.clamp(5, 120);
         let mut misc = Misc::new();
         misc.set_option(OptionMessage {
             custom_fps: fps,
@@ -1861,18 +2081,24 @@ impl LoginConfigHandler {
         });
         let mut msg_out = Message::new();
         msg_out.set_misc(misc);
-        if save_config {
-            let mut config = self.load_config();
-            config
-                .options
-                .insert("custom-fps".to_owned(), fps.to_string());
-            self.save_config(config);
-        }
+        let mut config = self.load_config();
+        config
+            .options
+            .insert(keys::OPTION_CUSTOM_FPS.to_owned(), fps.to_string());
+        self.save_config(config);
         *self.custom_fps.lock().unwrap() = Some(fps as _);
+        self.last_auto_fps = None;
         msg_out
     }
 
     pub fn get_option(&self, k: &str) -> String {
+        #[cfg(feature = "flutter")]
+        if k == keys::OPTION_CUSTOM_FPS {
+            let active = *self.custom_fps.lock().unwrap();
+            return active
+                .unwrap_or_else(|| self.requested_frame_rate() as usize)
+                .to_string();
+        }
         if let Some(v) = self.config.options.get(k) {
             v.clone()
         } else {
@@ -2068,6 +2294,10 @@ impl LoginConfigHandler {
             .into(),
             hwid,
             avatar,
+            receive_desktop_file_drop: cfg!(all(
+                feature = "flutter",
+                not(any(target_os = "android", target_os = "ios"))
+            )) && self.conn_type == ConnType::DEFAULT_CONN,
             ..Default::default()
         };
         match self.conn_type {
@@ -2167,10 +2397,37 @@ impl LoginConfigHandler {
     }
 }
 
+/// Counts a frame until the decoder takes it or the queue discards it.
+#[derive(Debug)]
+pub struct QueuedVideoFrame {
+    frame: VideoFrame,
+    queued_frames: Arc<AtomicUsize>,
+}
+
+impl QueuedVideoFrame {
+    fn new(frame: VideoFrame, queued_frames: &Arc<AtomicUsize>) -> Self {
+        queued_frames.fetch_add(1, Ordering::Relaxed);
+        Self {
+            frame,
+            queued_frames: queued_frames.clone(),
+        }
+    }
+
+    fn into_frame(mut self) -> VideoFrame {
+        std::mem::take(&mut self.frame)
+    }
+}
+
+impl Drop for QueuedVideoFrame {
+    fn drop(&mut self) {
+        self.queued_frames.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Media data.
 pub enum MediaData {
-    VideoQueue,
-    VideoFrame(Box<VideoFrame>),
+    VideoQueue(Arc<ArrayQueue<QueuedVideoFrame>>),
+    VideoFrame(Box<QueuedVideoFrame>),
     AudioFrame(Box<AudioFrame>),
     AudioFormat(AudioFormat),
     Reset,
@@ -2188,7 +2445,6 @@ pub fn start_video_thread<F, T>(
     session: Session<T>,
     display: usize,
     video_receiver: mpsc::Receiver<MediaData>,
-    video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,
     fps: Arc<RwLock<Option<usize>>>,
     chroma: Arc<RwLock<Option<Chroma>>>,
     discard_queue: Arc<RwLock<bool>>,
@@ -2206,24 +2462,22 @@ pub fn start_video_thread<F, T>(
         sync_cpu_usage();
         get_hwcodec_config();
         let mut video_handler = None;
-        let mut count = 0;
-        let mut duration = std::time::Duration::ZERO;
-        let mut skip_beginning = 0;
+        let mut fps_estimate = DecodeFpsEstimate::default();
         loop {
             if let Ok(data) = video_receiver.recv() {
                 match data {
-                    MediaData::VideoFrame(_) | MediaData::VideoQueue => {
+                    MediaData::VideoFrame(_) | MediaData::VideoQueue(_) => {
                         let vf = match data {
                             MediaData::VideoFrame(vf) => {
                                 *discard_queue.write().unwrap() = false;
-                                *vf
+                                vf.into_frame()
                             }
-                            MediaData::VideoQueue => {
-                                if let Some(vf) = video_queue.read().unwrap().pop() {
+                            MediaData::VideoQueue(video_queue) => {
+                                if let Some(vf) = video_queue.pop() {
                                     if discard_queue.read().unwrap().clone() {
                                         continue;
                                     }
-                                    vf
+                                    vf.into_frame()
                                 } else {
                                     continue;
                                 }
@@ -2249,7 +2503,9 @@ pub fn start_video_thread<F, T>(
                         if let Some(handler) = video_handler.as_mut() {
                             let mut pixelbuffer = true;
                             let mut tmp_chroma = None;
-                            let format_changed = handler.decoder.format() != format;
+                            if handler.decoder.format() != format {
+                                fps_estimate.reset(&fps);
+                            }
                             match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
                                 Ok(true) => {
                                     video_callback(
@@ -2265,15 +2521,7 @@ pub fn start_video_thread<F, T>(
                                         *chroma.write().unwrap() = tmp_chroma;
                                     }
 
-                                    // fps calculation
-                                    fps_calculate(
-                                        &mut skip_beginning,
-                                        &fps,
-                                        format_changed,
-                                        start.elapsed(),
-                                        &mut count,
-                                        &mut duration,
-                                    );
+                                    fps_estimate.record(&fps, start.elapsed(), true);
                                 }
                                 Err(e) => {
                                     // This is a simple workaround.
@@ -2290,7 +2538,7 @@ pub fn start_video_thread<F, T>(
                                     log::error!("handle video frame error, {}", e);
                                     session.refresh_video(display as _);
                                 }
-                                _ => {}
+                                Ok(false) => fps_estimate.record(&fps, start.elapsed(), false),
                             }
                         }
 
@@ -2316,6 +2564,7 @@ pub fn start_video_thread<F, T>(
                         }
                     }
                     MediaData::Reset => {
+                        fps_estimate.reset(&fps);
                         if let Some(handler) = video_handler.as_mut() {
                             handler.reset(None);
                         }
@@ -2334,6 +2583,72 @@ pub fn start_video_thread<F, T>(
         }
         log::info!("Video decoder loop exits");
     });
+}
+
+#[cfg(all(test, feature = "flutter"))]
+#[test]
+fn video_decoder_reset_invalidates_the_old_fps_estimate() {
+    use scrap::{
+        codec::{Encoder, EncoderCfg},
+        EncodeInput, VpxEncoderConfig, VpxVideoCodecId,
+    };
+
+    let (video_sender, video_receiver) = mpsc::channel();
+    let (decoded_sender, decoded_receiver) = mpsc::channel();
+    let fps = Arc::new(RwLock::new(None));
+    let queued_frames = Arc::new(AtomicUsize::new(0));
+    start_video_thread(
+        Session::<crate::flutter::FlutterHandler>::default(),
+        0,
+        video_receiver,
+        fps.clone(),
+        Default::default(),
+        Default::default(),
+        move |_, image, _, _| {
+            decoded_sender.send((image.w, image.h)).unwrap();
+        },
+    );
+
+    let decode = |width, height| {
+        let mut encoder = Encoder::new(
+            EncoderCfg::VPX(VpxEncoderConfig {
+                width,
+                height,
+                quality: 1.0,
+                codec: VpxVideoCodecId::VP9,
+                keyframe_interval: None,
+            }),
+            false,
+        )
+        .unwrap();
+        let pixels = vec![128; width as usize * height as usize * 3 / 2];
+        let frame = encoder
+            .encode_to_message(EncodeInput::YUV(&pixels), 0)
+            .unwrap();
+        video_sender
+            .send(MediaData::VideoFrame(Box::new(QueuedVideoFrame::new(
+                frame,
+                &queued_frames,
+            ))))
+            .unwrap();
+        assert_eq!(
+            decoded_receiver
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap(),
+            (width as usize, height as usize),
+        );
+    };
+
+    decode(640, 360);
+    *fps.write().unwrap() = Some(45);
+    video_sender.send(MediaData::Reset).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while fps.read().unwrap().is_some() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(*fps.read().unwrap(), None);
+    decode(320, 180);
+    assert_eq!(*fps.read().unwrap(), None);
 }
 
 /// Start an audio thread
@@ -2363,36 +2678,61 @@ pub fn start_audio_thread() -> MediaSender {
     audio_sender
 }
 
-#[inline]
-fn fps_calculate(
-    skip_beginning: &mut usize,
-    fps: &Arc<RwLock<Option<usize>>>,
-    format_changed: bool,
-    elapsed: std::time::Duration,
-    count: &mut usize,
-    duration: &mut std::time::Duration,
-) {
-    if format_changed {
-        *count = 0;
-        *duration = std::time::Duration::ZERO;
-        *skip_beginning = 0;
+#[derive(Default)]
+struct DecodeFpsEstimate {
+    warmup_frames: usize,
+    count: usize,
+    duration: Duration,
+}
+
+impl DecodeFpsEstimate {
+    fn reset(&mut self, fps: &RwLock<Option<usize>>) {
+        *self = Self::default();
+        *fps.write().unwrap() = None;
     }
-    // // The first frame will be very slow
-    if *skip_beginning < 3 {
-        *skip_beginning += 1;
-        return;
+
+    fn record(&mut self, fps: &RwLock<Option<usize>>, elapsed: Duration, displayed: bool) {
+        // Skip decoder startup before measuring steady-state frame cost.
+        if self.warmup_frames < 3 {
+            self.warmup_frames += usize::from(displayed);
+            return;
+        }
+        // Buffered packets still occupy the decoder, even before they produce an image.
+        self.duration += elapsed;
+        if !displayed {
+            return;
+        }
+        self.count += 1;
+        let ms = self.duration.as_millis() as usize;
+        if self.count % 10 == 0 && ms > 0 {
+            *fps.write().unwrap() = Some(self.count * 1000 / ms);
+        }
+        if self.count >= 30 {
+            self.count = 0;
+            self.duration = Duration::ZERO;
+        }
     }
-    *duration += elapsed;
-    *count += 1;
-    let ms = duration.as_millis();
-    if *count % 10 == 0 && ms > 0 {
-        *fps.write().unwrap() = Some((*count as usize) * 1000 / (ms as usize));
+}
+
+#[cfg(test)]
+#[test]
+fn decode_fps_includes_time_spent_on_buffered_packets() {
+    let fps = RwLock::new(None);
+    let mut estimate = DecodeFpsEstimate::default();
+    for _ in 0..4 {
+        estimate.record(&fps, Duration::from_millis(60), false);
     }
-    // Clear to get real-time fps
-    if *count >= 30 {
-        *count = 0;
-        *duration = Duration::ZERO;
+    for _ in 0..3 {
+        estimate.record(&fps, Duration::from_millis(30), true);
     }
+    for _ in 0..9 {
+        estimate.record(&fps, Duration::from_millis(4), false);
+        estimate.record(&fps, Duration::from_millis(6), true);
+    }
+    estimate.record(&fps, Duration::from_millis(4), false);
+    assert_eq!(*fps.read().unwrap(), None);
+    estimate.record(&fps, Duration::from_millis(6), true);
+    assert_eq!(*fps.read().unwrap(), Some(100));
 }
 
 fn get_hwcodec_config() {
@@ -2973,6 +3313,7 @@ pub async fn confirm_lan_device(
     receiver: &mut UnboundedReceiver<Data>,
     endpoint: &str,
     device_public_key: &[u8],
+    previous_fingerprint: Option<String>,
 ) -> bool {
     let endpoint = match hbb_common::lan::Endpoint::parse(endpoint) {
         Ok(value) => value,
@@ -2982,7 +3323,7 @@ pub async fn confirm_lan_device(
         }
     };
     let fingerprint = crate::lan_protocol::fingerprint(device_public_key);
-    let trusted = Config::get_trusted_lan_fingerprint(endpoint.authority());
+    let trusted = Config::get_trusted_lan_fingerprint(endpoint.authority()).or(previous_fingerprint);
     if trusted.as_deref() == Some(fingerprint.as_str()) {
         return true;
     }
@@ -2993,7 +3334,7 @@ pub async fn confirm_lan_device(
         }
         return true;
     }
-    let (kind, title, text) = if let Some(expected) = trusted {
+    let (kind, title, text) = if let Some(expected) = trusted.as_deref() {
         (
             "lan-device-key-changed",
             "Device identity changed",
@@ -3016,8 +3357,17 @@ pub async fn confirm_lan_device(
     while let Some(data) = receiver.recv().await {
         match data {
             Data::TrustLanDevice => {
-                if let Err(err) = Config::trust_lan_fingerprint(endpoint.authority(), &fingerprint)
-                {
+                let address = endpoint.authority().to_owned();
+                let saved = tokio::task::spawn_blocking(move || {
+                    if let Some(previous) = trusted {
+                        crate::lan_devices::preserve_legacy_favorites(&address, &previous)?;
+                    }
+                    Config::trust_lan_fingerprint(&address, &fingerprint)
+                })
+                .await
+                .map_err(hbb_common::anyhow::Error::from)
+                .and_then(|result| result);
+                if let Err(err) = saved {
                     log::error!("Failed to save LAN device fingerprint: {err}");
                     return false;
                 }

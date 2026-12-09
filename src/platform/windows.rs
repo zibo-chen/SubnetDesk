@@ -62,6 +62,7 @@ use winapi::{
     },
 };
 use windows::Win32::{
+    Devices::Display::DISPLAYCONFIG_PATH_INFO,
     Foundation::{CloseHandle as WinCloseHandle, HANDLE as WinHANDLE},
     Security::{
         GetTokenInformation as WinGetTokenInformation, IsWellKnownSid, TokenUser,
@@ -510,6 +511,14 @@ extern "C" {
     fn get_current_session(rdp: BOOL) -> DWORD;
     fn LaunchSessionAgentWin(command: *const u16, session: DWORD, error: *mut DWORD) -> HANDLE;
     fn is_session_locked(session_id: DWORD) -> BOOL;
+    fn query_session_disconnected(session_id: DWORD) -> i32;
+    fn query_capture_session_state(
+        session_id: DWORD,
+        disconnected: &mut BOOL,
+        lock_flag: &mut i32,
+        connect_time: &mut i64,
+        disconnect_time: &mut i64,
+    ) -> BOOL;
     fn LaunchProcessWin(
         cmd: *const u16,
         session_id: DWORD,
@@ -740,21 +749,25 @@ pub fn desktop_changed() -> bool {
 
 pub fn try_change_desktop() -> bool {
     unsafe {
-        if inputDesktopSelected() == FALSE {
-            let res = selectInputDesktop() == TRUE;
-            if !res {
-                let mut s = SUPPRESS.lock().unwrap();
-                if s.elapsed() > std::time::Duration::from_secs(3) {
-                    log::error!("Failed to switch desktop: {}", io::Error::last_os_error());
-                    *s = Instant::now();
-                }
-            } else {
+        if inputDesktopSelected() != FALSE {
+            return true;
+        }
+        if selectInputDesktop() != FALSE {
+            // RDP can supply the desktop that will receive input on reconnect.
+            let selected = inputDesktopSelected() != FALSE;
+            if selected {
                 log::info!("Desktop switched");
             }
-            return res;
+            return selected;
         }
     }
-    return false;
+    let error = io::Error::last_os_error();
+    let mut s = SUPPRESS.lock().unwrap();
+    if s.elapsed() > std::time::Duration::from_secs(3) {
+        log::error!("Failed to switch desktop: {error}");
+        *s = Instant::now();
+    }
+    false
 }
 
 fn share_rdp() -> BOOL {
@@ -946,15 +959,7 @@ pub fn get_active_user_home() -> Option<PathBuf> {
 #[cfg(not(feature = "flutter"))]
 #[inline]
 pub fn portable_service_logon_helper_paths() -> Option<(PathBuf, PathBuf)> {
-    // Keep parity with history for now: derive LocalAppData from user profile path.
-    // If users report redirected/non-standard LocalAppData issues, switch to:
-    // `BaseDirs::new()?.data_local_dir()` for Known Folder-based resolution.
-    let user_dir = hbb_common::directories_next::UserDirs::new()?;
-    let dir = user_dir
-        .home_dir()
-        .join("AppData")
-        .join("Local")
-        .join("rustdesk-sciter");
+    let dir = hbb_common::app_paths::get()?.cache().join("portable-logon");
     let dst = dir.join("rustdesk.exe");
     Some((dir, dst))
 }
@@ -971,6 +976,103 @@ pub fn is_locked() -> bool {
         return false;
     };
     unsafe { is_session_locked(session_id) == TRUE }
+}
+
+pub fn current_session_disconnected() -> Option<bool> {
+    let session_id = get_current_process_session_id()?;
+    match unsafe { query_session_disconnected(session_id) } {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+pub(crate) fn current_capture_session_state() -> super::CaptureSessionState {
+    let mut state = super::CaptureSessionState::default();
+    let Some(session_id) = get_current_process_session_id() else {
+        return state;
+    };
+    let (mut disconnected, mut lock_flag, mut connect_time, mut disconnect_time) =
+        (FALSE, -1, 0, 0);
+    if unsafe {
+        query_capture_session_state(
+            session_id,
+            &mut disconnected,
+            &mut lock_flag,
+            &mut connect_time,
+            &mut disconnect_time,
+        )
+    } == TRUE
+    {
+        state.disconnected = Some(disconnected == TRUE);
+        // Windows 7 reverses the two values. A capture restart only needs the edge.
+        state.lock_flag = (0..=1).contains(&lock_flag).then_some(lock_flag);
+        state.connection_times = Some((connect_time, disconnect_time));
+    } else {
+        state.disconnected = current_session_disconnected();
+    }
+    state
+}
+
+pub(crate) fn query_active_display_paths() -> ResultType<Option<Vec<DISPLAYCONFIG_PATH_INFO>>> {
+    use windows::Win32::{
+        Devices::Display::{
+            GetDisplayConfigBufferSizes, QueryDisplayConfig, DISPLAYCONFIG_MODE_INFO,
+            QDC_ONLY_ACTIVE_PATHS,
+        },
+        Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS},
+    };
+
+    let flags = QDC_ONLY_ACTIVE_PATHS;
+    let (mut path_count, mut mode_count) = (0, 0);
+    let status = unsafe { GetDisplayConfigBufferSizes(flags, &mut path_count, &mut mode_count) };
+    if status != ERROR_SUCCESS {
+        bail!(
+            "Cannot enumerate active Windows displays (error {}).",
+            status.0
+        );
+    }
+    if path_count == 0 {
+        return Ok(Some(Vec::new()));
+    }
+
+    let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+    let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+    let status = unsafe {
+        QueryDisplayConfig(
+            flags,
+            &mut path_count,
+            paths.as_mut_ptr(),
+            &mut mode_count,
+            modes.as_mut_ptr(),
+            None,
+        )
+    };
+    if status == ERROR_INSUFFICIENT_BUFFER {
+        // The topology changed between sizing and reading the arrays.
+        return Ok(None);
+    }
+    if status != ERROR_SUCCESS {
+        bail!("Cannot read active Windows displays (error {}).", status.0);
+    }
+    paths.truncate(path_count as usize);
+    Ok(Some(paths))
+}
+
+pub(crate) fn capture_display_paths() -> ResultType<Option<Vec<super::CaptureDisplayPath>>> {
+    use windows::Win32::Foundation::LUID;
+
+    let adapter = |luid: LUID| (i64::from(luid.HighPart) << 32) | i64::from(luid.LowPart);
+    Ok(query_active_display_paths()?.map(|paths| {
+        paths
+            .into_iter()
+            .map(|path| super::CaptureDisplayPath {
+                source: (adapter(path.sourceInfo.adapterId), path.sourceInfo.id),
+                target: (adapter(path.targetInfo.adapterId), path.targetInfo.id),
+                rotation: path.targetInfo.rotation.0,
+            })
+            .collect()
+    }))
 }
 
 #[inline]
@@ -1593,21 +1695,6 @@ pub fn block_input(v: bool) -> (bool, String) {
     }
 }
 
-pub fn add_recent_document(path: &str) {
-    extern "C" {
-        fn AddRecentDocument(path: *const u16);
-    }
-    use std::os::windows::ffi::OsStrExt;
-    let wstr: Vec<u16> = std::ffi::OsStr::new(path)
-        .encode_wide()
-        .chain(Some(0).into_iter())
-        .collect();
-    let wstr = wstr.as_ptr();
-    unsafe {
-        AddRecentDocument(wstr);
-    }
-}
-
 pub fn is_installed() -> bool {
     let (_, _, _, exe) = get_install_info();
     std::fs::metadata(exe).is_ok()
@@ -1993,25 +2080,13 @@ pub fn get_user_token(session_id: u32, as_user: bool) -> HANDLE {
     }
 }
 
-pub fn run_background(exe: &str, arg: &str) -> ResultType<bool> {
-    let wexe = wide_string(exe);
-    let warg;
-    unsafe {
-        let ret = ShellExecuteW(
-            NULL as _,
-            NULL as _,
-            wexe.as_ptr() as _,
-            if arg.is_empty() {
-                NULL as _
-            } else {
-                warg = wide_string(arg);
-                warg.as_ptr() as _
-            },
-            NULL as _,
-            SW_HIDE,
-        );
-        return Ok(ret as i32 > 32);
-    }
+pub fn run_current_exe_in_background(args: &[OsString]) -> ResultType<()> {
+    // Launch the helper directly to avoid initializing the shell's Internet zones.
+    std::process::Command::new(std::env::current_exe()?)
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()?;
+    Ok(())
 }
 
 pub fn run_uac(exe: &str, arg: &str) -> ResultType<bool> {
@@ -2609,6 +2684,8 @@ pub fn resolutions(name: &str) -> Vec<Resolution> {
         let mut num = 0;
         let device_name = str_to_device_name(name);
         loop {
+            dm.dmSize = std::mem::size_of::<DEVMODEW>() as _;
+            dm.dmDriverExtra = 0;
             if EnumDisplaySettingsW(device_name.as_ptr(), num, &mut dm) == 0 {
                 break;
             }
@@ -2658,11 +2735,13 @@ pub(super) fn change_resolution_directly(
         dm.dmPelsWidth = width as _;
         dm.dmPelsHeight = height as _;
         dm.dmFields = DM_PELSHEIGHT | DM_PELSWIDTH;
+        // Remote display changes are temporary. The session already restores
+        // the previous mode, so applying it must not write the saved settings.
         let res = ChangeDisplaySettingsExW(
             device_name.as_ptr(),
             &mut dm,
             NULL as _,
-            CDS_UPDATEREGISTRY | CDS_GLOBAL | CDS_RESET,
+            CDS_RESET,
             NULL,
         );
         if res != DISP_CHANGE_SUCCESSFUL {
@@ -3374,44 +3453,6 @@ fn run_after_run_cmds(silent: bool) {
 }
 
 #[inline]
-pub fn try_remove_temp_update_files() {
-    let temp_dir = std::env::temp_dir();
-    let Ok(entries) = std::fs::read_dir(&temp_dir) else {
-        log::debug!("Failed to read temp directory: {:?}", temp_dir);
-        return;
-    };
-
-    let one_hour = std::time::Duration::from_secs(60 * 60);
-    for entry in entries {
-        if let Ok(entry) = entry {
-            let path = entry.path();
-            if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
-                // Match files like rustdesk-*.msi or rustdesk-*.exe
-                if file_name.starts_with("rustdesk-")
-                    && (file_name.ends_with(".msi") || file_name.ends_with(".exe"))
-                {
-                    // Skip files modified within the last hour to avoid deleting files being downloaded
-                    if let Ok(metadata) = std::fs::metadata(&path) {
-                        if let Ok(modified) = metadata.modified() {
-                            if let Ok(elapsed) = modified.elapsed() {
-                                if elapsed < one_hour {
-                                    continue;
-                                }
-                            }
-                        }
-                    }
-                    if let Err(e) = std::fs::remove_file(&path) {
-                        log::debug!("Failed to remove temp update file {:?}: {}", path, e);
-                    } else {
-                        log::info!("Removed temp update file: {:?}", path);
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[inline]
 pub fn try_kill_broker() {
     allow_err!(std::process::Command::new("cmd")
         .arg("/c")
@@ -3421,6 +3462,38 @@ pub fn try_kill_broker() {
         ))
         .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
         .spawn());
+}
+
+pub(crate) fn show_data_directory_error(error: &io::Error) {
+    let mut flags = USEROBJECTFLAGS {
+        fInherit: FALSE,
+        fReserved: FALSE,
+        dwFlags: 0,
+    };
+    let readable = unsafe {
+        GetUserObjectInformationW(
+            GetProcessWindowStation().cast(),
+            UOI_FLAGS as i32,
+            (&mut flags as *mut USEROBJECTFLAGS).cast(),
+            std::mem::size_of_val(&flags) as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    if readable == FALSE || flags.dwFlags & WSF_VISIBLE == 0 {
+        return;
+    }
+    let message = wide_string(&format!(
+        "Cannot open the SubnetDesk data directory.\n\n{error}\n\nExtract the entire portable package to a writable folder, then launch SubnetDesk.exe again."
+    ));
+    let title = wide_string("SubnetDesk startup error");
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            message.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
 }
 
 pub fn message_box(text: &str) {

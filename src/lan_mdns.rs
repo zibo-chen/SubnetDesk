@@ -1,15 +1,15 @@
 use hbb_common::{
     anyhow::anyhow,
     config::{Config, DiscoveryPeer},
-    lan::{device_fingerprint, DEFAULT_PORT, PROTOCOL_VERSION},
+    lan::{device_fingerprint, PROTOCOL_VERSION},
     log,
     tokio::sync::mpsc::UnboundedSender,
     ResultType,
 };
 use mdns_sd::{DaemonEvent, ServiceDaemon, ServiceEvent, ServiceInfo};
 use std::{
-    collections::{BTreeSet, HashMap},
-    net::{IpAddr, Ipv6Addr},
+    collections::HashMap,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     thread,
     time::{Duration, Instant},
 };
@@ -40,7 +40,11 @@ impl Announcement {
             return None;
         }
         let display_name = safe_display_name(&crate::lan::device_display_name());
-        let addresses = advertised_addresses();
+        let listener = crate::lan_server::discovery_listener_config().ok()?;
+        let addresses = crate::lan::local_addresses_covered_by(&listener.addresses)
+            .into_iter()
+            .filter(|address| connectable_address(*address))
+            .collect::<Vec<_>>();
         if addresses.is_empty() {
             return None;
         }
@@ -50,11 +54,7 @@ impl Announcement {
             display_name,
             platform: hbb_common::whoami::platform().to_string(),
             fingerprint,
-            port: Config::get_option("lan-listen-port")
-                .parse::<u16>()
-                .ok()
-                .filter(|port| *port > 0)
-                .unwrap_or(DEFAULT_PORT),
+            port: listener.port,
             addresses,
         })
     }
@@ -80,8 +80,7 @@ impl Announcement {
 pub(super) fn start_publisher() -> ResultType<()> {
     let daemon = ServiceDaemon::new().map_err(|err| anyhow!("Failed to start mDNS: {err}"))?;
     let monitor = daemon.monitor().ok();
-    let mut current: Option<Announcement> = None;
-    let mut registered_fullname: Option<String> = None;
+    let mut current = None;
 
     loop {
         if let Some(monitor) = monitor.as_ref() {
@@ -96,38 +95,51 @@ pub(super) fn start_publisher() -> ResultType<()> {
             }
         }
 
-        let desired = Announcement::current();
-        if desired != current {
-            if let Some(fullname) = registered_fullname.take() {
-                if let Err(err) = daemon.unregister(&fullname) {
-                    log::warn!("Failed to unregister old mDNS service {fullname}: {err}");
-                }
-            }
-
-            current = None;
-            if let Some(announcement) = desired {
-                match announcement.service_info() {
-                    Ok(service_info) => {
-                        let fullname = service_info.get_fullname().to_owned();
-                        match daemon.register(service_info) {
-                            Ok(()) => {
-                                log::info!(
-                                    "Published mDNS service {fullname} on port {}",
-                                    announcement.port
-                                );
-                                registered_fullname = Some(fullname);
-                                current = Some(announcement);
-                            }
-                            Err(err) => log::warn!("Failed to publish mDNS service: {err}"),
-                        }
-                    }
-                    Err(err) => log::warn!("Failed to prepare mDNS service: {err}"),
-                }
-            }
+        if let Err(err) = update_announcement(&daemon, &mut current, Announcement::current()) {
+            log::warn!("Could not update mDNS service: {err:#}");
         }
 
         thread::sleep(Duration::from_secs(1));
     }
+}
+
+fn update_announcement(
+    daemon: &ServiceDaemon,
+    current: &mut Option<(Announcement, String)>,
+    desired: Option<Announcement>,
+) -> ResultType<()> {
+    if desired.as_ref() == current.as_ref().map(|(announcement, _)| announcement) {
+        return Ok(());
+    }
+    let desired = desired
+        .map(|announcement| announcement.service_info().map(|info| (announcement, info)))
+        .transpose()?;
+
+    // Updating the same service in place avoids a goodbye for its shared DNS records.
+    let replaced = current.as_ref().filter(|(_, fullname)| {
+        desired
+            .as_ref()
+            .is_none_or(|(_, info)| info.get_fullname() != fullname)
+    });
+    if let Some((_, fullname)) = replaced {
+        daemon
+            .unregister(fullname)
+            .map_err(|err| anyhow!("Could not unregister {fullname}: {err}"))?;
+        *current = None;
+    }
+
+    if let Some((announcement, info)) = desired {
+        let fullname = info.get_fullname().to_owned();
+        daemon
+            .register(info)
+            .map_err(|err| anyhow!("Could not register {fullname}: {err}"))?;
+        log::info!(
+            "Published mDNS service {fullname} on port {}",
+            announcement.port
+        );
+        *current = Some((announcement, fullname));
+    }
+    Ok(())
 }
 
 pub(super) fn spawn_browse(tx: UnboundedSender<DiscoveryPeer>) -> ResultType<()> {
@@ -180,29 +192,6 @@ pub(super) fn spawn_browse(tx: UnboundedSender<DiscoveryPeer>) -> ResultType<()>
     Ok(())
 }
 
-fn advertised_addresses() -> Vec<IpAddr> {
-    let configured = Config::get_option("lan-listen-addresses")
-        .split(',')
-        .filter_map(|value| value.trim().parse::<IpAddr>().ok())
-        .collect::<BTreeSet<_>>();
-
-    crate::lan::local_connectable_addresses()
-        .into_iter()
-        .filter(|address| address_is_listened_on(*address, &configured))
-        .filter(|address| connectable_address(*address))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect()
-}
-
-fn address_is_listened_on(address: IpAddr, configured: &BTreeSet<IpAddr>) -> bool {
-    configured.is_empty()
-        || configured.contains(&address)
-        || configured
-            .iter()
-            .any(|candidate| candidate.is_unspecified() && candidate.is_ipv4() == address.is_ipv4())
-}
-
 fn announcement_properties(
     display_name: &str,
     platform: &str,
@@ -240,19 +229,29 @@ fn peer_from_mdns_fields(
         return None;
     }
 
-    let mut addresses = addresses
+    let interfaces = default_net::get_interfaces();
+    let local_ipv4_networks = interfaces
         .iter()
-        .copied()
-        .filter(|address| connectable_address(*address))
-        .collect::<Vec<_>>();
-    let local_ipv4_networks = default_net::get_interfaces()
-        .into_iter()
         .flat_map(|interface| {
             interface
                 .ipv4
-                .into_iter()
+                .iter()
                 .map(|network| (network.addr, network.netmask))
         })
+        .collect::<Vec<_>>();
+    let local_ipv6_networks = interfaces
+        .iter()
+        .flat_map(|interface| {
+            interface
+                .ipv6
+                .iter()
+                .map(|network| (network.addr, network.netmask))
+        })
+        .collect::<Vec<_>>();
+    let mut addresses = addresses
+        .iter()
+        .copied()
+        .filter(|address| discovered_address(*address, &local_ipv4_networks, &local_ipv6_networks))
         .collect::<Vec<_>>();
     addresses.sort_by_key(|address| (address_priority(*address, &local_ipv4_networks), *address));
     addresses.dedup();
@@ -298,39 +297,43 @@ fn peer_from_mdns_fields(
 }
 
 fn connectable_address(address: IpAddr) -> bool {
-    if address.is_loopback() || address.is_unspecified() || !crate::lan_server::source_allowed(address)
-    {
-        return false;
-    }
-    match address {
-        IpAddr::V4(address) => !address.is_link_local(),
-        IpAddr::V6(address) => !ipv6_link_local(address),
-    }
+    crate::lan::connectable_local_address(address)
+        && !matches!(address, IpAddr::V4(address) if address.is_link_local())
 }
 
-fn address_priority(
+fn discovered_address(
     address: IpAddr,
-    local_ipv4_networks: &[(std::net::Ipv4Addr, std::net::Ipv4Addr)],
-) -> u8 {
+    local_ipv4_networks: &[(Ipv4Addr, Ipv4Addr)],
+    local_ipv6_networks: &[(Ipv6Addr, Ipv6Addr)],
+) -> bool {
+    // A peer can advertise a globally numbered address on the local link.
+    // Other non-LAN destinations still require an explicit connection.
+    connectable_address(address)
+        && (crate::lan_server::in_default_lan_network(address)
+            || match address {
+                IpAddr::V4(address) => on_ipv4_link(address, local_ipv4_networks),
+                IpAddr::V6(address) => local_ipv6_networks.iter().any(|(local, netmask)| {
+                    let mask = u128::from(*netmask);
+                    mask != 0 && (u128::from(*local) & mask) == (u128::from(address) & mask)
+                }),
+            })
+}
+
+fn on_ipv4_link(address: Ipv4Addr, local_ipv4_networks: &[(Ipv4Addr, Ipv4Addr)]) -> bool {
+    local_ipv4_networks.iter().any(|(local, netmask)| {
+        let mask = u32::from(*netmask);
+        mask != 0 && (u32::from(*local) & mask) == (u32::from(address) & mask)
+    })
+}
+
+fn address_priority(address: IpAddr, local_ipv4_networks: &[(Ipv4Addr, Ipv4Addr)]) -> u8 {
     match address {
-        IpAddr::V4(address)
-            if address.is_private()
-                && local_ipv4_networks.iter().any(|(local, netmask)| {
-                    (u32::from(*local) & u32::from(*netmask))
-                        == (u32::from(address) & u32::from(*netmask))
-                }) =>
-        {
-            0
-        }
+        IpAddr::V4(address) if on_ipv4_link(address, local_ipv4_networks) => 0,
         IpAddr::V4(address) if address.is_private() => 1,
         IpAddr::V6(address) if (address.segments()[0] & 0xfe00) == 0xfc00 => 2,
         IpAddr::V4(_) => 3,
         IpAddr::V6(_) => 4,
     }
-}
-
-fn ipv6_link_local(address: Ipv6Addr) -> bool {
-    (address.segments()[0] & 0xffc0) == 0xfe80
 }
 
 fn valid_fingerprint(value: &str) -> bool {
@@ -538,15 +541,26 @@ mod tests {
 
     #[test]
     fn wildcard_listeners_advertise_only_their_address_family() {
-        let configured = ["0.0.0.0".parse().unwrap()].into_iter().collect();
-        assert!(address_is_listened_on(
-            "192.168.1.24".parse().unwrap(),
-            &configured
-        ));
-        assert!(!address_is_listened_on(
-            "fd00::24".parse().unwrap(),
-            &configured
-        ));
+        use crate::lan_server::listener_covers_address;
+        let configured = ["0.0.0.0".parse().unwrap()];
+        assert!(listener_covers_address(&configured, "192.168.1.24".parse().unwrap()));
+        assert!(!listener_covers_address(&configured, "fd00::24".parse().unwrap()));
+    }
+
+    #[test]
+    fn discovered_destinations_follow_local_networks_independently_of_source_acl() {
+        let local_v4 = [("198.51.100.17".parse().unwrap(), "255.255.255.0".parse().unwrap())];
+        let local_v6 = [("2001:db8:1::17".parse().unwrap(), "ffff:ffff:ffff:ffff::".parse().unwrap())];
+        // The caller only accepts incoming clients from a separate VPN.
+        let allowed_sources = "100.99.0.0/16";
+        for destination in ["198.51.100.24", "2001:db8:1::24", "192.168.1.24"] {
+            let destination = destination.parse().unwrap();
+            assert!(!crate::lan_server::source_allowed_with(destination, allowed_sources));
+            assert!(discovered_address(destination, &local_v4, &local_v6));
+        }
+        for destination in ["203.0.113.24", "2001:db8:2::24", "fe80::24", "224.0.0.1"] {
+            assert!(!discovered_address(destination.parse().unwrap(), &local_v4, &local_v6));
+        }
     }
 
     #[test]

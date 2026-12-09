@@ -39,11 +39,13 @@ protobuf-codegen = { version = "3.7" }
 winapi = { version = "0.3", features = [
     "fileapi",
     "handleapi",
+    "memoryapi",
     "minwindef",
     "pdh",
     "synchapi",
     "sysinfoapi",
     "winbase",
+    "winnls",
     "winnt",
 ] }
 

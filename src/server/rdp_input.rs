@@ -1,9 +1,9 @@
 use super::input_service::set_clipboard_for_paste_sync;
 use crate::uinput::service::{can_input_via_keysym, char_to_keysym, map_key};
-use dbus::{blocking::SyncConnection, Path};
+use dbus::Path;
 use enigo::{Key, KeyboardControllable, MouseButton, MouseControllable};
 use hbb_common::{log, ResultType};
-use scrap::wayland::pipewire::{get_portal, PwStreamInfo};
+use scrap::wayland::pipewire::{get_portal, PortalConnection, PwStreamInfo};
 use scrap::wayland::remote_desktop_portal::OrgFreedesktopPortalRemoteDesktop as remote_desktop_portal;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -76,13 +76,13 @@ pub mod client {
     }
 
     pub struct RdpInputKeyboard {
-        conn: Arc<SyncConnection>,
+        conn: Arc<PortalConnection>,
         session: Path<'static>,
         modifier_state: ModifierState,
     }
 
     impl RdpInputKeyboard {
-        pub fn new(conn: Arc<SyncConnection>, session: Path<'static>) -> ResultType<Self> {
+        pub fn new(conn: Arc<PortalConnection>, session: Path<'static>) -> ResultType<Self> {
             Ok(Self {
                 conn,
                 session,
@@ -229,7 +229,7 @@ pub mod client {
     /// Shift+Insert is more universal than Ctrl+V, works in both GUI apps and terminals.
     ///
     /// Note: Clipboard content is NOT restored after paste - see `set_clipboard_for_paste_sync` for rationale.
-    fn input_text_via_clipboard(text: &str, conn: Arc<SyncConnection>, session: &Path<'static>) {
+    fn input_text_via_clipboard(text: &str, conn: Arc<PortalConnection>, session: &Path<'static>) {
         if text.is_empty() {
             return;
         }
@@ -237,7 +237,7 @@ pub mod client {
             return;
         }
 
-        let portal = get_portal(&conn);
+        let portal = get_portal(conn.as_ref());
         let shift_keycode = evdev::Key::KEY_LEFTSHIFT.code() as i32;
         let insert_keycode = evdev::Key::KEY_INSERT.code() as i32;
 
@@ -316,7 +316,7 @@ pub mod client {
     }
 
     pub struct RdpInputMouse {
-        conn: Arc<SyncConnection>,
+        conn: Arc<PortalConnection>,
         session: Path<'static>,
         stream: PwStreamInfo,
         resolution: (usize, usize),
@@ -326,7 +326,7 @@ pub mod client {
 
     impl RdpInputMouse {
         pub fn new(
-            conn: Arc<SyncConnection>,
+            conn: Arc<PortalConnection>,
             session: Path<'static>,
             stream: PwStreamInfo,
             resolution: (usize, usize),
@@ -396,7 +396,7 @@ pub mod client {
             };
             let x = x - self.position.0;
             let y = y - self.position.1;
-            let portal = get_portal(&self.conn);
+            let portal = get_portal(self.conn.as_ref());
             let _ = remote_desktop_portal::notify_pointer_motion_absolute(
                 &portal,
                 &self.session,
@@ -417,7 +417,7 @@ pub mod client {
             } else {
                 y as f64
             };
-            let portal = get_portal(&self.conn);
+            let portal = get_portal(self.conn.as_ref());
             let _ = remote_desktop_portal::notify_pointer_motion(
                 &portal,
                 &self.session,
@@ -438,7 +438,7 @@ pub mod client {
             handle_mouse(false, button, self.conn.clone(), &self.session);
         }
         fn mouse_scroll_x(&mut self, length: i32) {
-            let portal = get_portal(&self.conn);
+            let portal = get_portal(self.conn.as_ref());
             let _ = remote_desktop_portal::notify_pointer_axis(
                 &portal,
                 &self.session,
@@ -448,7 +448,7 @@ pub mod client {
             );
         }
         fn mouse_scroll_y(&mut self, length: i32) {
-            let portal = get_portal(&self.conn);
+            let portal = get_portal(self.conn.as_ref());
             let _ = remote_desktop_portal::notify_pointer_axis(
                 &portal,
                 &self.session,
@@ -463,7 +463,7 @@ pub mod client {
     fn send_keysym(
         keysym: i32,
         down: bool,
-        conn: Arc<SyncConnection>,
+        conn: Arc<PortalConnection>,
         session: &Path<'static>,
     ) -> ResultType<()> {
         let state: u32 = if down {
@@ -471,7 +471,7 @@ pub mod client {
         } else {
             PRESSED_UP_STATE
         };
-        let portal = get_portal(&conn);
+        let portal = get_portal(conn.as_ref());
         log::trace!(
             "send_keysym: calling notify_keyboard_keysym, keysym={:#x}, state={}",
             keysym,
@@ -505,7 +505,7 @@ pub mod client {
     fn handle_key(
         down: bool,
         key: Key,
-        conn: Arc<SyncConnection>,
+        conn: Arc<PortalConnection>,
         session: &Path<'static>,
     ) -> ResultType<()> {
         let state: u32 = if down {
@@ -513,7 +513,7 @@ pub mod client {
         } else {
             PRESSED_UP_STATE
         };
-        let portal = get_portal(&conn);
+        let portal = get_portal(conn.as_ref());
         match key {
             Key::Raw(key) => {
                 let key = get_raw_evdev_keycode(key);
@@ -616,10 +616,10 @@ pub mod client {
     fn handle_mouse(
         down: bool,
         button: MouseButton,
-        conn: Arc<SyncConnection>,
+        conn: Arc<PortalConnection>,
         session: &Path<'static>,
     ) {
-        let portal = get_portal(&conn);
+        let portal = get_portal(conn.as_ref());
         let but_key = match button {
             MouseButton::Left => EVDEV_MOUSE_LEFT,
             MouseButton::Right => EVDEV_MOUSE_RIGHT,

@@ -3,7 +3,7 @@ use crate::keyboard::input_source::{change_input_source, get_cur_session_input_s
 #[cfg(target_os = "linux")]
 use crate::platform::linux::is_x11;
 use crate::{
-    client::file_trait::FileManager,
+    client::{file_trait::FileManager, Data},
     common::{make_fd_to_json, make_vec_fd_to_json},
     flutter::{
         self, session_add, session_add_existed, session_start_, sessions, try_sync_peer_option,
@@ -17,7 +17,7 @@ use flutter_rust_bridge::{StreamSink, SyncReturn};
 use hbb_common::allow_err;
 use base::fs;
 use hbb_common::{
-    config::{self, Config, LocalConfig, PeerConfig},
+    config::{self, Config, LocalConfig},
     lazy_static, log,
     rendezvous_proto::ConnType,
     ResultType,
@@ -26,7 +26,7 @@ use std::{
     collections::HashMap,
     sync::{
         atomic::{AtomicI32, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::Duration,
 };
@@ -100,9 +100,10 @@ pub enum EventToUI {
     Texture(usize, bool), // (display, gpu_texture)
 }
 
-pub fn host_stop_system_key_propagate(_stopped: bool) {
+pub fn host_stop_system_key_propagate(_stopped: bool) -> SyncReturn<()> {
     #[cfg(windows)]
     crate::platform::windows::stop_system_key_propagate(_stopped);
+    SyncReturn(())
 }
 
 // This function is only used to count the number of control sessions.
@@ -254,6 +255,8 @@ pub fn will_session_close_close_session(session_id: SessionID) -> SyncReturn<boo
 }
 
 pub fn session_close(session_id: SessionID) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    session_release_input(session_id);
     if let Some(session) = sessions::remove_session_by_session_id(&session_id) {
         // `release_remote_keys` is not required for mobile platforms in common cases.
         // But we still call it to make the code more stable.
@@ -446,7 +449,7 @@ pub fn session_set_keyboard_mode(session_id: SessionID, value: String) {
     }
     #[cfg(windows)]
     if _mode_updated {
-        crate::keyboard::update_grab_get_key_name(&value);
+        crate::keyboard::client::update_grab_keyboard_mode(session_id.as_u128(), &value);
     }
 }
 
@@ -556,8 +559,18 @@ pub fn session_ctrl_alt_del(session_id: SessionID) {
     }
 }
 
-pub fn session_switch_display(is_desktop: bool, session_id: SessionID, value: Vec<i32>) {
-    sessions::session_switch_display(is_desktop, session_id, value);
+pub fn session_switch_display(
+    is_desktop: bool,
+    session_id: SessionID,
+    value: Vec<i32>,
+    restore_resolution: Option<bool>,
+) {
+    sessions::session_switch_display(
+        is_desktop,
+        session_id,
+        value,
+        restore_resolution.unwrap_or(true),
+    );
 }
 
 pub fn session_handle_flutter_key_event(
@@ -612,7 +625,7 @@ pub fn session_enter_or_leave(_session_id: SessionID, _enter: bool) -> SyncRetur
         // so that two windows viewing the same peer get distinct grab owners.
         let window_id = _session_id.as_u128();
         if _enter {
-            set_cur_session_id_(_session_id, &keyboard_mode);
+            super::flutter::set_cur_session_id(_session_id);
             crate::keyboard::client::change_grab_status(
                 crate::common::GrabState::Run,
                 &keyboard_mode,
@@ -625,6 +638,18 @@ pub fn session_enter_or_leave(_session_id: SessionID, _enter: bool) -> SyncRetur
                 window_id,
             );
         }
+    }
+    SyncReturn(())
+}
+
+pub fn session_release_input(_session_id: SessionID) -> SyncReturn<()> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if let Some(session) = sessions::get_session_by_session_id(&_session_id) {
+        crate::keyboard::client::change_grab_status(
+            crate::common::GrabState::Release,
+            &session.get_keyboard_mode(),
+            _session_id.as_u128(),
+        );
     }
     SyncReturn(())
 }
@@ -724,18 +749,77 @@ pub fn session_send_files(
     include_hidden: bool,
     is_remote: bool,
     _is_dir: bool,
-) {
-    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
-        session.send_files(
+) -> hbb_common::anyhow::Result<()> {
+    queue_file_transfer_command(
+        session_id,
+        Data::SendFiles((
             act_id,
-            fs::JobType::Generic.into(),
+            fs::JobType::Generic,
             path,
             to,
             file_num,
             include_hidden,
             is_remote,
-        );
+        )),
+    )
+}
+
+fn queue_file_transfer_command(session_id: SessionID, command: Data) -> ResultType<()> {
+    if !sessions::get_session_by_session_id(&session_id)
+        .is_some_and(|session| session.try_send(command))
+    {
+        hbb_common::bail!("File transfer session is closed");
     }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn sending_files_to_a_closed_session_returns_an_error() {
+    let result = session_send_files(
+        SessionID::new_v4(),
+        1,
+        "/source/file.txt".to_owned(),
+        "/destination/file.txt".to_owned(),
+        0,
+        false,
+        false,
+        false,
+    );
+    assert!(result.is_err());
+}
+
+#[cfg(all(test, any(target_os = "macos", windows)))]
+#[test]
+fn restoring_transfers_and_creating_directories_require_a_live_queue() {
+    let id = SessionID::new_v4();
+    let session: flutter::FlutterSession = Arc::default();
+    let (sender, receiver) = hbb_common::tokio::sync::mpsc::unbounded_channel();
+    *session.sender.write().unwrap() = Some(sender);
+    let _registration = sessions::register_test_input_session(id, session.clone());
+    drop(receiver);
+    let add = || {
+        session_add_job(id, 42, "source".into(), "target".into(), 0, false, false)
+    };
+    assert!(session_resume_job(id, 42, false).is_err());
+    assert!(add().is_err());
+    let create = || session_create_dir(id, 43, "target/empty".into(), true);
+    assert!(create().is_err());
+
+    let (sender, mut receiver) = hbb_common::tokio::sync::mpsc::unbounded_channel();
+    *session.sender.write().unwrap() = Some(sender);
+    add().unwrap();
+    session_resume_job(id, 42, false).unwrap();
+    assert!(matches!(
+        receiver.try_recv(),
+        Ok(Data::AddJob((42, _, _, _, 0, false, false)))
+    ));
+    assert!(matches!(receiver.try_recv(), Ok(Data::ResumeJob((42, false)))));
+    create().unwrap();
+    assert!(matches!(
+        receiver.try_recv(),
+        Ok(Data::CreateDir((43, path, true))) if path == "target/empty"
+    ));
 }
 
 pub fn session_set_confirm_override_file(
@@ -792,10 +876,13 @@ pub fn session_cancel_job(session_id: SessionID, act_id: i32) {
     }
 }
 
-pub fn session_create_dir(session_id: SessionID, act_id: i32, path: String, is_remote: bool) {
-    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
-        session.create_dir(act_id, path, is_remote);
-    }
+pub fn session_create_dir(
+    session_id: SessionID,
+    act_id: i32,
+    path: String,
+    is_remote: bool,
+) -> hbb_common::anyhow::Result<()> {
+    queue_file_transfer_command(session_id, Data::CreateDir((act_id, path, is_remote)))
 }
 
 pub fn session_read_local_dir_sync(
@@ -857,24 +944,27 @@ pub fn session_add_job(
     file_num: i32,
     include_hidden: bool,
     is_remote: bool,
-) {
-    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
-        session.add_job(
+) -> hbb_common::anyhow::Result<()> {
+    queue_file_transfer_command(
+        session_id,
+        Data::AddJob((
             act_id,
-            fs::JobType::Generic.into(),
+            fs::JobType::Generic,
             path,
             to,
             file_num,
             include_hidden,
             is_remote,
-        );
-    }
+        )),
+    )
 }
 
-pub fn session_resume_job(session_id: SessionID, act_id: i32, is_remote: bool) {
-    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
-        session.resume_job(act_id, is_remote);
-    }
+pub fn session_resume_job(
+    session_id: SessionID,
+    act_id: i32,
+    is_remote: bool,
+) -> hbb_common::anyhow::Result<()> {
+    queue_file_transfer_command(session_id, Data::ResumeJob((act_id, is_remote)))
 }
 
 pub fn session_rename_file(
@@ -910,6 +1000,26 @@ pub fn session_switch_sides(session_id: SessionID) {
 pub fn session_change_resolution(session_id: SessionID, display: i32, width: i32, height: i32) {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
         session.change_resolution(display, width, height);
+    }
+}
+
+pub fn session_open_virtual_display(
+    session_id: SessionID,
+    request_id: String,
+    width: i32,
+    height: i32,
+    scale_percent: u32,
+    display_name: String,
+) {
+    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+        session.open_virtual_display(
+            session_id.to_string(),
+            request_id,
+            width,
+            height,
+            scale_percent,
+            display_name,
+        );
     }
 }
 
@@ -951,6 +1061,10 @@ pub fn main_show_option(_key: String) -> SyncReturn<bool> {
     if _key.eq(base::config::keys::OPTION_ALLOW_LINUX_HEADLESS) {
         return SyncReturn(true);
     }
+    #[cfg(windows)]
+    if _key == base::config::keys::OPTION_ALLOW_INSTALL_VIRTUAL_DISPLAY_DRIVER {
+        return SyncReturn(crate::virtual_display_manager::is_virtual_display_supported());
+    }
     SyncReturn(false)
 }
 
@@ -966,7 +1080,6 @@ pub fn main_set_option(key: String, mut value: String) {
         key.as_str(),
         "lan-listen-addresses"
             | "lan-listen-port"
-            | "lan-allowed-networks"
             | "web-access-enabled"
             | "web-listen-port"
             | "web-certificate-path"
@@ -1110,6 +1223,14 @@ pub fn main_get_fav() -> Vec<String> {
 
 pub fn main_store_fav(favs: Vec<String>) {
     store_fav(favs)
+}
+
+pub fn main_toggle_lan_favorite(id: String) -> hbb_common::anyhow::Result<bool> {
+    crate::lan_devices::toggle_favorite(id)
+}
+
+pub fn main_set_lan_favorite(id: String, favorite: bool) -> hbb_common::anyhow::Result<bool> {
+    crate::lan_devices::set_favorite(id, favorite)
 }
 
 pub fn main_get_peer_sync(id: String) -> SyncReturn<String> {
@@ -1259,6 +1380,38 @@ pub fn main_get_local_option(key: String) -> SyncReturn<String> {
     SyncReturn(get_local_option(key))
 }
 
+pub fn main_get_lan_proxy() -> SyncReturn<String> {
+    let value = crate::lan_proxy::ProxySettings::summary()
+        .unwrap_or_else(|err| serde_json::json!({ "error": err.to_string() }));
+    SyncReturn(value.to_string())
+}
+
+pub fn main_save_lan_proxy(endpoint: String, username: String, password: String) -> String {
+    let password = zeroize::Zeroizing::new(password);
+    crate::lan_proxy::ProxySettings::save(&endpoint, &username, &password)
+        .map_or_else(|err| err.to_string(), |_| String::new())
+}
+
+pub fn main_save_easy_tier_proxy(
+    executable: String,
+    peer: String,
+    network: String,
+    ipv4: String,
+    secret: String,
+) -> String {
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    {
+        let secret = zeroize::Zeroizing::new(secret);
+        crate::lan_proxy::ProxySettings::save_easytier(executable, peer, network, ipv4, &secret)
+            .map_or_else(|err| err.to_string(), |_| String::new())
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (executable, peer, network, ipv4, secret);
+        "EasyTier core is available for desktop only".to_owned()
+    }
+}
+
 pub fn main_get_use_texture_render() -> SyncReturn<bool> {
     SyncReturn(use_texture_render())
 }
@@ -1329,10 +1482,7 @@ pub fn main_set_local_option(key: String, value: String) {
     }
 }
 
-// We do use use `main_get_local_option` and `main_set_local_option`.
-//
-// 1. For get, the value is stored in the server process.
-// 2. For clear, we need to need to return the error mmsg from the server process to flutter.
+// The host process owns the current Wayland session and its saved selection.
 pub fn main_handle_wayland_screencast_restore_token(_key: String, _value: String) -> String {
     #[cfg(not(target_os = "linux"))]
     {
@@ -1348,11 +1498,8 @@ pub fn main_handle_wayland_screencast_restore_token(_key: String, _value: String
             }
         }
     } else if _value == "clear" {
-        match crate::ipc::clear_wayland_screencast_restore_token(_key.clone()) {
-            Ok(true) => {
-                set_local_option(_key, "".to_owned());
-                "".to_owned()
-            }
+        match crate::ipc::clear_wayland_screencast_restore_token(_key) {
+            Ok(true) => "".to_owned(),
             Ok(false) => "Failed to clear, please try again.".to_owned(),
             Err(e) => format!("Failed to clear, {}", e),
         }
@@ -1467,8 +1614,8 @@ pub fn main_set_peer_option_sync(id: String, key: String, value: String) -> Sync
     SyncReturn(true)
 }
 
-pub fn main_set_peer_alias(id: String, alias: String) {
-    set_peer_option(id, "alias".to_owned(), alias)
+pub fn main_set_peer_alias(id: String, alias: String) -> hbb_common::anyhow::Result<()> {
+    crate::ui_interface::set_peer_alias(id, alias)
 }
 
 pub fn main_get_new_stored_peers() -> String {
@@ -1485,65 +1632,107 @@ pub fn main_peer_exists(id: String) -> bool {
 }
 
 
-pub fn main_load_recent_peers() {
-    let push_to_flutter = |peers| {
-        let data = HashMap::from([("name", "load_recent_peers".to_owned()), ("peers", peers)]);
-        let _res = flutter::push_global_event(
-            flutter::APP_TYPE_MAIN,
-            serde_json::ser::to_string(&data).unwrap_or("".to_owned()),
-        );
-    };
-
+fn load_saved_peer_list(favorites_only: bool) -> Vec<serde_json::Value> {
     if !config::APP_DIR.read().unwrap().is_empty() {
-        let discovered = config::LanPeers::load().peers;
-        let now = hbb_common::get_time();
-        let peers = crate::lan_devices::saved_peers(false, &discovered, now).unwrap_or_else(|err| {
-            log::error!("Loading saved LAN devices: {err}");
-            LocalConfig::get_recent_lan_endpoints().into_iter()
-                .map(|peer| crate::lan_ui::recent_lan_endpoint_to_map(peer, &discovered, now)).collect()
-        });
-        push_to_flutter(serde_json::ser::to_string(&peers).unwrap_or_else(|_| "[]".to_owned()));
+        get_saved_lan_peers(favorites_only)
     } else {
-        push_to_flutter("[]".to_owned())
+        Vec::new()
     }
+}
+
+fn publish_lan_peer_list(
+    name: &str,
+    load: impl FnOnce() -> Vec<serde_json::Value>,
+    publish: impl FnOnce(String),
+) {
+    // A slower refresh must enqueue its snapshot before a later refresh reads the list.
+    static PUBLISH_LOCK: Mutex<()> = Mutex::new(());
+    let _publish_lock = PUBLISH_LOCK.lock().unwrap();
+    let peers = serde_json::to_string(&load()).unwrap_or_else(|_| "[]".to_owned());
+    let data = HashMap::from([("name", name), ("peers", peers.as_str())]);
+    publish(serde_json::to_string(&data).unwrap_or_default());
+}
+
+fn push_main_peer_event(event: String) {
+    let _res = flutter::push_global_event(flutter::APP_TYPE_MAIN, event);
+}
+
+pub fn main_load_recent_peers() {
+    publish_lan_peer_list(
+        "load_recent_peers",
+        || load_saved_peer_list(false),
+        push_main_peer_event,
+    );
 }
 
 pub fn main_load_fav_peers() {
-    let push_to_flutter = |peers| {
-        let data = HashMap::from([("name", "load_fav_peers".to_owned()), ("peers", peers)]);
-        let _res = flutter::push_global_event(
-            flutter::APP_TYPE_MAIN,
-            serde_json::ser::to_string(&data).unwrap_or("".to_owned()),
-        );
-    };
-    if !config::APP_DIR.read().unwrap().is_empty() {
-        let favs = get_fav();
-        let discovered = config::LanPeers::load().peers;
-        let now = hbb_common::get_time();
-        let peers = crate::lan_devices::saved_peers(true, &discovered, now).unwrap_or_else(|err| {
-            log::error!("Loading favorite LAN devices: {err}");
-            crate::lan_ui::favorite_lan_endpoints(favs, LocalConfig::get_recent_lan_endpoints(), &discovered)
-                .into_iter().map(|peer| crate::lan_ui::recent_lan_endpoint_to_map(peer, &discovered, now)).collect()
-        });
-
-        push_to_flutter(serde_json::ser::to_string(&peers).unwrap_or_else(|_| "[]".to_owned()));
-    } else {
-        push_to_flutter("[]".to_owned());
-    }
+    publish_lan_peer_list(
+        "load_fav_peers",
+        || load_saved_peer_list(true),
+        push_main_peer_event,
+    );
 }
 
 pub fn main_load_lan_peers() {
-    let data = HashMap::from([
-        ("name", "load_lan_peers".to_owned()),
-        (
-            "peers",
-            serde_json::to_string(&get_lan_peers()).unwrap_or_default(),
-        ),
-    ]);
-    let _res = flutter::push_global_event(
-        flutter::APP_TYPE_MAIN,
-        serde_json::ser::to_string(&data).unwrap_or("".to_owned()),
-    );
+    publish_lan_peer_list("load_lan_peers", get_lan_peers, push_main_peer_event);
+}
+
+#[cfg(test)]
+mod lan_peer_list_events_tests {
+    use super::publish_lan_peer_list;
+    use serde_json::{json, Value};
+    use std::{sync::mpsc, thread, time::Duration};
+
+    #[test]
+    fn concurrent_favorite_refreshes_publish_in_read_order() {
+        let (older_read, wait_older_read) = mpsc::channel();
+        let (resume_older, wait_resume_older) = mpsc::channel();
+        let (newer_started, wait_newer_started) = mpsc::channel();
+        let (events, received) = mpsc::channel();
+        let older_events = events.clone();
+        let older = thread::spawn(move || {
+            publish_lan_peer_list(
+                "load_fav_peers",
+                || {
+                    let peers = vec![json!({"id": "first"})];
+                    older_read.send(()).unwrap();
+                    wait_resume_older.recv().unwrap();
+                    peers
+                },
+                |event| older_events.send(event).unwrap(),
+            );
+        });
+        wait_older_read.recv_timeout(Duration::from_secs(5)).unwrap();
+        let newer = thread::spawn(move || {
+            newer_started.send(()).unwrap();
+            publish_lan_peer_list(
+                "load_fav_peers",
+                || vec![json!({"id": "first"}), json!({"id": "second"})],
+                |event| events.send(event).unwrap(),
+            );
+        });
+        wait_newer_started.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut published = received
+            .recv_timeout(Duration::from_millis(500))
+            .into_iter()
+            .collect::<Vec<_>>();
+        resume_older.send(()).unwrap();
+        older.join().unwrap();
+        newer.join().unwrap();
+        published.extend(received.try_iter());
+
+        let counts: Vec<usize> = published
+            .iter()
+            .map(|event| {
+                let event: Value = serde_json::from_str(event).unwrap();
+                assert_eq!(event["name"], "load_fav_peers");
+                let peers: Vec<Value> =
+                    serde_json::from_str(event["peers"].as_str().unwrap()).unwrap();
+                peers.len()
+            })
+            .collect();
+        assert_eq!(counts, [1, 2]);
+    }
 }
 
 pub fn main_remove_discovered(id: String) {
@@ -1754,6 +1943,29 @@ pub fn main_get_lan_server_info() -> String {
     crate::lan_ui::lan_server_info()
 }
 
+pub fn main_get_desktop_file_drop_targets() -> String {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let targets = crate::server::desktop_file_drop_targets();
+        return serde_json::Value::Array(targets).to_string();
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    "[]".to_owned()
+}
+
+pub fn main_offer_desktop_files(conn_id: i32, paths: Vec<String>) -> String {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    return crate::desktop_file_drop::offer(conn_id, paths)
+        .err()
+        .map(|error| error.to_string())
+        .unwrap_or_default();
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (conn_id, paths);
+        "Desktop drag and drop is unavailable".to_owned()
+    }
+}
+
 pub fn main_request_host_permissions() -> String {
     crate::host_permissions::request()
         .err()
@@ -1767,7 +1979,7 @@ pub fn main_get_lan_server_info_sync() -> SyncReturn<String> {
 
 pub fn main_apply_lan_settings(
     username: String,
-    password: String,
+    mut password: String,
     listen_addresses: String,
     listen_port: String,
     allowed_networks: String,
@@ -1776,8 +1988,29 @@ pub fn main_apply_lan_settings(
     web_listen_port: String,
     web_certificate_path: String,
     web_private_key_path: String,
+    web_options: String,
 ) -> String {
-    crate::lan_ui::apply_lan_settings(username, password, listen_addresses, listen_port, allowed_networks, discovery_enabled, web_access_enabled, web_listen_port, web_certificate_path, web_private_key_path)
+    let web_options = match serde_json::from_str(&web_options) {
+        Ok(options) => options,
+        Err(err) => {
+            use zeroize::Zeroize;
+            password.zeroize();
+            return format!("Invalid Web options: {err}");
+        }
+    };
+    crate::lan_ui::apply_lan_settings(
+        username,
+        password,
+        listen_addresses,
+        listen_port,
+        allowed_networks,
+        discovery_enabled,
+        web_access_enabled,
+        web_listen_port,
+        web_certificate_path,
+        web_private_key_path,
+        Some(web_options),
+    )
 }
 
 pub fn cm_get_clients_state() -> String {
@@ -1804,9 +2037,8 @@ pub fn main_device_name(name: String) {
     *crate::common::DEVICE_NAME.lock().unwrap() = name;
 }
 
-pub fn main_remove_peer(id: String) {
-    PeerConfig::remove(&id);
-    LocalConfig::remove_recent_lan_endpoint(&id);
+pub fn main_remove_peer(id: String) -> hbb_common::anyhow::Result<()> {
+    remove_saved_peer(&id)
 }
 
 pub fn main_has_hwcodec() -> SyncReturn<bool> {
@@ -1881,6 +2113,20 @@ pub fn session_send_pointer(session_id: SessionID, msg: String) {
 /// If these assumptions are violated (e.g., `relative_mouse_mode` is added to normal events),
 /// legitimate mouse events may be silently dropped by the early-return logic below.
 pub fn session_send_mouse(session_id: SessionID, msg: String) {
+    send_mouse_with_position(session_id, msg, None);
+}
+
+pub fn session_send_mouse_at(
+    session_id: SessionID,
+    x: Option<i32>,
+    y: Option<i32>,
+    msg: String,
+) -> SyncReturn<()> {
+    send_mouse_with_position(session_id, msg, x.zip(y));
+    SyncReturn(())
+}
+
+fn send_mouse_with_position(session_id: SessionID, msg: String, position: Option<(i32, i32)>) {
     if let Ok(m) = serde_json::from_str::<HashMap<String, String>>(&msg) {
         // Relative mouse mode marker validation (Flutter-only).
         // This only validates and filters markers; the server tracks per-connection
@@ -1979,7 +2225,14 @@ pub fn session_send_mouse(session_id: SessionID, msg: String) {
             } << 3;
         }
         if let Some(session) = sessions::get_session_by_session_id(&session_id) {
-            session.send_mouse(mask, x, y, alt, ctrl, shift, command);
+            if let Some((px, py)) = position {
+                // Button and wheel coordinates have other meanings on the wire.
+                // Queue the move first on the same session.
+                session.send_mouse(MOUSE_TYPE_MOVE, px, py, alt, ctrl, shift, command);
+            }
+            if position.is_none() || mask & MOUSE_TYPE_MASK != MOUSE_TYPE_MOVE {
+                session.send_mouse(mask, x, y, alt, ctrl, shift, command);
+            }
         }
     }
 }
@@ -2256,15 +2509,9 @@ pub fn main_goto_install() -> SyncReturn<bool> {
 }
 
 pub fn set_cur_session_id(session_id: SessionID) {
-    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
-        set_cur_session_id_(session_id, &session.get_keyboard_mode())
+    if sessions::get_session_by_session_id(&session_id).is_some() {
+        super::flutter::set_cur_session_id(session_id);
     }
-}
-
-fn set_cur_session_id_(session_id: SessionID, _keyboard_mode: &str) {
-    super::flutter::set_cur_session_id(session_id);
-    #[cfg(windows)]
-    crate::keyboard::update_grab_get_key_name(_keyboard_mode);
 }
 
 pub fn install_show_run_without_install() -> SyncReturn<bool> {
@@ -2656,6 +2903,14 @@ pub fn main_get_common(key: String) -> String {
         };
         #[cfg(not(target_os = "linux"))]
         return String::new();
+    } else if key == "wayland-monitor-modes" {
+        #[cfg(target_os = "linux")]
+        if !is_x11() {
+            if let Ok(modes) = base::platform::linux::get_wayland_displays() {
+                return serde_json::to_string(&modes).unwrap_or_default();
+            }
+        }
+        String::new()
     } else {
         String::new()
     }
@@ -2730,7 +2985,7 @@ pub mod server_side {
     use jni::{
         errors::{Error as JniError, Result as JniResult},
         objects::{JClass, JObject, JString},
-        sys::{jboolean, jstring},
+        sys::{jboolean, jint, jstring},
         JNIEnv,
     };
 
@@ -2762,6 +3017,20 @@ pub mod server_side {
         log::debug!("startService from jvm");
         config::Config::set_option("stop-service".into(), "".into());
         crate::lan_server::LanServer::restart();
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_ffi_FFI_stopService(_env: JNIEnv, _class: JClass) {
+        super::main_stop_service();
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_ffi_FFI_closeConnection(
+        _env: JNIEnv,
+        _class: JClass,
+        id: jint,
+    ) {
+        super::cm_close_connection(id);
     }
 
     #[no_mangle]

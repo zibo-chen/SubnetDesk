@@ -5,7 +5,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-use bin_reader::BinaryReader;
+use bin_reader::{unpack_path_exists, BinaryReader};
 
 pub mod bin_reader;
 #[cfg(windows)]
@@ -62,6 +62,13 @@ fn write_meta(dir: &Path, ts: u64) {
     }
 }
 
+fn report_unpack_error(path: &str, error: std::io::Error) {
+    let message = format!("Cannot unpack {path}: {error}");
+    eprintln!("{message}");
+    #[cfg(windows)]
+    native_windows_gui::simple_message("SubnetDesk", &message);
+}
+
 fn setup(
     reader: BinaryReader,
     dir: Option<PathBuf>,
@@ -78,6 +85,25 @@ fn setup(
         }
     };
 
+    if let Err(error) =
+        unpack_path_exists(&dir).and_then(|_| unpack_path_exists(&dir.join(APP_METADATA_CONFIG)))
+    {
+        report_unpack_error(&dir.to_string_lossy(), error);
+        return None;
+    }
+    // Reject redirected locations before replacing any files in the runtime.
+    let destinations = match reader
+        .files
+        .iter()
+        .map(|file| file.unpack_path(&dir))
+        .collect::<std::io::Result<Vec<_>>>()
+    {
+        Ok(destinations) => destinations,
+        Err(error) => {
+            report_unpack_error(&dir.to_string_lossy(), error);
+            return None;
+        }
+    };
     let mut ts = 0;
     if clear || !is_timestamp_matches(&dir, &mut ts) {
         #[cfg(windows)]
@@ -87,11 +113,9 @@ fn setup(
         }
         // Keep userdata and the existing runtime intact until individual files are verified.
     }
-    for file in reader.files.iter() {
-        if let Err(err) = file.write_to_file(&dir) {
-            eprintln!("Cannot unpack {}: {err}", file.path);
-            #[cfg(windows)]
-            native_windows_gui::simple_message("SubnetDesk", &format!("Cannot unpack {}: {err}", file.path));
+    for (file, destination) in reader.files.iter().zip(destinations) {
+        if let Err(error) = file.write_to_file(&destination) {
+            report_unpack_error(&file.path, error);
             return None;
         }
     }
@@ -144,6 +168,18 @@ fn execute(path: PathBuf, args: Vec<String>, _ui: bool) {
     let mut cmd = Command::new(&path);
     cmd.args(args);
     if let Some(root) = exe.parent() {
+        if let Some(previous) = std::env::var_os("SUBNETDESK_PORTABLE_ROOT") {
+            let previous = Path::new(&previous);
+            let same_root = previous == root
+                || matches!(
+                    (previous.canonicalize(), root.canonicalize()),
+                    (Ok(previous), Ok(root)) if previous == root
+                );
+            if !same_root {
+                // Another portable copy exported this profile for its own subprocesses.
+                cmd.env_remove("SUBNETDESK_DATA_DIR");
+            }
+        }
         cmd.env("SUBNETDESK_PORTABLE_ROOT", root);
     }
     if let Some(app_dir) = path.parent() { cmd.current_dir(app_dir); }
@@ -185,14 +221,10 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut ui = false;
     let reader = BinaryReader::default();
-    if let Some(exe) = setup(
-        reader,
-        None,
-        false,
-        &args,
-        &mut ui,
-    ) {
+    if let Some(exe) = setup(reader, None, false, &args, &mut ui) {
         execute(exe, args, ui);
+    } else {
+        std::process::exit(1);
     }
 }
 
@@ -207,5 +239,51 @@ mod tests {
             default_unpack_dir(Path::new(r"D:\SubnetDesk")),
             Path::new(r"D:\SubnetDesk").join("app")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn redirected_runtime_path_stops_unpacking_before_any_replacement() {
+        use super::{setup, BinaryReader};
+        use crate::bin_reader::BinaryData;
+        use std::{
+            fs,
+            os::unix::fs::symlink,
+            time::{SystemTime, UNIX_EPOCH},
+        };
+
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "subnetdesk-unpack-{}-{timestamp}",
+            std::process::id()
+        ));
+        let app = root.join("app");
+        let outside = root.join("outside");
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let executable = app.join("SubnetDesk.exe");
+        fs::write(&executable, b"old program").unwrap();
+        symlink(&outside, app.join("data")).unwrap();
+
+        let file = |path: &str| BinaryData {
+            md5_code: b"",
+            raw: b"\x8f\x08\x80subnetdesk fixture\x03",
+            path: path.to_owned(),
+        };
+        let reader = BinaryReader {
+            files: vec![file("SubnetDesk.exe"), file("data/resource.bin")],
+            exe: "SubnetDesk.exe".to_owned(),
+        };
+        let result = setup(reader, Some(app), false, &Vec::new(), &mut false);
+        let program = fs::read(executable).unwrap();
+        let outside_writes = fs::read_dir(&outside).unwrap().count();
+        fs::remove_dir_all(root).unwrap();
+
+        assert!(result.is_none());
+        assert_eq!(program, b"old program");
+        assert_eq!(outside_writes, 0);
     }
 }

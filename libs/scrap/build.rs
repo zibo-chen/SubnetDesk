@@ -188,6 +188,17 @@ fn build_macos_helpers() {
         .compile("scrap_macos");
     println!("cargo:rustc-link-lib=framework=AppKit");
     println!("cargo:rerun-if-changed={file}");
+
+    if env::var_os("CARGO_FEATURE_HWCODEC").is_some() {
+        let file = "src/quartz/av1_videotoolbox.c";
+        cc::Build::new()
+            .includes(find_package("libavcodec"))
+            .includes(find_package("libavutil"))
+            .file(file)
+            .compile("scrap_av1_videotoolbox");
+        println!("cargo:rustc-link-lib=framework=VideoToolbox");
+        println!("cargo:rerun-if-changed={file}");
+    }
 }
 
 // If you have problems installing ffmpeg, you can download $VCPKG_ROOT/installed from ci

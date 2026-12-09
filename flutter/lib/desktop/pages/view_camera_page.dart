@@ -212,6 +212,7 @@ class _ViewCameraPageState extends State<ViewCameraPage>
     final id = widget.id;
 
     debugPrint("VIEW CAMERA PAGE dispose session $sessionId $id");
+    _ffi.inputModel.setDesktopSystemKeyTarget(false);
     if (closeSession) {
       // ensure we leave this session, this is a double check
       _ffi.inputModel.enterOrLeave(false);
@@ -469,11 +470,10 @@ class _ViewCameraPageState extends State<ViewCameraPage>
 
   Widget getBodyForDesktop(BuildContext context) {
     var paints = <Widget>[
-      MouseRegion(onEnter: (evt) {
-        if (!isWeb) bind.hostStopSystemKeyPropagate(stopped: false);
-      }, onExit: (evt) {
-        if (!isWeb) bind.hostStopSystemKeyPropagate(stopped: true);
-      }, child: LayoutBuilder(builder: (context, constraints) {
+      MouseRegion(
+          onEnter: (_) => _ffi.inputModel.setDesktopSystemKeyTarget(true),
+          onExit: (_) => _ffi.inputModel.setDesktopSystemKeyTarget(false),
+          child: LayoutBuilder(builder: (context, constraints) {
         final c = Provider.of<CanvasModel>(context, listen: false);
         Future.delayed(Duration.zero, () => c.updateViewStyle());
         final peerDisplay = CurrentDisplayState.find(widget.id);

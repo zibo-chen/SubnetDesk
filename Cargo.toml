@@ -45,6 +45,8 @@ screencapturekit = ["cpal/screencapturekit"]
 
 [dependencies]
 async-trait = "0.1"
+tokio-socks = "0.5.3"
+socket2 = { version = "0.6", features = ["all"] }
 scrap = { path = "libs/scrap", features = ["wayland"] }
 hbb_common = { path = "libs/hbb_common" }
 base = { path = "libs/base" }
@@ -112,12 +114,14 @@ tower-http = { version = "0.6.6", features = ["compression-br", "compression-gzi
 winapi = { version = "0.3", features = [
     "winuser",
     "wincrypt",
+    "dpapi",
     "shellscalingapi",
     "pdh",
     "synchapi",
     "memoryapi",
     "winerror",
     "handleapi",
+    "jobapi2",
     "errhandlingapi",
     "shellapi",
     "devguid",
@@ -128,6 +132,7 @@ winapi = { version = "0.3", features = [
 ] }
 windows = { version = "0.61", features = [
     "Win32",
+    "Win32_Devices_Display",
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",

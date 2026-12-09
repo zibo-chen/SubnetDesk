@@ -81,6 +81,15 @@ message LanServerHello {
   bytes signature = 5;
 }
 
+message LanConnectionRefused {
+  enum Reason {
+    UNSPECIFIED = 0;
+    SOURCE_NETWORK = 1;
+  }
+  Reason reason = 1;
+  string source_ip = 2;
+}
+
 message LanLoginRequest {
   string access_username = 1;
   bytes access_password = 2;
@@ -107,6 +116,7 @@ message LoginRequest {
   bytes hwid = 14;
   string avatar = 17;
   LanLoginRequest lan_login = 18;
+  bool receive_desktop_file_drop = 19;
 }
 
 message Terminal {
@@ -119,6 +129,17 @@ message Auth2FA {
 }
 
 message ChatMessage { string text = 1; }
+
+message DesktopFileDropItem {
+  string path = 1;
+  string name = 2;
+  bool directory = 3;
+  uint64 size = 4;
+}
+
+message DesktopFileDrop {
+  repeated DesktopFileDropItem items = 1;
+}
 
 message Features {
   bool privacy_mode = 1;
@@ -450,6 +471,7 @@ message FileResponse {
     FileTransferDone done = 4;
     FileTransferDigest digest = 5;
     ReadEmptyDirsResponse empty_dirs = 6;
+    FileTransferDone file_committed = 7; // A single uploaded file was saved by the receiver.
   }
 }
 
@@ -465,6 +487,7 @@ message FileTransferDigest {
                                // `is_resume` can let the controlled side know whether to check the `.digest` file.
                                // When `is_resume` is false, `.digest` exists, the same file does not exist,
                                // the controlled side should not check `.digest`, it should confirm with a new transfer request.
+  bool supports_large_resume_offset = 9;
 }
 
 message FileTransferBlock {
@@ -501,6 +524,7 @@ message FileTransferSendConfirmRequest {
     bool skip = 3;
     uint32 offset_blk = 4;
   }
+  uint64 resume_offset_bytes = 5; // Used with offset_blk when both peers support large offsets.
 }
 
 message FileTransferDone {
@@ -641,6 +665,23 @@ message CaptureDisplays {
 message ToggleVirtualDisplay {
   int32 display = 1;
   bool on = 2;
+}
+
+message VirtualDisplayModeRequest {
+  string session_id = 1;
+  Resolution resolution = 2;
+  string request_id = 3;
+  uint32 scale_percent = 4; // Zero leaves the Windows scale as configured.
+  string display_name = 5; // Empty opens a virtual display.
+}
+
+message VirtualDisplayModeResult {
+  string session_id = 1;
+  string display_name = 2;
+  string error = 3;
+  string request_id = 4;
+  uint32 applied_scale_percent = 5;
+  string scale_error = 6;
 }
 
 message TogglePrivacyMode {
@@ -881,6 +922,9 @@ message Misc {
     DisplayResolution change_display_resolution = 36;
     MessageQuery message_query = 37;
     int32 follow_current_display = 38;
+    VirtualDisplayModeRequest virtual_display_mode_request = 39;
+    VirtualDisplayModeResult virtual_display_mode_result = 40;
+    DesktopFileDrop desktop_file_drop = 41;
   }
 }
 
@@ -1046,5 +1090,6 @@ message Message {
     LanClientHello lan_client_hello = 33;
     LanServerHello lan_server_hello = 34;
     PortForwardChannel port_forward_channel = 35;
+    LanConnectionRefused lan_connection_refused = 36;
   }
 }

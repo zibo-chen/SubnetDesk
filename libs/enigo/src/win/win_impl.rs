@@ -20,6 +20,58 @@ static mut LAYOUT: HKL = std::ptr::null_mut();
 /// The dwExtraInfo value in keyboard and mouse structure that used in SendInput()
 pub const ENIGO_INPUT_EXTRA_VALUE: ULONG_PTR = 100;
 
+fn normalize_mouse_axis(position: i32, origin: i32, extent: i32) -> Option<i32> {
+    const NORMALIZED_EXTENT: i64 = 1 << 16;
+    if extent <= 0 {
+        return None;
+    }
+    let extent = i64::from(extent);
+    let pixel = (i64::from(position) - i64::from(origin)).clamp(0, extent - 1);
+    // Target the center of the pixel's interval in SendInput's 16-bit space.
+    Some(((pixel * NORMALIZED_EXTENT + NORMALIZED_EXTENT / 2) / extent) as i32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_mouse_axis;
+
+    #[test]
+    fn absolute_mouse_coordinates_skip_a_missing_desktop() {
+        assert_eq!(normalize_mouse_axis(100, 0, 0), None);
+        assert_eq!(normalize_mouse_axis(100, 0, -1), None);
+    }
+
+    #[test]
+    fn absolute_mouse_coordinates_map_to_the_requested_pixel() {
+        let origin = -1920;
+        for extent in [1, 1366, 1920, 3840, 32768, 65536] {
+            for pixel in 0..extent {
+                let normalized = normalize_mouse_axis(origin + pixel, origin, extent).unwrap();
+                assert_eq!(
+                    (i64::from(normalized) * i64::from(extent)) >> 16,
+                    i64::from(pixel)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn absolute_mouse_coordinates_clamp_to_the_current_desktop() {
+        let origin = -1920;
+        let extent = 3840;
+        assert_eq!(
+            normalize_mouse_axis(i32::MIN, origin, extent),
+            normalize_mouse_axis(origin, origin, extent),
+        );
+        assert_eq!(
+            normalize_mouse_axis(i32::MAX, origin, extent),
+            normalize_mouse_axis(origin + extent - 1, origin, extent),
+        );
+        assert!(normalize_mouse_axis(i32::MAX, i32::MIN, i32::MAX)
+            .is_some_and(|value| (0..=65535).contains(&value)));
+    }
+}
+
 fn mouse_event(flags: u32, data: u32, dx: i32, dy: i32) -> DWORD {
     let mut u = INPUT_u::default();
     unsafe {
@@ -126,13 +178,29 @@ impl MouseControllable for Enigo {
     }
 
     fn mouse_move_to(&mut self, x: i32, y: i32) {
+        let (dx, dy) = unsafe {
+            (
+                normalize_mouse_axis(
+                    x,
+                    GetSystemMetrics(SM_XVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                ),
+                normalize_mouse_axis(
+                    y,
+                    GetSystemMetrics(SM_YVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                ),
+            )
+        };
+        // Windows may not expose a usable desktop during a display transition.
+        let (Some(dx), Some(dy)) = (dx, dy) else {
+            return;
+        };
         mouse_event(
             MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
             0,
-            (x - unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) }) * 65535
-                / unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) },
-            (y - unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) }) * 65535
-                / unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) },
+            dx,
+            dy,
         );
     }
 

@@ -36,26 +36,45 @@ class _FileManagerTabPageState extends State<FileManagerTabPage> {
           .setTitle(getWindowNameWithId(id));
     };
     tabController.onRemoved = (_, id) => onRemoveId(id);
+    _openTab(params);
+  }
+
+  bool _openTab(Map<String, dynamic> params) {
+    final id = params['id'] as String;
+    final paths = (params['droppedFiles'] as List?)?.whereType<String>() ??
+        const <String>[];
+    final offer = params['offeredFiles'] as String?;
+    final existing = tabController.widget(id);
+    if (existing is FileManagerPage) {
+      existing.queueDroppedFiles(paths);
+      final accepted = existing.queueOfferedFiles(offer);
+      tabController.jumpToByKey(id);
+      return accepted;
+    }
+    final page = FileManagerPage(
+      key: ValueKey(id),
+      id: id,
+      password: params['password'],
+      tabController: tabController,
+    )
+      ..queueDroppedFiles(paths)
+      ..queueOfferedFiles(offer);
     tabController.add(TabInfo(
-        key: params['id'],
-        label: params['id'],
+        key: id,
+        label: id,
         selectedIcon: selectedIcon,
         unselectedIcon: unselectedIcon,
         onTabCloseButton: () async {
           if (await desktopTryShowTabAuditDialogCloseCancelled(
-            id: params['id'],
+            id: id,
             tabController: tabController,
           )) {
             return;
           }
-          tabController.closeBy(params['id']);
+          tabController.closeBy(id);
         },
-        page: FileManagerPage(
-          key: ValueKey(params['id']),
-          id: params['id'],
-          password: params['password'],
-          tabController: tabController,
-        )));
+        page: page));
+    return true;
   }
 
   @override
@@ -70,29 +89,9 @@ class _FileManagerTabPageState extends State<FileManagerTabPage> {
         return tabController.state.value.tabs.map((tab) => tab.label).join(',');
       }
       if (call.method == kWindowEventNewFileTransfer) {
-        final args = jsonDecode(call.arguments);
-        final id = args['id'];
+        final args = jsonDecode(call.arguments) as Map<String, dynamic>;
         windowOnTop(windowId());
-        tabController.add(TabInfo(
-            key: id,
-            label: id,
-            selectedIcon: selectedIcon,
-            unselectedIcon: unselectedIcon,
-            onTabCloseButton: () async {
-              if (await desktopTryShowTabAuditDialogCloseCancelled(
-                id: id,
-                tabController: tabController,
-              )) {
-                return;
-              }
-              tabController.closeBy(id);
-            },
-            page: FileManagerPage(
-              key: ValueKey(id),
-              id: id,
-              password: args['password'],
-              tabController: tabController,
-            )));
+        return _openTab(args);
       } else if (call.method == "onDestroy") {
         tabController.clear();
       } else if (call.method == kWindowActionRebuild) {

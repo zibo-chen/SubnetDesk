@@ -4,15 +4,15 @@ use std::os::unix::io::AsRawFd;
 use std::process::Command;
 use std::sync::{
     atomic::{AtomicBool, AtomicU8, Ordering},
-    Arc, Mutex,
+    Arc, Mutex, TryLockError,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{debug, error, trace, warn};
 
 use dbus::{
     arg::{OwnedFd, PropMap, RefArg, Variant},
-    blocking::{Proxy, SyncConnection},
-    message::{MatchRule, MessageType},
+    blocking::{BlockingSender, Proxy, SyncConnection},
+    message::MatchRule,
     Message,
 };
 
@@ -29,8 +29,13 @@ use hbb_common::{anyhow::anyhow, bail, config, serde_json, tokio, ResultType};
 use super::capturable::PixelProvider;
 use super::capturable::{Capturable, Recorder};
 use super::display::{clear_wayland_displays_cache, get_displays, Displays};
+use super::portal_restore_token;
+pub use super::portal_session::PortalConnection;
+use super::portal_session::{
+    close_session, portal_owner, watch_portal_owner, watch_session, DESKTOP_PORTAL,
+};
 use super::remote_desktop_portal::OrgFreedesktopPortalRemoteDesktop as remote_desktop_portal;
-use super::request_portal::OrgFreedesktopPortalRequestResponse;
+use super::request_portal::{OrgFreedesktopPortalRequest, OrgFreedesktopPortalRequestResponse};
 use super::screencast_portal::OrgFreedesktopPortalScreenCast as screencast_portal;
 
 lazy_static! {
@@ -56,6 +61,7 @@ struct PipewireDisplayOffsetCache {
 // KDE Plasma may not provide position info
 static HAS_POSITION_ATTR: AtomicBool = AtomicBool::new(false);
 static IS_SERVER_RUNNING: AtomicU8 = AtomicU8::new(0); // 0: uninitialized, 1:true, 2: false
+static REQUIRE_CONTROL_AUTHORIZATION: AtomicBool = AtomicBool::new(false);
 
 impl PipewireDisplayOffsetCache {
     fn displays_to_key(displays: &Arc<Displays>) -> String {
@@ -66,18 +72,6 @@ impl PipewireDisplayOffsetCache {
             .collect::<Vec<String>>()
             .join(";")
     }
-}
-
-#[inline]
-pub fn close_session() {
-    let _ = RDP_SESSION_INFO.lock().unwrap().take();
-    clear_wayland_displays_cache();
-    HAS_POSITION_ATTR.store(false, Ordering::SeqCst);
-}
-
-#[inline]
-pub fn is_rdp_session_hold() -> bool {
-    RDP_SESSION_INFO.lock().unwrap().is_some()
 }
 
 pub fn try_close_session() {
@@ -97,12 +91,19 @@ pub fn try_close_session() {
 }
 
 pub struct RdpSessionInfo {
-    pub conn: Arc<SyncConnection>,
+    pub conn: Arc<PortalConnection>,
     pub streams: Vec<PwStreamInfo>,
     pub fd: OwnedFd,
     pub session: dbus::Path<'static>,
     pub is_support_restore_token: bool,
     pub resolution: Arc<Mutex<Option<(usize, usize)>>>,
+    has_input: bool,
+}
+
+impl RdpSessionInfo {
+    pub fn can_control(&self) -> bool {
+        self.has_input && !self.streams.is_empty() && self.conn.is_live()
+    }
 }
 #[derive(Debug, Clone, Copy)]
 pub struct PwStreamInfo {
@@ -135,6 +136,17 @@ impl std::fmt::Display for DBusError {
 impl Error for DBusError {}
 
 #[derive(Debug)]
+struct PortalOwnerLost;
+
+impl std::fmt::Display for PortalOwnerLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The Wayland portal restarted during authorization")
+    }
+}
+
+impl Error for PortalOwnerLost {}
+
+#[derive(Debug)]
 pub struct GStreamerError(String);
 
 impl std::fmt::Display for GStreamerError {
@@ -149,7 +161,7 @@ impl Error for GStreamerError {}
 #[derive(Clone)]
 pub struct PipeWireCapturable {
     // connection needs to be kept alive for recording
-    dbus_conn: Arc<SyncConnection>,
+    dbus_conn: Arc<PortalConnection>,
     fd: OwnedFd,
     path: u64,
     source_type: u64,
@@ -161,7 +173,7 @@ pub struct PipeWireCapturable {
 
 impl PipeWireCapturable {
     fn new(
-        conn: Arc<SyncConnection>,
+        conn: Arc<PortalConnection>,
         fd: OwnedFd,
         resolution: Arc<Mutex<Option<(usize, usize)>>>,
         stream: &PwStreamInfo,
@@ -544,6 +556,11 @@ fn dbus_stage_err(stage: &str, err: &dbus::Error) -> String {
 
 #[derive(Clone)]
 struct PortalTrace {
+    owner: String,
+    restore_control_only: bool,
+    closed: Arc<AtomicBool>,
+    owner_lost: Arc<AtomicBool>,
+    control_granted: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
     reason: Arc<Mutex<Option<String>>>,
     // The stage whose `Response` we are still waiting for, so the polling loop can tell a
@@ -552,8 +569,13 @@ struct PortalTrace {
 }
 
 impl PortalTrace {
-    fn new() -> Self {
+    fn new(owner: String, restore_control_only: bool) -> Self {
         Self {
+            owner,
+            restore_control_only,
+            closed: Arc::new(AtomicBool::new(false)),
+            owner_lost: Arc::new(AtomicBool::new(false)),
+            control_granted: Arc::new(AtomicBool::new(false)),
             failed: Arc::new(AtomicBool::new(false)),
             reason: Arc::new(Mutex::new(None)),
             waiting_for: Arc::new(AtomicU8::new(PortalStage::CreateSession as u8)),
@@ -604,29 +626,31 @@ where
         + Sync
         + 'static,
 {
-    let mut m = MatchRule::new();
-    m.path = Some(path);
-    m.msg_type = Some(MessageType::Signal);
-    m.sender = Some("org.freedesktop.portal.Desktop".into());
-    m.interface = Some("org.freedesktop.portal.Request".into());
+    let m = MatchRule::new_signal("org.freedesktop.portal.Request", "Response")
+        .with_strict_sender(trace.owner.clone())
+        .with_path(path);
     conn.add_match(m, move |r: OrgFreedesktopPortalRequestResponse, c, m| {
-        debug!("Response from DBus: response: {:?}, message: {:?}", r, m);
+        debug!(
+            stage = stage.as_str(),
+            response = r.response,
+            "Wayland portal response"
+        );
         match r.response {
             0 => {}
             1 => {
                 warn!("DBus response: User cancelled interaction.");
                 trace.fail(stage, "declined", "");
-                return true;
+                return false;
             }
             2 => {
                 warn!("DBus response: User interaction ended in some other way.");
                 trace.fail(stage, "ended", "");
-                return true;
+                return false;
             }
             c => {
                 warn!("DBus response: Unknown error, code: {}.", c);
                 trace.fail(stage, "portal-error", &c.to_string());
-                return true;
+                return false;
             }
         }
         if let Err(err) = f(r, c, m) {
@@ -639,7 +663,7 @@ where
                 trace.fail(trace.waiting_stage(), "internal", &text);
             }
         }
-        true
+        false
     })
 }
 
@@ -659,11 +683,19 @@ fn get_request_path(
     .map_err(|_| dbus::Error::new_failed("Failed to construct portal request path"))
 }
 
-pub fn get_portal(conn: &SyncConnection) -> Proxy<&SyncConnection> {
-    conn.with_proxy(
-        "org.freedesktop.portal.Desktop",
+pub fn get_portal<T: BlockingSender>(conn: &T) -> Proxy<'static, &T> {
+    portal_at(conn, DESKTOP_PORTAL)
+}
+
+fn portal_at<T: BlockingSender>(
+    conn: &T,
+    owner: impl Into<dbus::strings::BusName<'static>>,
+) -> Proxy<'static, &T> {
+    Proxy::new(
+        owner,
         "/org/freedesktop/portal/desktop",
         Duration::from_millis(1000),
+        conn,
     )
 }
 
@@ -746,9 +778,9 @@ fn streams_from_response(response: OrgFreedesktopPortalRequestResponse) -> Vec<P
     .unwrap_or_default()
 }
 
-static mut INIT: bool = false;
 const RESTORE_TOKEN: &str = "restore_token";
-const RESTORE_TOKEN_CONF_KEY: &str = "wayland-restore-token";
+pub const RESTORE_TOKEN_CONF_KEY: &str = "wayland-restore-token";
+const CONTROL_RESTORE_TOKEN_CONF_KEY: &str = "wayland-control-restore-token";
 const PIPEWIRE_DISPLAY_OFFSET_CONF_KEY: &str = "wayland-pipewire-display-offset";
 
 pub fn get_available_cursor_modes() -> Result<u32, dbus::Error> {
@@ -758,30 +790,51 @@ pub fn get_available_cursor_modes() -> Result<u32, dbus::Error> {
 }
 
 // mostly inspired by https://gitlab.gnome.org/-/snippets/39
-pub fn request_remote_desktop(
+fn request_portal_session(
     capture_cursor: bool,
-) -> ResultType<(
-    SyncConnection,
-    OwnedFd,
-    Vec<PwStreamInfo>,
-    dbus::Path<'static>,
-    bool,
-)> {
-    unsafe {
-        if !INIT {
-            gstreamer::init()?;
-            INIT = true;
+    restore_connection: Option<SyncConnection>,
+) -> ResultType<RdpSessionInfo> {
+    let restore_control_only = restore_connection.is_some();
+    let screen_cast_only = is_server_running();
+    let (conn, token_key) = match restore_connection {
+        Some(conn) => (conn, Some(CONTROL_RESTORE_TOKEN_CONF_KEY)),
+        None => {
+            let conn = SyncConnection::new_session()
+                .map_err(|e| anyhow!(dbus_stage_err("session-bus", &e)))?;
+            let portal = get_portal(&conn);
+            let version = if screen_cast_only {
+                screencast_portal::version(&portal)
+            } else {
+                remote_desktop_portal::version(&portal)
+            };
+            (
+                conn,
+                restore_token_key(screen_cast_only, version.unwrap_or(0)),
+            )
         }
-    }
-    let conn =
-        SyncConnection::new_session().map_err(|e| anyhow!(dbus_stage_err("session-bus", &e)))?;
-    let portal = get_portal(&conn);
+    };
+    let create_session_error = |error: dbus::Error| {
+        if !conn.channel().is_connected() {
+            PortalOwnerLost.into()
+        } else {
+            anyhow!(dbus_stage_err("create-session", &error))
+        }
+    };
+    let owner = portal_owner(&conn).map_err(|error| {
+        if restore_control_only
+            && error.name() == Some("org.freedesktop.DBus.Error.NameHasNoOwner")
+        {
+            PortalOwnerLost.into()
+        } else {
+            create_session_error(error)
+        }
+    })?;
+    let portal = portal_at(&conn, owner.clone());
     let mut args: PropMap = HashMap::new();
-    let fd: Arc<Mutex<Option<OwnedFd>>> = Arc::new(Mutex::new(None));
-    let fd_res = fd.clone();
+    let mut fd_res = None;
     let streams: Arc<Mutex<Vec<PwStreamInfo>>> = Arc::new(Mutex::new(Vec::new()));
     let streams_res = streams.clone();
-    let trace = PortalTrace::new();
+    let trace = PortalTrace::new(owner, restore_control_only);
     let trace_res = trace.clone();
     let session: Arc<Mutex<Option<dbus::Path>>> = Arc::new(Mutex::new(None));
     let session_res = session.clone();
@@ -795,11 +848,26 @@ pub fn request_remote_desktop(
         Variant(Box::new(create_session_handle_token.to_string())),
     );
 
-    let mut is_support_restore_token = false;
-    if let Ok(version) = screencast_portal::version(&portal) {
-        if version >= 4 {
-            is_support_restore_token = true;
+    let restore_token = token_key
+        .map(portal_restore_token::load)
+        .transpose()?
+        .unwrap_or_default();
+    if restore_control_only && (screen_cast_only || restore_token.is_empty()) {
+        bail!("No saved RemoteDesktop portal authorization can be restored");
+    }
+    gstreamer::init()?;
+
+    // The portal can restart while CreateSession is awaiting its first response.
+    if let Err(error) = watch_portal_owner(
+        &conn,
+        &trace.owner,
+        trace.closed.clone(),
+        trace.owner_lost.clone(),
+    ) {
+        if trace.owner_lost.load(Ordering::Acquire) {
+            return Err(PortalOwnerLost.into());
         }
+        return Err(create_session_error(error));
     }
 
     // The following code may be improved.
@@ -808,61 +876,119 @@ pub fn request_remote_desktop(
     // between the caller subscribing to the signal after receiving the reply for the method call and the signal getting emitted,
     // a convention for Request object paths has been established that allows
     // the caller to subscribe to the signal before making the method call.
+    let create_request =
+        get_request_path(&conn, create_session_handle_token).map_err(create_session_error)?;
     handle_response(
         &conn,
-        get_request_path(&conn, create_session_handle_token)
-            .map_err(|e| anyhow!(dbus_stage_err("create-session", &e)))?,
+        create_request.clone(),
         on_create_session_response(
-            fd.clone(),
             streams.clone(),
             session.clone(),
             trace.clone(),
-            is_support_restore_token,
+            token_key,
+            restore_token,
             capture_cursor,
         ),
         trace.clone(),
         PortalStage::CreateSession,
     )
-    .map_err(|e| anyhow!(dbus_stage_err("create-session", &e)))?;
-    if is_server_running() {
-        let _ = screencast_portal::create_session(&portal, args)
-            .map_err(|e| anyhow!(dbus_stage_err("create-session", &e)))?;
+    .map_err(create_session_error)?;
+    let submitted = if screen_cast_only {
+        screencast_portal::create_session(&portal, args)
     } else {
-        let _ = remote_desktop_portal::create_session(&portal, args)
-            .map_err(|e| anyhow!(dbus_stage_err("create-session", &e)))?;
-    }
+        remote_desktop_portal::create_session(&portal, args)
+    };
 
-    // wait 3 minutes for user interaction
-    for _ in 0..1800 {
-        conn.process(Duration::from_millis(100))
-            .map_err(|e| anyhow!(dbus_stage_err(trace_res.waiting_stage().as_str(), &e)))?;
-        // Once we got a file descriptor we are done!
-        if fd_res.lock().unwrap().is_some() {
-            break;
-        }
-
-        if trace_res.failed.load(Ordering::SeqCst) {
-            break;
-        }
-    }
-    let fd_res = fd_res.lock().unwrap();
-    let streams_res = streams_res.lock().unwrap();
-    let session_res = session_res.lock().unwrap();
+    // An unusable restore token can open a consent dialog. Let the user start
+    // an interactive request promptly if background restoration stalls.
+    let wait = if restore_control_only {
+        Duration::from_secs(10)
+    } else {
+        Duration::from_secs(180)
+    };
+    let deadline = Instant::now() + wait;
+    let result = submitted
+        .map_err(create_session_error)
+        .and_then(|_| {
+            while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+                conn.process(remaining.min(Duration::from_millis(100)))
+                    .map_err(|error| {
+                        anyhow!(dbus_stage_err(trace_res.waiting_stage().as_str(), &error))
+                    })?;
+                if trace_res.failed.load(Ordering::SeqCst)
+                    || trace_res.closed.load(Ordering::Acquire)
+                    || !conn.channel().is_connected()
+                {
+                    break;
+                }
+                if matches!(trace_res.waiting_stage(), PortalStage::OpenPipeWireRemote) {
+                    let session =
+                        session_res.lock().unwrap().clone().ok_or_else(|| {
+                            anyhow!("Missing the approved Wayland portal session")
+                        })?;
+                    fd_res = Some(open_approved_pipewire_remote(
+                        &conn,
+                        &trace_res.owner,
+                        session,
+                        &trace_res.closed,
+                        deadline,
+                    )?);
+                    break;
+                }
+            }
+            Ok(())
+        });
+    let closed = trace_res.closed.load(Ordering::Acquire);
+    let streams_res = std::mem::take(&mut *streams_res.lock().unwrap());
+    let session_res = session_res.lock().unwrap().take();
     let have_fd = fd_res.is_some();
 
-    if let Some(fd_res) = fd_res.clone() {
-        if let Some(session) = session_res.clone() {
-            if !streams_res.is_empty() {
-                return Ok((
+    // Losing the bus can prevent delivery of the portal's NameOwnerChanged signal.
+    if !conn.channel().is_connected()
+        || trace_res.owner_lost.load(Ordering::Acquire)
+        || ((closed || result.is_err())
+            && match portal_owner(&conn) {
+                Ok(current) => current != trace_res.owner,
+                Err(error) => error.name() == Some("org.freedesktop.DBus.Error.NameHasNoOwner"),
+            })
+    {
+        return Err(PortalOwnerLost.into());
+    }
+    if !closed && result.is_ok() && !streams_res.is_empty() {
+        if let (Some(fd), Some(session)) = (fd_res, session_res.as_ref()) {
+            return Ok(RdpSessionInfo {
+                conn: Arc::new(PortalConnection::new(
                     conn,
-                    fd_res,
-                    streams_res.clone(),
-                    session,
-                    is_support_restore_token,
-                ));
-            }
+                    trace_res.closed,
+                    trace_res.owner_lost,
+                )),
+                fd,
+                streams: streams_res,
+                session: session.clone(),
+                is_support_restore_token: token_key.is_some(),
+                resolution: Arc::new(Mutex::new(None)),
+                has_input: screen_cast_only || trace_res.control_granted.load(Ordering::Acquire),
+            });
         }
     }
+    if closed {
+        bail!("The Wayland portal closed the session during authorization");
+    }
+    let cleanup = if let Some(session) = session_res {
+        close_session(&conn, session)
+    } else {
+        Proxy::new(
+            DESKTOP_PORTAL,
+            create_request,
+            Duration::from_millis(500),
+            &conn,
+        )
+        .close()
+    };
+    if let Err(error) = cleanup {
+        trace!("Could not close an incomplete Wayland portal request: {error}");
+    }
+    result?;
     bail!(trace_res.take_reason().unwrap_or_else(|| {
         if have_fd {
             stage_err("streams", "empty", "")
@@ -872,12 +998,29 @@ pub fn request_remote_desktop(
     }))
 }
 
+fn restore_token_key(screen_cast_only: bool, version: u32) -> Option<&'static str> {
+    if screen_cast_only {
+        return (version >= 4).then_some(RESTORE_TOKEN_CONF_KEY);
+    }
+    (version >= 2).then_some(CONTROL_RESTORE_TOKEN_CONF_KEY)
+}
+
+fn add_restore_options(args: &mut PropMap, token_key: Option<&str>, token: &str) {
+    if token_key.is_none() {
+        return;
+    }
+    if !token.is_empty() {
+        args.insert(RESTORE_TOKEN.to_owned(), Variant(Box::new(token.to_owned())));
+    }
+    args.insert("persist_mode".to_owned(), Variant(Box::new(2u32)));
+}
+
 fn on_create_session_response(
-    fd: Arc<Mutex<Option<OwnedFd>>>,
     streams: Arc<Mutex<Vec<PwStreamInfo>>>,
     session: Arc<Mutex<Option<dbus::Path<'static>>>>,
     trace: PortalTrace,
-    is_support_restore_token: bool,
+    token_key: Option<&'static str>,
+    restore_token: String,
     capture_cursor: bool,
 ) -> impl Fn(
     OrgFreedesktopPortalRequestResponse,
@@ -904,19 +1047,19 @@ fn on_create_session_response(
             Err(_) => return Err(Box::new(DBusError("Failed to lock session.".into()))),
         };
         session.replace(ses.clone());
+        watch_session(
+            c,
+            ses.clone(),
+            trace.owner.clone(),
+            trace.closed.clone(),
+        )
+        .map_err(|error| DBusError(dbus_stage_err("create-session", &error)))?;
 
-        let portal = get_portal(c);
+        let portal = portal_at(c, trace.owner.clone());
         let mut args: PropMap = HashMap::new();
         // See `is_server_running()` to understand the following code.
         if is_server_running() {
-            if is_support_restore_token {
-                let restore_token = config::LocalConfig::get_option(RESTORE_TOKEN_CONF_KEY);
-                if !restore_token.is_empty() {
-                    args.insert(RESTORE_TOKEN.to_string(), Variant(Box::new(restore_token)));
-                }
-                // persist_mode may be configured by the user.
-                args.insert("persist_mode".to_string(), Variant(Box::new(2u32)));
-            }
+            add_restore_options(&mut args, token_key, &restore_token);
             let select_sources_handle_token = "u3";
             args.insert(
                 "handle_token".to_string(),
@@ -941,11 +1084,10 @@ fn on_create_session_response(
                 c,
                 get_request_path(c, select_sources_handle_token)?,
                 on_select_sources_response(
-                    fd.clone(),
                     streams.clone(),
                     trace.clone(),
                     ses.clone(),
-                    is_support_restore_token,
+                    token_key,
                 ),
                 trace.clone(),
                 PortalStage::SelectSources,
@@ -954,26 +1096,33 @@ fn on_create_session_response(
                 .select_sources(ses.clone(), args)
                 .map_err(|e| DBusError(dbus_stage_err("select-sources", &e)))?;
         } else {
-            // TODO: support persist_mode for remote_desktop_portal
-            // https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.RemoteDesktop.html
-
+            // RemoteDesktop owns persistence for sessions that also grant input control.
+            add_restore_options(&mut args, token_key, &restore_token);
             let select_devices_handle_token = "u2";
             args.insert(
                 "handle_token".to_string(),
                 Variant(Box::new(select_devices_handle_token.to_string())),
             );
-            args.insert("types".to_string(), Variant(Box::new(7u32)));
+            let available = remote_desktop_portal::available_device_types(&portal)
+                .map_err(|error| DBusError(dbus_stage_err("select-devices", &error)))?;
+            if !can_send_input(u64::from(available)) {
+                return Err(Box::new(DBusError(stage_err(
+                    "select-devices",
+                    "unsupported",
+                    "The compositor does not offer keyboard and pointer access",
+                ))));
+            }
+            args.insert("types".to_string(), Variant(Box::new(available & 7)));
 
             trace.waiting(PortalStage::SelectDevices);
             handle_response(
                 c,
                 get_request_path(c, select_devices_handle_token)?,
                 on_select_devices_response(
-                    fd.clone(),
                     streams.clone(),
                     trace.clone(),
                     ses.clone(),
-                    is_support_restore_token,
+                    token_key,
                 ),
                 trace.clone(),
                 PortalStage::SelectDevices,
@@ -988,18 +1137,17 @@ fn on_create_session_response(
 }
 
 fn on_select_devices_response(
-    fd: Arc<Mutex<Option<OwnedFd>>>,
     streams: Arc<Mutex<Vec<PwStreamInfo>>>,
     trace: PortalTrace,
     session: dbus::Path<'static>,
-    is_support_restore_token: bool,
+    token_key: Option<&'static str>,
 ) -> impl Fn(
     OrgFreedesktopPortalRequestResponse,
     &SyncConnection,
     &dbus::Message,
 ) -> Result<(), Box<dyn Error>> {
     move |_: OrgFreedesktopPortalRequestResponse, c, _| {
-        let portal = get_portal(c);
+        let portal = portal_at(c, trace.owner.clone());
         let mut args: PropMap = HashMap::new();
         let select_sources_handle_token = "u3";
         args.insert(
@@ -1018,11 +1166,10 @@ fn on_select_devices_response(
             c,
             get_request_path(c, select_sources_handle_token)?,
             on_select_sources_response(
-                fd.clone(),
                 streams.clone(),
                 trace.clone(),
                 session.clone(),
-                is_support_restore_token,
+                token_key,
             ),
             trace.clone(),
             PortalStage::SelectSources,
@@ -1036,18 +1183,17 @@ fn on_select_devices_response(
 }
 
 fn on_select_sources_response(
-    fd: Arc<Mutex<Option<OwnedFd>>>,
     streams: Arc<Mutex<Vec<PwStreamInfo>>>,
     trace: PortalTrace,
     session: dbus::Path<'static>,
-    is_support_restore_token: bool,
+    token_key: Option<&'static str>,
 ) -> impl Fn(
     OrgFreedesktopPortalRequestResponse,
     &SyncConnection,
     &dbus::Message,
 ) -> Result<(), Box<dyn Error>> {
     move |_: OrgFreedesktopPortalRequestResponse, c, _| {
-        let portal = get_portal(c);
+        let portal = portal_at(c, trace.owner.clone());
         let mut args: PropMap = HashMap::new();
         let start_handle_token = "u4";
         args.insert(
@@ -1058,13 +1204,7 @@ fn on_select_sources_response(
         handle_response(
             c,
             get_request_path(c, start_handle_token)?,
-            on_start_response(
-                fd.clone(),
-                streams.clone(),
-                session.clone(),
-                trace.clone(),
-                is_support_restore_token,
-            ),
+            on_start_response(streams.clone(), trace.clone(), token_key),
             trace.clone(),
             PortalStage::Start,
         )?;
@@ -1081,30 +1221,39 @@ fn on_select_sources_response(
 }
 
 fn on_start_response(
-    fd: Arc<Mutex<Option<OwnedFd>>>,
     streams: Arc<Mutex<Vec<PwStreamInfo>>>,
-    session: dbus::Path<'static>,
     trace: PortalTrace,
-    is_support_restore_token: bool,
+    token_key: Option<&'static str>,
 ) -> impl Fn(
     OrgFreedesktopPortalRequestResponse,
     &SyncConnection,
     &dbus::Message,
 ) -> Result<(), Box<dyn Error>> {
-    move |r: OrgFreedesktopPortalRequestResponse, c, _| {
-        let portal = get_portal(c);
-        // See `is_server_running()` to understand the following code.
-        if is_server_running() {
-            if is_support_restore_token {
-                if let Some(restore_token) = r.results.get(RESTORE_TOKEN) {
-                    if let Some(restore_token) = restore_token.as_str() {
-                        config::LocalConfig::set_option(
-                            RESTORE_TOKEN_CONF_KEY.to_owned(),
-                            restore_token.to_owned(),
-                        );
-                    }
-                }
+    move |r: OrgFreedesktopPortalRequestResponse, _, _| {
+        let control_granted = r
+            .results
+            .get("devices")
+            .and_then(|devices| devices.as_u64())
+            .is_some_and(can_send_input);
+        trace.control_granted.store(control_granted, Ordering::Release);
+        if let Some(key) = token_key {
+            let next_token = if key == CONTROL_RESTORE_TOKEN_CONF_KEY && !control_granted {
+                None
+            } else {
+                r.results.get(RESTORE_TOKEN).and_then(|token| token.as_str())
+            };
+            // A successful Start consumes the old token, including when the portal
+            // declines to return a new one. An empty file supersedes old preferences.
+            if let Err(error) = portal_restore_token::save(key, next_token.unwrap_or_default()) {
+                warn!("Could not persist Wayland portal authorization: {error}");
             }
+        }
+        if trace.restore_control_only && !control_granted {
+            return Err(Box::new(DBusError(stage_err(
+                "start",
+                "declined",
+                "The compositor did not grant keyboard and pointer access",
+            ))));
         }
 
         streams
@@ -1115,14 +1264,199 @@ fn on_start_response(
         // Past this point the user has granted the request; anything that fails now is the
         // hand-over of the PipeWire fd, which is a different thing to go looking at.
         trace.waiting(PortalStage::OpenPipeWireRemote);
-        fd.clone().lock().unwrap().replace(
-            portal
-                .open_pipe_wire_remote(session.clone(), HashMap::new())
-                .map_err(|e| DBusError(dbus_stage_err("open-pipewire-remote", &e)))?,
-        );
-
         Ok(())
     }
+}
+
+fn open_approved_pipewire_remote(
+    conn: &SyncConnection,
+    owner: &str,
+    session: dbus::Path<'static>,
+    closed: &AtomicBool,
+    deadline: Instant,
+) -> ResultType<OwnedFd> {
+    const RETRY_DELAY: Duration = Duration::from_millis(150);
+    const HANDOVER_WINDOW: Duration = Duration::from_secs(5);
+    let deadline = deadline.min(Instant::now() + HANDOVER_WINDOW);
+    let mut portal = portal_at(conn, owner.to_owned());
+    let call_timeout = portal.timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            bail!(stage_err("open-pipewire-remote", "no-response", ""));
+        }
+        portal.timeout = call_timeout.min(remaining);
+        let error = match portal.open_pipe_wire_remote(session.clone(), HashMap::new()) {
+            Ok(fd) => return Ok(fd),
+            Err(error) => error,
+        };
+        let retryable = matches!(
+            error.name(),
+            Some(
+                "org.freedesktop.DBus.Error.Failed"
+                    | "org.freedesktop.DBus.Error.NoReply"
+                    | "org.freedesktop.DBus.Error.Timeout"
+                    | "org.freedesktop.DBus.Error.TimedOut"
+            )
+        );
+        let retry_at = Instant::now() + RETRY_DELAY;
+        if !retryable || retry_at >= deadline {
+            return Err(anyhow!(dbus_stage_err("open-pipewire-remote", &error)));
+        }
+        // Keep dispatching revocations while retrying the handover on the same grant.
+        while let Some(wait) = retry_at.checked_duration_since(Instant::now()) {
+            conn.process(wait)
+                .map_err(|error| anyhow!(dbus_stage_err("open-pipewire-remote", &error)))?;
+            if closed.load(Ordering::Acquire) {
+                bail!("The Wayland portal closed the session during authorization");
+            }
+        }
+    }
+}
+
+fn can_send_input(devices: u64) -> bool {
+    const KEYBOARD_AND_POINTER: u64 = 1 | 2;
+    devices & KEYBOARD_AND_POINTER == KEYBOARD_AND_POINTER
+}
+
+pub fn has_saved_screen_selection() -> ResultType<bool> {
+    if !portal_restore_token::load(CONTROL_RESTORE_TOKEN_CONF_KEY)?.is_empty()
+        || !portal_restore_token::load(RESTORE_TOKEN_CONF_KEY)?.is_empty()
+    {
+        return Ok(true);
+    }
+    Ok(RDP_SESSION_INFO
+        .try_lock()
+        .ok()
+        .and_then(|session| session.as_ref().map(|info| info.conn.is_live()))
+        .unwrap_or(false))
+}
+
+pub fn clear_screen_selection() -> ResultType<()> {
+    let mut session = RDP_SESSION_INFO
+        .try_lock()
+        .map_err(|_| anyhow!("The Wayland portal is busy"))?;
+    portal_restore_token::save(CONTROL_RESTORE_TOKEN_CONF_KEY, "")?;
+    portal_restore_token::save(RESTORE_TOKEN_CONF_KEY, "")?;
+    let previous = session.take();
+    clear_wayland_displays_cache();
+    HAS_POSITION_ATTR.store(false, Ordering::SeqCst);
+    if let Some(info) = previous {
+        info.conn.close(info.session)?;
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+pub struct ControlSessionRecovery {
+    initial_restore_handled: bool,
+}
+
+impl ControlSessionRecovery {
+    pub fn poll(&mut self) -> ResultType<()> {
+        if is_server_running() {
+            return Ok(());
+        }
+        {
+            let session = match RDP_SESSION_INFO.try_lock() {
+                Ok(session) => session,
+                Err(TryLockError::WouldBlock) => return Ok(()),
+                Err(TryLockError::Poisoned(_)) => bail!("Cannot lock the Wayland portal session"),
+            };
+            if !self.should_restore(session.as_ref())? {
+                return Ok(());
+            }
+        }
+
+        // Autostart can precede the portal or compositor input by several polls.
+        // Property reads can be retried without consuming the token or asking for consent.
+        let conn = match control_portal_connection() {
+            Ok(Some(conn)) => conn,
+            Ok(None) => return Ok(()),
+            Err(err) => {
+                trace!("Waiting for the Wayland control portal: {err}");
+                return Ok(());
+            }
+        };
+
+        // A manual request or revoke may have completed while checking readiness.
+        let mut session = match RDP_SESSION_INFO.try_lock() {
+            Ok(session) => session,
+            Err(TryLockError::WouldBlock) => return Ok(()),
+            Err(TryLockError::Poisoned(_)) => bail!("Cannot lock the Wayland portal session"),
+        };
+        if !self.should_restore(session.as_ref())? {
+            return Ok(());
+        }
+
+        // A request can prompt or consume the token. Attempt it once unless
+        // the portal itself is replaced before the request completes.
+        self.initial_restore_handled = true;
+        if session.take().is_some() {
+            clear_wayland_displays_cache();
+            HAS_POSITION_ATTR.store(false, Ordering::SeqCst);
+        }
+        let result = request_portal_session(false, Some(conn));
+        if result.as_ref().is_err_and(|error| error.is::<PortalOwnerLost>()) {
+            self.initial_restore_handled = false;
+        }
+        *session = Some(result?);
+        Ok(())
+    }
+
+    fn should_restore(&mut self, session: Option<&RdpSessionInfo>) -> ResultType<bool> {
+        let eligible = match session {
+            Some(info) => {
+                self.initial_restore_handled = true;
+                // Session.Closed can mean the user stopped sharing. Only a lost
+                // portal owner justifies restoring an existing session.
+                info.conn.portal_owner_lost()
+            }
+            None => !self.initial_restore_handled,
+        };
+        if !eligible {
+            return Ok(false);
+        }
+        if portal_restore_token::load(CONTROL_RESTORE_TOKEN_CONF_KEY)?.is_empty() {
+            self.initial_restore_handled = true;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+}
+
+fn control_portal_connection() -> ResultType<Option<SyncConnection>> {
+    let conn = SyncConnection::new_session()
+        .map_err(|err| anyhow!(dbus_stage_err("session-bus", &err)))?;
+    let portal = get_portal(&conn);
+    let version = remote_desktop_portal::version(&portal)
+        .map_err(|err| anyhow!(dbus_stage_err("portal-version", &err)))?;
+    if restore_token_key(false, version).is_none() {
+        return Ok(None);
+    }
+    let devices = remote_desktop_portal::available_device_types(&portal)
+        .map_err(|err| anyhow!(dbus_stage_err("select-devices", &err)))?;
+    if !can_send_input(u64::from(devices)) {
+        bail!("The Wayland compositor did not offer keyboard and pointer access");
+    }
+    Ok(Some(conn))
+}
+
+pub fn request_control_session() -> ResultType<()> {
+    let mut session = RDP_SESSION_INFO
+        .lock()
+        .map_err(|_| anyhow!("Cannot lock the Wayland portal session"))?;
+    if session.as_ref().is_some_and(RdpSessionInfo::can_control) {
+        return Ok(());
+    }
+    let authorized = request_portal_session(false, None)?;
+    if !authorized.can_control() {
+        bail!("Screen sharing and input control were not authorized");
+    }
+    clear_wayland_displays_cache();
+    HAS_POSITION_ATTR.store(false, Ordering::SeqCst);
+    *session = Some(authorized);
+    Ok(())
 }
 
 pub fn get_capturables() -> Result<Vec<PipeWireCapturable>, Box<dyn Error>> {
@@ -1132,22 +1466,15 @@ pub fn get_capturables() -> Result<Vec<PipeWireCapturable>, Box<dyn Error>> {
     };
 
     if rdp_connection.is_none() {
-        let (conn, fd, streams, session, is_support_restore_token) = request_remote_desktop(false)?;
-        let conn = Arc::new(conn);
-
-        let rdp_info = RdpSessionInfo {
-            conn,
-            streams,
-            fd,
-            session,
-            is_support_restore_token,
-            resolution: Arc::new(Mutex::new(None)),
-        };
-        *rdp_connection = Some(rdp_info);
+        if REQUIRE_CONTROL_AUTHORIZATION.load(Ordering::Acquire) {
+            return Err(Box::new(DBusError("Authorize Wayland screen sharing first.".into())));
+        }
+        *rdp_connection = Some(request_portal_session(false, None)?);
     }
 
     let rdp_info = match rdp_connection.as_mut() {
-        Some(res) => res,
+        Some(res) if res.conn.is_live() => res,
+        Some(_) => return Err(Box::new(DBusError("The Wayland portal session closed.".into()))),
         None => {
             return Err(Box::new(DBusError("RDP response is None.".into())));
         }
@@ -1175,7 +1502,14 @@ pub fn get_capturables() -> Result<Vec<PipeWireCapturable>, Box<dyn Error>> {
 // Otherwise, we have to use remote_desktop_portal's input method.
 //
 // `screencast_portal` supports restore_token and persist_mode if the version is greater than or equal to 4.
-// `remote_desktop_portal` does not support restore_token and persist_mode.
+// `remote_desktop_portal` supports restore_token and persist_mode from version 2.
+pub fn use_remote_desktop_portal() {
+    // The interactive host uses portal input even if a legacy --server appears
+    // in the process list, including when this executable was launched that way.
+    IS_SERVER_RUNNING.store(2, Ordering::SeqCst);
+    REQUIRE_CONTROL_AUTHORIZATION.store(true, Ordering::Release);
+}
+
 pub(crate) fn is_server_running() -> bool {
     let v = IS_SERVER_RUNNING.load(Ordering::SeqCst);
     if v > 0 {
@@ -1382,7 +1716,9 @@ fn try_fill_positions_from_cache(
         return false;
     }
 
-    let restore_token = config::LocalConfig::get_option(RESTORE_TOKEN_CONF_KEY);
+    let Ok(restore_token) = portal_restore_token::load(RESTORE_TOKEN_CONF_KEY) else {
+        return false;
+    };
     if cache.restore_token != restore_token {
         return false;
     }
@@ -1402,7 +1738,9 @@ fn try_fill_positions_from_cache(
 }
 
 fn save_positions_to_cache(displays: &Arc<Displays>, shared_displays: &Vec<crate::Display>) {
-    let restore_token = config::LocalConfig::get_option(RESTORE_TOKEN_CONF_KEY);
+    let Ok(restore_token) = portal_restore_token::load(RESTORE_TOKEN_CONF_KEY) else {
+        return;
+    };
     if restore_token.is_empty() {
         return;
     }
@@ -1537,9 +1875,12 @@ fn fill_multi_matched_positions_cursor(
 ) -> ResultType<()> {
     // This creates a new remote desktop session for cursor-based position detection.
     // The session is temporary, used only for disambiguation, and is dropped after detection completes.
-    let (conn, fd, streams_with_cursor, _session, _is_support_restore_token) =
-        request_remote_desktop(true)?;
-    let conn = Arc::new(conn);
+    let RdpSessionInfo {
+        conn,
+        fd,
+        streams: streams_with_cursor,
+        ..
+    } = request_portal_session(true, None)?;
 
     let mut matched_indices = Vec::new();
     const CAPTURE_TIMEOUT_MS: u64 = 1_000;
@@ -1729,7 +2070,30 @@ fn sort_streams(
 
 #[cfg(test)]
 mod tests {
-    use super::stage_err;
+    use super::*;
+
+    #[test]
+    fn portal_modes_do_not_share_restore_tokens() {
+        assert_eq!(restore_token_key(false, 1), None);
+        assert_eq!(
+            restore_token_key(false, 2),
+            Some(CONTROL_RESTORE_TOKEN_CONF_KEY)
+        );
+        assert_eq!(restore_token_key(true, 3), None);
+        assert_eq!(restore_token_key(true, 4), Some(RESTORE_TOKEN_CONF_KEY));
+    }
+
+    #[test]
+    fn persistence_options_are_sent_only_to_supported_portals() {
+        let mut options = PropMap::new();
+        add_restore_options(&mut options, None, "old");
+        assert!(options.is_empty());
+        add_restore_options(&mut options, Some(CONTROL_RESTORE_TOKEN_CONF_KEY), "");
+        assert_eq!(options["persist_mode"].as_u64(), Some(2));
+        assert!(!options.contains_key(RESTORE_TOKEN));
+        add_restore_options(&mut options, Some(CONTROL_RESTORE_TOKEN_CONF_KEY), "old");
+        assert_eq!(options[RESTORE_TOKEN].as_str(), Some("old"));
+    }
 
     #[test]
     fn stage_err_keeps_the_detail_safe_for_a_placeholder() {

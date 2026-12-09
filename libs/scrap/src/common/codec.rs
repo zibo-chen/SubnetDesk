@@ -5,6 +5,8 @@ use std::{
     time::Instant,
 };
 
+#[cfg(all(target_os = "macos", feature = "hwcodec"))]
+use crate::common::av1_videotoolbox::Av1VideoToolbox;
 #[cfg(feature = "hwcodec")]
 use crate::hwcodec::*;
 #[cfg(feature = "mediacodec")]
@@ -19,8 +21,8 @@ use crate::{
 };
 
 use base::message_proto::{
-    supported_decoding::PreferCodec, video_frame, Chroma, CodecAbility, EncodedVideoFrames,
-    SupportedDecoding, SupportedEncoding, VideoFrame,
+    supported_decoding::PreferCodec, video_frame, Chroma, CodecAbility, EncodedVideoFrame,
+    EncodedVideoFrames, SupportedDecoding, SupportedEncoding, VideoFrame,
 };
 #[cfg(any(
     feature = "hwcodec",
@@ -71,6 +73,11 @@ pub trait EncoderApi {
 
     fn set_quality(&mut self, ratio: f32) -> ResultType<()>;
 
+    /// Updates the encoder for the effective capture rate. Returns whether the bitrate changed.
+    fn set_frame_rate(&mut self, _fps: u32) -> ResultType<bool> {
+        Ok(false)
+    }
+
     fn bitrate(&self) -> u32;
 
     fn support_changing_quality(&self) -> bool;
@@ -104,6 +111,12 @@ pub struct Decoder {
     vp8: Option<VpxDecoder>,
     vp9: Option<VpxDecoder>,
     av1: Option<AomDecoder>,
+    #[cfg(all(target_os = "macos", feature = "hwcodec"))]
+    av1_videotoolbox: Option<Av1VideoToolbox>,
+    #[cfg(all(target_os = "macos", feature = "hwcodec"))]
+    av1_hardware_failed: bool,
+    #[cfg(all(target_os = "macos", feature = "hwcodec"))]
+    await_av1_keyframe: bool,
     #[cfg(feature = "hwcodec")]
     h264_ram: Option<HwRamDecoder>,
     #[cfg(feature = "hwcodec")]
@@ -498,9 +511,15 @@ impl Decoder {
         decoding
     }
 
-    pub fn new(format: CodecFormat, _luid: Option<i64>) -> Decoder {
+    pub fn new(format: CodecFormat, luid: Option<i64>) -> Decoder {
+        Self::open(format, luid, false)
+    }
+
+    fn open(format: CodecFormat, _luid: Option<i64>, _av1_hardware_failed: bool) -> Self {
         log::info!("try create new decoder, format: {format:?}, _luid: {_luid:?}");
         let (mut vp8, mut vp9, mut av1) = (None, None, None);
+        #[cfg(all(target_os = "macos", feature = "hwcodec"))]
+        let mut av1_videotoolbox = None;
         #[cfg(feature = "hwcodec")]
         let (mut h264_ram, mut h265_ram) = (None, None);
         #[cfg(feature = "vram")]
@@ -534,6 +553,13 @@ impl Decoder {
                     Err(e) => log::error!("create AV1 decoder failed: {}", e),
                 }
                 valid = av1.is_some();
+                #[cfg(all(target_os = "macos", feature = "hwcodec"))]
+                if valid && !_av1_hardware_failed && enable_hwcodec_option() {
+                    av1_videotoolbox = Av1VideoToolbox::open();
+                    if av1_videotoolbox.is_some() {
+                        log::info!("Using VideoToolbox for AV1 decoding");
+                    }
+                }
             }
             CodecFormat::H264 => {
                 #[cfg(feature = "vram")]
@@ -600,6 +626,12 @@ impl Decoder {
             vp8,
             vp9,
             av1,
+            #[cfg(all(target_os = "macos", feature = "hwcodec"))]
+            av1_videotoolbox,
+            #[cfg(all(target_os = "macos", feature = "hwcodec"))]
+            av1_hardware_failed: _av1_hardware_failed,
+            #[cfg(all(target_os = "macos", feature = "hwcodec"))]
+            await_av1_keyframe: _av1_hardware_failed,
             #[cfg(feature = "hwcodec")]
             h264_ram,
             #[cfg(feature = "hwcodec")]
@@ -627,6 +659,32 @@ impl Decoder {
         self.valid
     }
 
+    pub fn reset(&mut self, format: CodecFormat, luid: Option<i64>) {
+        #[cfg(all(target_os = "macos", feature = "hwcodec"))]
+        if self.av1_hardware_failed && format == CodecFormat::AV1 {
+            // A display refresh can recreate the decoder while requesting a
+            // keyframe. Keep the software fallback for this AV1 stream.
+            *self = Self::open(format, luid, true);
+            return;
+        }
+        *self = Self::new(format, luid);
+    }
+
+    pub fn waiting_for_av1_keyframe(&self) -> bool {
+        #[cfg(all(target_os = "macos", feature = "hwcodec"))]
+        return self.await_av1_keyframe;
+        #[cfg(not(all(target_os = "macos", feature = "hwcodec")))]
+        false
+    }
+
+    /// AV1 can buffer briefly in VideoToolbox or wait for a fresh software keyframe.
+    pub fn awaiting_decoded_image(&self) -> bool {
+        #[cfg(all(target_os = "macos", feature = "hwcodec"))]
+        return self.await_av1_keyframe || self.av1_videotoolbox.is_some();
+        #[cfg(not(all(target_os = "macos", feature = "hwcodec")))]
+        false
+    }
+
     // rgb [in/out] fmt and stride must be set in ImageRgb
     pub fn handle_video_frame(
         &mut self,
@@ -652,11 +710,7 @@ impl Decoder {
                 }
             }
             video_frame::Union::Av1s(av1s) => {
-                if let Some(av1) = &mut self.av1 {
-                    Decoder::handle_av1s_video_frame(av1, av1s, rgb, chroma)
-                } else {
-                    bail!("av1 decoder not available");
-                }
+                self.handle_av1_video_frame(&av1s.frames, rgb, chroma)
             }
             #[cfg(any(feature = "hwcodec", feature = "vram"))]
             video_frame::Union::H264s(h264s) => {
@@ -736,30 +790,112 @@ impl Decoder {
     }
 
     // rgb [in/out] fmt and stride must be set in ImageRgb
-    fn handle_av1s_video_frame(
-        decoder: &mut AomDecoder,
-        av1s: &EncodedVideoFrames,
+    fn handle_av1_video_frame(
+        &mut self,
+        frames: &[EncodedVideoFrame],
         rgb: &mut ImageRgb,
         chroma: &mut Option<Chroma>,
     ) -> ResultType<bool> {
-        let mut last_frame = aom::Image::new();
-        for av1 in av1s.frames.iter() {
-            for frame in decoder.decode(&av1.data)? {
-                drop(last_frame);
-                last_frame = frame;
+        #[cfg(all(target_os = "macos", feature = "hwcodec"))]
+        let frames = {
+            let mut hardware_error = None;
+            if let Some(hardware) = &mut self.av1_videotoolbox {
+                let mut produced = false;
+                for frame in frames {
+                    match hardware.decode(&frame.data, rgb) {
+                        Ok(decoded) => produced |= decoded,
+                        Err(err) => {
+                            log::warn!("AV1 VideoToolbox failed, switching to software: {err}");
+                            hardware_error = Some(err);
+                            break;
+                        }
+                    }
+                }
+                if hardware_error.is_none() {
+                    if produced {
+                        *chroma = Some(Chroma::I420);
+                        return Ok(true);
+                    }
+                    // A static desktop may send only its first keyframe. Show
+                    // it while VideoToolbox waits for more input.
+                    return Self::preview_av1_keyframe(frames, rgb, chroma);
+                }
+                self.av1_videotoolbox = None;
+                self.av1_hardware_failed = true;
+                self.await_av1_keyframe = true;
             }
-        }
-        for frame in decoder.flush()? {
-            drop(last_frame);
-            last_frame = frame;
-        }
-        if last_frame.is_null() {
+            if self.await_av1_keyframe {
+                if let Some(keyframe) = frames.iter().rposition(|frame| frame.key) {
+                    &frames[keyframe..]
+                } else {
+                    // The client requests a frame refresh for the initial error.
+                    // Skip dependent frames until a keyframe can seed the software decoder.
+                    return hardware_error.map_or(Ok(false), Err);
+                }
+            } else {
+                frames
+            }
+        };
+        let Some(decoder) = self.av1.as_mut() else {
+            bail!("av1 decoder not available");
+        };
+        let produced = Self::decode_av1_software_frames(decoder, frames, rgb, chroma)?;
+        if !produced {
+            #[cfg(all(target_os = "macos", feature = "hwcodec"))]
+            if self.await_av1_keyframe {
+                // Keep waiting and ask the host for a new keyframe.
+                bail!("AV1 fallback keyframe produced no image");
+            }
             Ok(false)
         } else {
-            *chroma = Some(last_frame.chroma());
-            last_frame.to(rgb);
+            #[cfg(all(target_os = "macos", feature = "hwcodec"))]
+            {
+                self.await_av1_keyframe = false;
+            }
             Ok(true)
         }
+    }
+
+    #[cfg(all(target_os = "macos", feature = "hwcodec"))]
+    fn preview_av1_keyframe(
+        frames: &[EncodedVideoFrame],
+        rgb: &mut ImageRgb,
+        chroma: &mut Option<Chroma>,
+    ) -> ResultType<bool> {
+        use hbb_common::anyhow::Context;
+
+        let Some(keyframe) = frames.iter().rfind(|frame| frame.key) else {
+            return Ok(false);
+        };
+        // Keep the preview separate from the fallback decoder and report
+        // corrupt keyframes so the client can request a refresh.
+        let mut decoder = AomDecoder::new().context("Could not start software AV1 preview")?;
+        Self::decode_av1_software_frames(&mut decoder, std::slice::from_ref(keyframe), rgb, chroma)
+            .context("Could not preview AV1 keyframe while VideoToolbox buffers")
+    }
+
+    fn decode_av1_software_frames(
+        decoder: &mut AomDecoder,
+        frames: &[EncodedVideoFrame],
+        rgb: &mut ImageRgb,
+        chroma: &mut Option<Chroma>,
+    ) -> ResultType<bool> {
+        let mut produced = false;
+        let mut copy_frame = |frame: aom::Image<'_>| {
+            *chroma = Some(frame.chroma());
+            frame.to(rgb);
+            produced = true;
+        };
+        for av1 in frames {
+            // libaom's decoded planes are only valid until the next decode, including flush.
+            if let Some(frame) = decoder.decode(&av1.data)?.last() {
+                copy_frame(frame);
+            }
+        }
+        if let Some(frame) = decoder.flush()?.last() {
+            copy_frame(frame);
+        }
+        Ok(produced)
     }
 
     // rgb [in/out] fmt and stride must be set in ImageRgb
@@ -970,6 +1106,14 @@ pub fn base_bitrate(width: u32, height: u32) -> u32 {
     }
 }
 
+pub(super) const BITRATE_REFERENCE_FPS: u32 = 60;
+
+pub(super) fn software_target_bitrate(width: u32, height: u32, ratio: f32, fps: u32) -> u32 {
+    // Preserve the default profile's bits per frame at higher capture rates.
+    let rate_multiplier = fps as f32 / BITRATE_REFERENCE_FPS as f32;
+    (base_bitrate(width, height) as f32 * ratio * rate_multiplier) as u32
+}
+
 pub fn codec_thread_num(limit: usize) -> usize {
     let max: usize = num_cpus::get();
     let mut res;
@@ -1154,4 +1298,139 @@ pub fn test_av1() {
             );
         });
     });
+}
+
+#[cfg(test)]
+mod av1_tests {
+    use super::*;
+
+    #[test]
+    fn software_av1_returns_the_latest_image_in_a_packet_batch() {
+        let mut encoder = AomEncoder::new(
+            EncoderCfg::AOM(AomEncoderConfig {
+                width: 64,
+                height: 64,
+                quality: 1.0,
+                keyframe_interval: None,
+            }),
+            true,
+        )
+        .unwrap();
+        let layout = encoder.yuvfmt();
+        let mut planes = vec![128; layout.v + layout.stride[2] * layout.h];
+        let mut packets = Vec::new();
+        for (pts, luma) in [(0, 32), (17, 200)] {
+            planes[..layout.u].fill(luma);
+            let video = encoder
+                .encode_to_message(EncodeInput::YUV(&planes), pts)
+                .unwrap();
+            let Some(video_frame::Union::Av1s(frames)) = video.union else {
+                panic!("Expected AV1 packets");
+            };
+            assert!(!frames.frames.is_empty());
+            packets.extend(frames.frames);
+        }
+
+        let mut decoder = Decoder::new(CodecFormat::AV1, None);
+        #[cfg(all(target_os = "macos", feature = "hwcodec"))]
+        {
+            decoder.av1_videotoolbox = None;
+        }
+        let mut rgb = ImageRgb::new(crate::ImageFormat::ARGB, 64);
+        let mut chroma = None;
+        assert!(decoder
+            .handle_av1_video_frame(&packets, &mut rgb, &mut chroma)
+            .unwrap());
+        assert_eq!((rgb.w, rgb.h, chroma), (64, 64, Some(Chroma::I444)));
+        assert!(rgb.raw[0] > 150, "Expected the brighter second image");
+    }
+
+    #[cfg(all(target_os = "macos", feature = "hwcodec"))]
+    fn encode_av1_keyframe(width: u32, height: u32, i444: bool) -> EncodedVideoFrames {
+        let mut encoder = AomEncoder::new(
+            EncoderCfg::AOM(AomEncoderConfig {
+                width,
+                height,
+                quality: 1.0,
+                keyframe_interval: None,
+            }),
+            i444,
+        )
+        .unwrap();
+        let layout = encoder.yuvfmt();
+        let planes = vec![128; layout.v + layout.stride[2] * layout.h];
+        let video = encoder
+            .encode_to_message(EncodeInput::YUV(&planes), 0)
+            .unwrap();
+        let Some(video_frame::Union::Av1s(frames)) = video.union else {
+            panic!("Expected an AV1 frame");
+        };
+        assert!(frames.frames[0].key);
+        frames
+    }
+
+    #[cfg(all(target_os = "macos", feature = "hwcodec"))]
+    #[test]
+    fn buffered_av1_preview_uses_only_a_decodable_keyframe() {
+        let mut rgb = ImageRgb::new(crate::ImageFormat::ARGB, 64);
+        let mut chroma = None;
+        let frames = encode_av1_keyframe(64, 64, false);
+        let invalid = EncodedVideoFrame {
+            key: true,
+            ..Default::default()
+        };
+        assert!(Decoder::preview_av1_keyframe(&[invalid], &mut rgb, &mut chroma).is_err());
+        let delta = EncodedVideoFrame {
+            key: false,
+            ..frames.frames[0].clone()
+        };
+        assert!(!Decoder::preview_av1_keyframe(&[delta], &mut rgb, &mut chroma).unwrap());
+        assert!(Decoder::preview_av1_keyframe(&frames.frames, &mut rgb, &mut chroma).unwrap());
+        assert_eq!((rgb.w, rgb.h, chroma), (64, 64, Some(Chroma::I420)));
+    }
+
+    #[cfg(all(target_os = "macos", feature = "hwcodec"))]
+    #[test]
+    fn software_av1_resumes_from_a_keyframe_after_hardware_failure() {
+        let mut decoder = Decoder::new(CodecFormat::AV1, None);
+        decoder.av1_videotoolbox = None;
+        decoder.av1_hardware_failed = true;
+        decoder.await_av1_keyframe = true;
+        decoder.reset(CodecFormat::AV1, None);
+        let mut rgb = ImageRgb::new(crate::ImageFormat::ARGB, 64);
+        let mut chroma = None;
+
+        assert!(!decoder
+            .handle_av1_video_frame(&[EncodedVideoFrame::new()], &mut rgb, &mut chroma)
+            .unwrap());
+        assert!(decoder.awaiting_decoded_image());
+        let empty_keyframe = EncodedVideoFrame {
+            key: true,
+            ..Default::default()
+        };
+        assert!(decoder
+            .handle_av1_video_frame(&[empty_keyframe], &mut rgb, &mut chroma)
+            .is_err());
+        assert!(decoder.awaiting_decoded_image());
+        assert!(!decoder
+            .handle_av1_video_frame(&[EncodedVideoFrame::new()], &mut rgb, &mut chroma)
+            .unwrap());
+
+        let frames = encode_av1_keyframe(64, 64, true);
+        assert!(decoder
+            .handle_av1_video_frame(&frames.frames, &mut rgb, &mut chroma)
+            .unwrap());
+        assert!(!decoder.awaiting_decoded_image());
+        assert_eq!((rgb.w, rgb.h, chroma), (64, 64, Some(Chroma::I444)));
+
+        decoder.reset(CodecFormat::AV1, None);
+        assert!(decoder.av1_videotoolbox.is_none());
+        assert!(decoder.awaiting_decoded_image());
+        let resized = encode_av1_keyframe(128, 64, true);
+        assert!(decoder
+            .handle_av1_video_frame(&resized.frames, &mut rgb, &mut chroma)
+            .unwrap());
+        assert_eq!((rgb.w, rgb.h), (128, 64));
+        assert!(!decoder.awaiting_decoded_image());
+    }
 }

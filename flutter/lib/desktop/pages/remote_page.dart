@@ -33,6 +33,30 @@ final SimpleWrapper<bool> _firstEnterImage = SimpleWrapper(false);
 // Used to skip session close if "move to new window" is clicked.
 final Map<String, bool> closeSessionOnDispose = {};
 
+@visibleForTesting
+void registerRemotePageSession(String id, FFI session) {
+  if (Get.isRegistered<FFI>(tag: id)) {
+    Get.replace<FFI>(session, tag: id);
+  } else {
+    Get.put<FFI>(session, tag: id);
+  }
+}
+
+@visibleForTesting
+void unregisterRemotePageSession(
+  String id,
+  FFI session, {
+  required bool replacementPending,
+}) {
+  if (!Get.isRegistered<FFI>(tag: id) ||
+      !identical(Get.find<FFI>(tag: id), session)) {
+    return;
+  }
+  if (GetInstance().delete<FFI>(tag: id) && !replacementPending) {
+    removeSharedStates(id);
+  }
+}
+
 class RemotePage extends StatefulWidget {
   RemotePage({
     Key? key,
@@ -45,7 +69,7 @@ class RemotePage extends StatefulWidget {
     this.displays,
     this.tabController,
   }) : super(key: key) {
-    initSharedStates(id);
+    if (tabController?.widget(id) == null) initSharedStates(id);
   }
 
   final String id;
@@ -57,11 +81,20 @@ class RemotePage extends StatefulWidget {
   final ToolbarState toolbarState;
   final SimpleWrapper<State<RemotePage>?> _lastState = SimpleWrapper(null);
   final DesktopTabController? tabController;
+  final _sessionReady = false.obs;
 
   FFI get ffi => (_lastState.value! as _RemotePageState)._ffi;
+  FFI? get mountedFfi {
+    if (_sessionReady.isFalse) return null;
+    final state = _lastState.value;
+    return state is _RemotePageState && state.mounted ? state._ffi : null;
+  }
 
   @override
   State<RemotePage> createState() {
+    if (!Get.isRegistered<RxInt>(tag: CurrentDisplayState.tag(id))) {
+      initSharedStates(id);
+    }
     final state = _RemotePageState(id);
     _lastState.value = state;
     return state;
@@ -118,7 +151,7 @@ class _RemotePageState extends State<RemotePage>
   void initState() {
     super.initState();
     _ffi = FFI(widget.sessionId);
-    Get.put<FFI>(_ffi, tag: widget.id);
+    registerRemotePageSession(widget.id, _ffi);
     _ffi.imageModel.addCallbackOnFirstImage((String peerId) {
       _ffi.canvasModel.activateLocalCursor();
       showKBLayoutTypeChooserIfNeeded(
@@ -173,6 +206,8 @@ class _RemotePageState extends State<RemotePage>
     _blockableOverlayState.applyFfi(_ffi);
     // Call onSelected in post frame callback, since we cannot guarantee that the callback will not call setState.
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      widget._sessionReady.value = true;
       widget.tabController?.onSelected?.call(widget.id);
     });
 
@@ -246,9 +281,7 @@ class _RemotePageState extends State<RemotePage>
     // When window loses focus, temporarily release relative mouse mode constraints
     // to allow user to interact with other applications normally.
     // The cursor will be re-hidden and re-centered when window regains focus.
-    if (_ffi.inputModel.relativeMouseMode.value) {
-      _ffi.inputModel.onWindowBlur();
-    }
+    _ffi.inputModel.onWindowBlur();
   }
 
   @override
@@ -326,9 +359,7 @@ class _RemotePageState extends State<RemotePage>
     super.onWindowMinimize();
     WakelockManager.disable(_uniqueKey);
     // Release cursor constraints when minimized
-    if (_ffi.inputModel.relativeMouseMode.value) {
-      _ffi.inputModel.onWindowBlur();
-    }
+    _ffi.inputModel.onWindowBlur();
   }
 
   @override
@@ -349,14 +380,13 @@ class _RemotePageState extends State<RemotePage>
 
   @override
   void dispose() {
-    final closeSession = closeSessionOnDispose.remove(widget.id) ?? true;
-    final id = widget.id;
+    final page = widget;
+    final closeSession = closeSessionOnDispose.remove(page.id) ?? true;
+    final id = page.id;
 
     debugPrint("REMOTE PAGE dispose session $sessionId $id");
 
-    // Defensive cleanup: ensure host system-key propagation is reset even if
-    // MouseRegion.onExit never fired (e.g., tab closed while cursor inside).
-    if (!isWeb) bind.hostStopSystemKeyPropagate(stopped: true);
+    _ffi.inputModel.setDesktopSystemKeyTarget(false);
 
     _ffi.canvasModel.disposeEdgeScroll();
     _pointerLockCenterDebounceTimer?.cancel();
@@ -368,6 +398,8 @@ class _RemotePageState extends State<RemotePage>
       // ensure we leave this session, this is a double check
       _ffi.inputModel.enterOrLeave(false);
     }
+    // Ignore events from this page while its native textures are released.
+    _ffi.closed = true;
     DesktopMultiWindow.removeListener(this);
     _ffi.dialogManager.hideMobileActionsOverlay();
     _ffi.imageModel.disposeImage();
@@ -380,10 +412,11 @@ class _RemotePageState extends State<RemotePage>
     WakelockManager.disable(_uniqueKey);
     super.dispose();
 
-    unawaited(_disposeSession(closeSession, id));
+    unawaited(_disposeSession(closeSession, page));
   }
 
-  Future<void> _disposeSession(bool closeSession, String id) async {
+  Future<void> _disposeSession(bool closeSession, RemotePage page) async {
+    final id = page.id;
     // Stop native rendering before closing the session so no decoder thread can
     // keep writing to a texture that is being unregistered.
     try {
@@ -410,20 +443,16 @@ class _RemotePageState extends State<RemotePage>
         debugPrintStack(stackTrace: stack);
       }
     }
-    var ownsRegistration = false;
     try {
-      ownsRegistration = Get.isRegistered<FFI>(tag: id) &&
-          identical(Get.find<FFI>(tag: id), _ffi);
-      if (ownsRegistration) {
-        await Get.delete<FFI>(tag: id);
-      }
+      final replacement = page.tabController?.widget(id);
+      unregisterRemotePageSession(
+        id,
+        _ffi,
+        replacementPending: replacement != null && !identical(replacement, page),
+      );
     } catch (e, stack) {
       debugPrint('Failed to delete remote session model $id: $e');
       debugPrintStack(stackTrace: stack);
-    } finally {
-      if (ownsRegistration) {
-        removeSharedStates(id);
-      }
     }
   }
 
@@ -657,22 +686,19 @@ class _RemotePageState extends State<RemotePage>
   Widget getBodyForDesktop(BuildContext context) {
     var paints = <Widget>[
       MouseRegion(
-        onEnter: (evt) {
-          if (!isWeb) bind.hostStopSystemKeyPropagate(stopped: false);
-        },
-        onExit: (evt) {
-          if (!isWeb) bind.hostStopSystemKeyPropagate(stopped: true);
-        },
-        child: _ViewStyleUpdater(
+        onEnter: (_) => _ffi.inputModel.setDesktopSystemKeyTarget(true),
+        onExit: (_) => _ffi.inputModel.setDesktopSystemKeyTarget(false),
+        child: ViewStyleUpdater(
           canvasModel: _ffi.canvasModel,
           inputModel: _ffi.inputModel,
           child: Builder(builder: (context) {
-            final peerDisplay = CurrentDisplayState.find(widget.id);
             return Obx(
               () => _ffi.ffiModel.pi.isSet.isFalse
                   ? Container(color: Colors.transparent)
                   : Obx(() {
-                      _ffi.textureModel.updateCurrentDisplay(peerDisplay.value);
+                      _ffi.textureModel.updateCurrentDisplay(
+                        _ffi.ffiModel.pi.currentDisplay,
+                      );
                       return ImagePaint(
                         id: widget.id,
                         zoomCursor: _zoomCursor,
@@ -717,31 +743,31 @@ class _RemotePageState extends State<RemotePage>
   bool get wantKeepAlive => true;
 }
 
-/// A widget that tracks the view size and updates CanvasModel.updateViewStyle()
-/// and InputModel.updateImageWidgetSize() only when size actually changes.
-/// This avoids scheduling post-frame callbacks on every LayoutBuilder rebuild.
-class _ViewStyleUpdater extends StatefulWidget {
+/// Keeps the remote canvas in sync with the local window's size and pixel ratio.
+@visibleForTesting
+class ViewStyleUpdater extends StatefulWidget {
   final CanvasModel canvasModel;
   final InputModel inputModel;
   final Widget child;
 
-  const _ViewStyleUpdater({
-    Key? key,
+  const ViewStyleUpdater({
+    super.key,
     required this.canvasModel,
     required this.inputModel,
     required this.child,
-  }) : super(key: key);
+  });
 
   @override
-  State<_ViewStyleUpdater> createState() => _ViewStyleUpdaterState();
+  State<ViewStyleUpdater> createState() => _ViewStyleUpdaterState();
 }
 
-class _ViewStyleUpdaterState extends State<_ViewStyleUpdater> {
-  Size? _lastSize;
+class _ViewStyleUpdaterState extends State<ViewStyleUpdater> {
+  ({Size size, double pixelRatio})? _lastMetrics;
   bool _callbackScheduled = false;
 
   @override
   Widget build(BuildContext context) {
+    final pixelRatio = MediaQuery.devicePixelRatioOf(context);
     return LayoutBuilder(
       builder: (context, constraints) {
         final maxWidth = constraints.maxWidth;
@@ -750,9 +776,12 @@ class _ViewStyleUpdaterState extends State<_ViewStyleUpdater> {
         if (!maxWidth.isFinite || !maxHeight.isFinite) {
           return widget.child;
         }
-        final newSize = Size(maxWidth, maxHeight);
-        if (_lastSize != newSize) {
-          _lastSize = newSize;
+        final metrics = (
+          size: Size(maxWidth, maxHeight),
+          pixelRatio: pixelRatio,
+        );
+        if (_lastMetrics != metrics) {
+          _lastMetrics = metrics;
           // Schedule the update for after the current frame to avoid setState during build.
           // Use _callbackScheduled flag to prevent accumulating multiple callbacks
           // when size changes rapidly before any callback executes.
@@ -760,10 +789,13 @@ class _ViewStyleUpdaterState extends State<_ViewStyleUpdater> {
             _callbackScheduled = true;
             SchedulerBinding.instance.addPostFrameCallback((_) {
               _callbackScheduled = false;
-              final currentSize = _lastSize;
-              if (mounted && currentSize != null) {
-                widget.canvasModel.updateViewStyle(knownSize: currentSize);
-                widget.inputModel.updateImageWidgetSize(currentSize);
+              final current = _lastMetrics;
+              if (mounted && current != null) {
+                widget.canvasModel.updateViewStyle(
+                  knownSize: current.size,
+                  knownDevicePixelRatio: current.pixelRatio,
+                );
+                widget.inputModel.updateImageWidgetSize(current.size);
               }
             });
           }

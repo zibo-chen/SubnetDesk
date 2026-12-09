@@ -685,7 +685,9 @@ impl FlutterHandler {
                 let scaled_width = (d.width as f64 / d.scale).round() as i32;
                 h.insert("scaled_width", scaled_width);
             }
-            msg_vec.push(h);
+            let mut display = json!(h);
+            display["name"] = json!(d.name.trim_end_matches('\0'));
+            msg_vec.push(display);
         }
         serde_json::ser::to_string(&msg_vec).unwrap_or("".to_owned())
     }
@@ -1044,6 +1046,22 @@ impl InvokeUiSession for FlutterHandler {
         );
     }
 
+    fn handle_virtual_display_mode_result(&self, result: VirtualDisplayModeResult) {
+        if let Ok(session_id) = SessionID::parse_str(&result.session_id) {
+            self.push_event_to(
+                "virtual_display_mode_result",
+                &[
+                    ("display_name", result.display_name),
+                    ("error", result.error),
+                    ("request_id", result.request_id),
+                    ("applied_scale_percent", result.applied_scale_percent.to_string()),
+                    ("scale_error", result.scale_error),
+                ],
+                &[&session_id],
+            );
+        }
+    }
+
     fn on_connected(&self, _conn_type: ConnType) {}
 
     fn msgbox(&self, msgtype: &str, title: &str, text: &str, link: &str, retry: bool) {
@@ -1067,6 +1085,11 @@ impl InvokeUiSession for FlutterHandler {
 
     fn new_message(&self, msg: String) {
         self.push_event("chat_client_mode", &[("text", &msg)], &[]);
+    }
+
+    #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+    fn desktop_file_drop(&self, items: String) {
+        self.push_event("desktop_file_drop", &[("items", &items)], &[]);
     }
 
     fn switch_display(&self, display: &SwitchDisplay) {
@@ -1584,6 +1607,9 @@ fn send_clipboard_msg_impl(msg: Message, _is_file: bool, except_session_id: Opti
 }
 
 // Server Side
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) mod host_notifications;
+
 #[cfg(not(any(target_os = "ios")))]
 pub mod connection_manager {
     use std::collections::HashMap;
@@ -1617,6 +1643,12 @@ pub mod connection_manager {
         }
 
         fn remove_connection(&self, id: i32, close: bool) {
+            #[cfg(target_os = "android")]
+            if let Err(err) =
+                call_main_service_set_by_name("remove_connection", Some(&id.to_string()), None)
+            {
+                log::warn!("Could not dismiss Android notification for connection {id}: {err}");
+            }
             self.push_event(
                 "on_client_remove",
                 &[("id", &id.to_string()), ("close", &close.to_string())],
@@ -2200,6 +2232,28 @@ pub mod sessions {
         static ref SESSIONS: RwLock<HashMap<(String, ConnType), FlutterSession>> = Default::default();
     }
 
+    #[cfg(all(test, any(target_os = "macos", windows)))]
+    pub(crate) fn register_test_input_session(
+        id: SessionID,
+        session: FlutterSession,
+    ) -> impl Drop {
+        struct Registration((String, ConnType));
+        impl Drop for Registration {
+            fn drop(&mut self) {
+                SESSIONS.write().unwrap().remove(&self.0);
+            }
+        }
+        let key = (id.to_string(), ConnType::DEFAULT_CONN);
+        session
+            .ui_handler
+            .session_handlers
+            .write()
+            .unwrap()
+            .insert(id, Default::default());
+        SESSIONS.write().unwrap().insert(key.clone(), session);
+        Registration(key)
+    }
+
     #[inline]
     pub fn get_session_count(peer_id: String, conn_type: ConnType) -> usize {
         SESSIONS
@@ -2329,7 +2383,12 @@ pub mod sessions {
         }
     }
 
-    pub fn session_switch_display(is_desktop: bool, session_id: SessionID, value: Vec<i32>) {
+    pub fn session_switch_display(
+        is_desktop: bool,
+        session_id: SessionID,
+        value: Vec<i32>,
+        restore_resolution: bool,
+    ) {
         for s in SESSIONS.read().unwrap().values() {
             let mut write_lock = s.ui_handler.session_handlers.write().unwrap();
             if let Some(h) = write_lock.get_mut(&session_id) {
@@ -2340,7 +2399,7 @@ pub mod sessions {
                     // Switch display.
                     // This operation will also cause the peer to send a switch display message.
                     // The switch display message will contain `SupportedResolutions`, which is useful when changing resolutions.
-                    s.switch_display(value[0]);
+                    s.switch_display(value[0], restore_resolution);
                     // Reset the valid flag of the display.
                     s.next_rgba(value[0] as usize);
 

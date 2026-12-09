@@ -5,7 +5,7 @@ use crate::{audio_service, clipboard::CLIPBOARD_INTERVAL, ConnInner, CLIENT_SERV
 use crate::{
     client::{
         self, new_voice_call_request, Client, Data, Interface, MediaData, MediaSender,
-        QualityStatus, MILLI1, SEC30,
+        QualityStatus, QueuedVideoFrame, MILLI1, SEC30,
     },
     common::get_default_sound_input,
     ui_session_interface::{InvokeUiSession, Session},
@@ -206,13 +206,14 @@ impl<T: InvokeUiSession> Remote<T> {
         };
 
         match Client::start(&self.handler.get_id(), conn_type, self.handler.clone()).await {
-            Ok((mut peer, device_public_key, connected_endpoint)) => {
+            Ok((mut peer, device_public_key, connected_endpoint, proxy, previous_fingerprint)) => {
                 if device_public_key.is_empty()
                     || !client::confirm_lan_device(
                         &self.handler,
                         &mut self.receiver,
                         &connected_endpoint,
                         &device_public_key,
+                        previous_fingerprint,
                     )
                     .await
                 {
@@ -222,7 +223,12 @@ impl<T: InvokeUiSession> Remote<T> {
                     return;
                 }
                 let fingerprint = crate::lan_protocol::fingerprint(&device_public_key);
-                self.handler.get_lch().write().unwrap().lan_fingerprint = fingerprint.clone();
+                {
+                    let lch = self.handler.get_lch();
+                    let mut config = lch.write().unwrap();
+                    config.lan_fingerprint = fingerprint.clone();
+                    config.last_auto_fps = None;
+                }
                 if !self.send_initial_lan_login(&mut peer).await {
                     self.handle_disconnected(round);
                     return;
@@ -233,8 +239,8 @@ impl<T: InvokeUiSession> Remote<T> {
                     .unwrap()
                     .set_connected();
                 let is_secured = peer.is_secured();
-                self.handler.set_connection_type(is_secured, true, "TCP"); // flutter -> connection_ready
-                self.handler.update_direct(Some(true));
+                let transport = proxy.as_ref().map_or("TCP", |proxy| proxy.transport());
+                self.handler.set_connection_type(is_secured, proxy.is_none(), transport);
                 if conn_type == ConnType::DEFAULT_CONN || conn_type == ConnType::VIEW_CAMERA {
                     self.handler.set_fingerprint(fingerprint);
                 }
@@ -329,7 +335,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                 self.handler.msgbox("error", "Connection Error", "Timeout", "");
                                 break;
                             }
-                            if !self.read_jobs.is_empty() {
+                            if self.read_jobs.iter().any(fs::TransferJob::needs_send_processing) {
                                 if let Err(err) = fs::handle_read_jobs(&mut self.read_jobs, &mut peer).await {
                                     self.handler.msgbox("error", "Connection Error", &err.to_string(), "");
                                     break;
@@ -362,7 +368,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             self.video_threads.iter().for_each(|(_, v)| {
                                 *v.frame_count.write().unwrap() = 0;
                             });
-                            self.fps_control(true, fps.clone());
+                            self.fps_control(true);
                             let chroma = self.chroma.read().unwrap().clone();
                             let chroma = match chroma {
                                 Some(Chroma::I444) => "4:4:4",
@@ -694,7 +700,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         Err(err) => {
                             self.handle_job_status(id, -1, Some(err.to_string()));
                         }
-                        Ok(job) => {
+                        Ok(mut job) => {
                             log::debug!(
                                 "New job {}, read {} to remote {}, {} files",
                                 id,
@@ -719,6 +725,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                 fs::transform_windows_path(&mut files);
                             }
                             let total_size = job.total_size();
+                            job.track_upload();
                             self.read_jobs.push(job);
                             self.timer = crate::rustdesk_interval(time::interval(MILLI1));
                             allow_err!(
@@ -765,6 +772,31 @@ impl<T: InvokeUiSession> Remote<T> {
                             self.handle_job_status(id, -1, Some(err.to_string()));
                         }
                         Ok(mut job) => {
+                            if job.file_num > 0 {
+                                let manifest = job.upload_manifest();
+                                let verified = self
+                                    .handler
+                                    .load_config()
+                                    .transfer
+                                    .read_jobs
+                                    .iter()
+                                    .filter_map(|saved| {
+                                        serde_json::from_str::<fs::TransferJobMeta>(saved).ok()
+                                    })
+                                    .any(|saved| {
+                                        !saved.is_remote
+                                            && saved.to == path
+                                            && saved.remote == to
+                                            && saved.show_hidden == include_hidden
+                                            && saved.file_num == job.file_num
+                                            && saved.upload_manifest.as_deref()
+                                                == Some(manifest.as_str())
+                                    });
+                                if !verified || job.file_num as usize > job.files().len() {
+                                    job.file_num = 0;
+                                }
+                            }
+                            job.track_upload();
                             log::debug!(
                                 "new read waiting job {}, read {} to remote {}, {} files",
                                 id,
@@ -787,53 +819,55 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
             }
             Data::ResumeJob((id, is_remote)) => {
-                if is_remote {
-                    if let Some(job) = get_job(id, &mut self.write_jobs) {
-                        job.is_last_job = false;
-                        job.is_resume = true;
-                        allow_err!(
-                            peer.send(&fs::new_send(
-                                id,
-                                fs::JobType::Generic,
-                                job.remote.clone(),
-                                job.file_num,
-                                job.show_hidden
-                            ))
-                            .await
-                        );
-                    }
+                let jobs = if is_remote {
+                    &mut self.write_jobs
                 } else {
-                    if let Some(job) = get_job(id, &mut self.read_jobs) {
-                        match &job.data_source {
-                            fs::DataSource::FilePath(_p) => {
-                                job.is_last_job = false;
-                                job.is_resume = true;
-                                job.set_finished_size_on_resume();
-                                #[cfg(not(windows))]
-                                let files = job.files().clone();
-                                #[cfg(windows)]
-                                let mut files = job.files().clone();
-                                #[cfg(windows)]
-                                if self.handler.peer_platform() != "Windows" {
-                                    // peer is not windows, need transform \ to /
-                                    fs::transform_windows_path(&mut files);
-                                }
-                                allow_err!(
-                                    peer.send(&fs::new_receive(
-                                        id,
-                                        job.remote.clone(),
-                                        job.file_num,
-                                        files,
-                                        job.total_size(),
-                                    ))
-                                    .await
-                                );
-                            }
-                            // In-memory transfer jobs (base crate) have no on-disk path to
-                            // resume, so there is nothing to send back.
-                            fs::DataSource::MemoryCursor(_) => {}
-                        }
+                    &mut self.read_jobs
+                };
+                let Some(job) = get_job(id, jobs) else {
+                    self.handle_job_status(
+                        id,
+                        -1,
+                        Some("File transfer job is no longer available".into()),
+                    );
+                    return true;
+                };
+                if is_remote {
+                    job.is_last_job = false;
+                    job.is_resume = true;
+                    allow_err!(
+                        peer.send(&fs::new_send(
+                            id,
+                            fs::JobType::Generic,
+                            job.remote.clone(),
+                            job.file_num,
+                            job.show_hidden
+                        ))
+                        .await
+                    );
+                } else if matches!(&job.data_source, fs::DataSource::FilePath(_)) {
+                    job.is_last_job = false;
+                    job.is_resume = true;
+                    job.set_finished_size_on_resume();
+                    self.timer = crate::rustdesk_interval(time::interval(MILLI1));
+                    #[cfg(not(windows))]
+                    let files = job.files().clone();
+                    #[cfg(windows)]
+                    let mut files = job.files().clone();
+                    #[cfg(windows)]
+                    if self.handler.peer_platform() != "Windows" {
+                        fs::transform_windows_path(&mut files);
                     }
+                    allow_err!(
+                        peer.send(&fs::new_receive(
+                            id,
+                            job.remote.clone(),
+                            job.file_num,
+                            files,
+                            job.total_size(),
+                        ))
+                        .await
+                    );
                 }
             }
             Data::SetNoConfirm(id) => {
@@ -977,7 +1011,9 @@ impl<T: InvokeUiSession> Remote<T> {
                         ..Default::default()
                     });
                     msg_out.set_file_action(file_action);
-                    allow_err!(peer.send(&msg_out).await);
+                    if let Err(err) = peer.send(&msg_out).await {
+                        self.handle_job_status(id, -1, Some(err.to_string()));
+                    }
                 } else {
                     match fs::create_dir(&path) {
                         Err(err) => {
@@ -1135,7 +1171,7 @@ impl<T: InvokeUiSession> Remote<T> {
         });
         msg_out.set_file_action(file_action);
         allow_err!(peer.send(&msg_out).await);
-        if let Some(job) = fs::remove_job(id, &mut self.write_jobs) {
+        if let Some(mut job) = fs::remove_job(id, &mut self.write_jobs) {
             job.remove_download_file();
         }
         let _ = fs::remove_job(id, &mut self.read_jobs);
@@ -1143,7 +1179,7 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     pub async fn sync_jobs_status_to_local(&mut self) -> bool {
-        if !self.is_connected {
+        if !self.is_connected || !self.handler.is_file_transfer() {
             return false;
         }
         let mut config: PeerConfig = self.handler.load_config();
@@ -1228,64 +1264,61 @@ impl<T: InvokeUiSession> Remote<T> {
     // Currently, this function only considers decoding speed and queue length, not network delay.
     // The controlled end can consider auto fps as the maximum decoding fps.
     #[inline]
-    fn fps_control(&mut self, direct: bool, real_fps_map: HashMap<usize, i32>) {
-        self.video_threads.iter_mut().for_each(|(k, v)| {
-            let real_fps = real_fps_map.get(k).cloned().unwrap_or_default();
-            if real_fps == 0 {
-                v.fps_control.inactive_counter += 1;
-            } else {
-                v.fps_control.inactive_counter = 0;
-            }
-        });
-        let custom_fps = self.handler.lc.read().unwrap().custom_fps.clone();
-        let custom_fps = custom_fps.lock().unwrap().clone();
-        let mut custom_fps = custom_fps.unwrap_or(60);
+    fn fps_control(&mut self, direct: bool) {
+        // Use the frames received on the wire. A paused display can still drain
+        // its queue, and an overloaded active decoder can produce no frames.
+        // A gap between low-rate frames does not invalidate earlier idle samples.
+        let active_displays: Vec<_> = self
+            .video_threads
+            .iter_mut()
+            .filter_map(|(&display, thread)| {
+                std::mem::take(&mut thread.fps_control.received_frame).then_some(display)
+            })
+            .collect();
+        let (requested_fps, last_auto_fps) = {
+            let config = self.handler.lc.read().unwrap();
+            let requested_fps = *config.custom_fps.lock().unwrap();
+            (requested_fps, config.last_auto_fps)
+        };
+        let mut custom_fps = requested_fps.unwrap_or(60);
         if custom_fps < 5 || custom_fps > 120 {
             custom_fps = 60;
         }
-        let inactive_threshold = 15;
-        let max_queue_len = self
-            .video_threads
+        let max_queue_len = active_displays
             .iter()
-            .map(|v| v.1.video_queue.read().unwrap().len())
+            .map(|display| self.video_threads[display].queued_frame_count())
             .max()
             .unwrap_or_default();
-        let min_decode_fps = self
-            .video_threads
+        let min_decode_fps = active_displays
             .iter()
-            .filter(|v| v.1.fps_control.inactive_counter < inactive_threshold)
-            .map(|v| *v.1.decode_fps.read().unwrap())
-            .min()
-            .flatten();
-        let Some(min_decode_fps) = min_decode_fps else {
-            return;
-        };
-        let mut limited_fps = if direct {
-            min_decode_fps * 9 / 10 // 30 got 27
-        } else {
-            min_decode_fps * 4 / 5 // 30 got 24
-        };
-        if limited_fps > custom_fps {
-            limited_fps = custom_fps;
-        }
-        let last_auto_fps = self.handler.lc.read().unwrap().last_auto_fps.clone();
-        let displays = self.video_threads.keys().cloned().collect::<Vec<_>>();
+            .filter_map(|display| *self.video_threads[display].decode_fps.read().unwrap())
+            .min();
+        let feedback_ratio = if direct { 9 } else { 8 };
+        let limited_fps = min_decode_fps
+            .filter(|&fps| fps < custom_fps)
+            .map_or(custom_fps, |fps| fps * feedback_ratio / 10);
         let mut fps_trending = |display: usize| {
             let thread = self.video_threads.get_mut(&display)?;
+            let len = thread.queued_frame_count();
             let ctl = &mut thread.fps_control;
-            let len = thread.video_queue.read().unwrap().len();
-            let decode_fps = thread.decode_fps.read().unwrap().clone()?;
-            let last_auto_fps = last_auto_fps.clone().unwrap_or(custom_fps as _);
-            if ctl.inactive_counter > inactive_threshold {
-                return None;
-            }
-            if len > 1 && last_auto_fps > limited_fps || len > std::cmp::max(1, decode_fps / 2) {
+            let decode_fps = *thread.decode_fps.read().unwrap();
+            let last_auto_fps = last_auto_fps.unwrap_or(custom_fps);
+            // A decoder may be backed up before it produces enough frames for an estimate.
+            let queue_limit = (decode_fps.unwrap_or(last_auto_fps) / 2).max(1);
+            if len > queue_limit
+                || (decode_fps.is_some() && len > 1 && last_auto_fps > limited_fps)
+            {
                 ctl.idle_counter = 0;
                 return Some(false);
             }
+            if decode_fps.is_none() {
+                ctl.idle_counter = 0;
+                return None;
+            }
             if len <= 1 {
                 ctl.idle_counter += 1;
-                if ctl.idle_counter > 3 && last_auto_fps + 3 <= limited_fps {
+                let gap = limited_fps.saturating_sub(last_auto_fps);
+                if ctl.idle_counter > 3 && (gap >= 3 || (gap > 0 && limited_fps == custom_fps)) {
                     return Some(true);
                 }
             }
@@ -1294,47 +1327,70 @@ impl<T: InvokeUiSession> Remote<T> {
             }
             None
         };
-        let trendings: Vec<_> = displays.iter().map(|k| fps_trending(*k)).collect();
+        let trendings: Vec<_> = active_displays
+            .iter()
+            .map(|&display| fps_trending(display))
+            .collect();
         let should_decrease = trendings.iter().any(|v| *v == Some(false));
         let should_increase = !should_decrease && trendings.iter().any(|v| *v == Some(true));
-        if last_auto_fps.is_none() || should_decrease || should_increase {
-            // limited_fps to ensure decoding is faster than encoding
-            let mut auto_fps = limited_fps;
-            if should_decrease && limited_fps < max_queue_len {
-                auto_fps = limited_fps / 2;
+        if should_decrease || should_increase || (last_auto_fps.is_none() && min_decode_fps.is_some())
+        {
+            // Keep the requested rate until the queue shows that decoding is falling behind.
+            let mut auto_fps = if should_decrease || should_increase {
+                limited_fps
+            } else {
+                custom_fps
+            };
+            if should_decrease {
+                // Back off from the last rate even if the decoder estimate is optimistic.
+                let previous = last_auto_fps.unwrap_or(custom_fps);
+                auto_fps = auto_fps.min(previous * feedback_ratio / 10);
+                if limited_fps < max_queue_len {
+                    auto_fps /= 2;
+                }
             }
             if auto_fps < 1 {
                 auto_fps = 1;
             }
-            if Some(auto_fps) != last_auto_fps {
-                let mut misc = Misc::new();
-                misc.set_option(OptionMessage {
-                    custom_fps: auto_fps as _,
-                    ..Default::default()
-                });
-                let mut msg = Message::new();
-                msg.set_misc(misc);
-                self.sender.send(Data::Message(msg)).ok();
-                log::info!("Set fps to {}", auto_fps);
-                self.handler.lc.write().unwrap().last_auto_fps = Some(auto_fps);
-            }
+            self.send_fps_feedback(requested_fps, auto_fps);
         }
         // send refresh
-        for (display, thread) in self.video_threads.iter_mut() {
+        for display in active_displays {
+            let Some(thread) = self.video_threads.get_mut(&display) else {
+                continue;
+            };
+            let queued_frames = thread.queued_frame_count();
             let ctl = &mut thread.fps_control;
-            let video_queue = thread.video_queue.read().unwrap();
-            let tolerable = std::cmp::min(min_decode_fps, video_queue.capacity() / 2);
-            if ctl.refresh_times < 20 // enough
-                    && (video_queue.len() > tolerable
-                            && (ctl.refresh_times == 0 || ctl.last_refresh_instant.map(|t|t.elapsed().as_secs() > 10).unwrap_or(false)))
+            let tolerable = min_decode_fps
+                .unwrap_or(custom_fps)
+                .min(client::VIDEO_QUEUE_SIZE / 2);
+            if ctl.refresh_times < 20
+                && queued_frames > tolerable
+                && ctl.allow_refresh(Duration::from_secs(10))
             {
                 // Refresh causes client set_display, left frames cause flickering.
-                drop(video_queue);
-                self.handler.refresh_video(*display as _);
+                self.handler.refresh_video(display as _);
                 log::info!("Refresh display {} to reduce delay", display);
                 ctl.refresh_times += 1;
-                ctl.last_refresh_instant = Some(Instant::now());
             }
+        }
+    }
+
+    fn send_fps_feedback(&self, requested_fps: Option<usize>, auto_fps: usize) {
+        // Submit feedback in the same order as Session::set_custom_fps.
+        let mut config = self.handler.lc.write().unwrap();
+        if *config.custom_fps.lock().unwrap() != requested_fps
+            || config.last_auto_fps == Some(auto_fps)
+        {
+            return;
+        }
+        let mut misc = Misc::new();
+        misc.set_auto_adjust_fps(auto_fps as _);
+        let mut msg = Message::new();
+        msg.set_misc(misc);
+        if self.sender.send(Data::Message(msg)).is_ok() {
+            log::info!("Set fps to {}", auto_fps);
+            config.last_auto_fps = Some(auto_fps);
         }
     }
 
@@ -1395,18 +1451,31 @@ impl<T: InvokeUiSession> Remote<T> {
                     let Some(thread) = self.video_threads.get_mut(&display) else {
                         return true;
                     };
-                    if Self::contains_key_frame(&vf) {
+                    thread.fps_control.received_frame = true;
+                    let keyframe = Self::contains_key_frame(&vf);
+                    let vf = QueuedVideoFrame::new(vf, &thread.queued_frames);
+                    if keyframe {
+                        if !thread.video_queue.is_empty() {
+                            // Unread notifications still point to the old queue. Keep
+                            // newer deltas behind this keyframe even if either queue fills.
+                            thread.video_queue = Arc::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE));
+                        }
                         thread
                             .video_sender
                             .send(MediaData::VideoFrame(Box::new(vf)))
                             .ok();
                     } else {
-                        let video_queue = thread.video_queue.read().unwrap();
+                        let video_queue = &thread.video_queue;
                         if video_queue.force_push(vf).is_some() {
-                            drop(video_queue);
-                            self.handler.refresh_video(display as _);
+                            // Several deltas can overflow before a requested keyframe arrives.
+                            if thread.fps_control.allow_refresh(Duration::from_secs(1)) {
+                                self.handler.refresh_video(display as _);
+                            }
                         } else {
-                            thread.video_sender.send(MediaData::VideoQueue).ok();
+                            thread
+                                .video_sender
+                                .send(MediaData::VideoQueue(video_queue.clone()))
+                                .ok();
                         }
                     }
                 }
@@ -1642,7 +1711,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                             if let Some(err) = set_files_err {
                                 log::warn!(
-                                    "Rejected unsafe file list from remote peer for job {}: {}",
+                                    "Could not prepare to receive files for job {}: {}",
                                     fd.id,
                                     err
                                 );
@@ -1667,22 +1736,17 @@ impl<T: InvokeUiSession> Remote<T> {
                                         if digest.is_identical && job.is_resume {
                                             if digest.transferred_size > 0 {
                                                 overwrite_strategy = Some(true);
-                                                offset = digest.transferred_size as _;
+                                                offset = digest.transferred_size;
                                             }
                                         }
                                         if let Some(overwrite) = overwrite_strategy {
-                                            let req = FileTransferSendConfirmRequest {
-                                                id: digest.id,
-                                                file_num: digest.file_num,
-                                                union: Some(if overwrite {
-                                                    file_transfer_send_confirm_request::Union::OffsetBlk(offset)
-                                                } else {
-                                                    file_transfer_send_confirm_request::Union::Skip(
-                                                        true,
-                                                    )
-                                                }),
-                                                ..Default::default()
-                                            };
+                                            let req = fs::file_confirmation(
+                                                digest.id,
+                                                digest.file_num,
+                                                overwrite,
+                                                offset,
+                                                digest.supports_large_resume_offset,
+                                            );
                                             job.confirm(&req).await;
                                             let msg = new_send_confirm(req);
                                             allow_err!(peer.send(&msg).await);
@@ -1737,22 +1801,23 @@ impl<T: InvokeUiSession> Remote<T> {
                                                         && digest.transferred_size > 0
                                                     {
                                                         overwrite_strategy = Some(true);
-                                                        offset = digest.transferred_size as _;
+                                                        offset = digest.transferred_size;
                                                     }
                                                     if let Some(overwrite) = overwrite_strategy {
-                                                        let req = FileTransferSendConfirmRequest {
-                                                            id: digest.id,
-                                                            file_num: digest.file_num,
-                                                            union: Some(if overwrite {
-                                                                file_transfer_send_confirm_request::Union::OffsetBlk(offset)
-                                                            } else {
-                                                                file_transfer_send_confirm_request::Union::Skip(true)
-                                                            }),
-                                                            ..Default::default()
-                                                        };
-                                                        job.confirm(&req).await;
-                                                        let msg = new_send_confirm(req);
-                                                        allow_err!(peer.send(&msg).await);
+                                                        let req = fs::file_confirmation(
+                                                            digest.id,
+                                                            digest.file_num,
+                                                            overwrite,
+                                                            offset,
+                                                            digest.supports_large_resume_offset,
+                                                        );
+                                                        if job.confirm(&req).await {
+                                                            let msg = new_send_confirm(req);
+                                                            allow_err!(peer.send(&msg).await);
+                                                        } else if let Some(error) = job.transfer_error().map(str::to_owned) {
+                                                            self.cancel_transfer_job(digest.id, peer).await;
+                                                            self.handle_job_status(digest.id, digest.file_num, Some(error));
+                                                        }
                                                     } else {
                                                         self.handler.override_file_confirm(
                                                             digest.id,
@@ -1785,19 +1850,32 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                         Some(file_response::Union::Block(block)) => {
                             if let Some(job) = fs::get_job(block.id, &mut self.write_jobs) {
-                                if let Err(_err) = job.write(block).await {
-                                    // to-do: add "skip" for writing job
+                                if let Err(err) = job.write(block).await {
+                                    log::debug!("Could not write transfer job {}: {err}", job.id());
                                 }
                                 self.update_jobs_status();
                             }
                         }
                         Some(file_response::Union::Done(d)) => {
                             let mut err: Option<String> = None;
-                            if let Some(job) = fs::remove_job(d.id, &mut self.write_jobs) {
-                                job.modify_time();
-                                err = job.job_error();
+                            if let Some(job) = fs::get_job_immutable(d.id, &self.read_jobs) {
+                                if !job.received_upload_result(d.file_num) {
+                                    return true;
+                                }
+                                fs::remove_job(d.id, &mut self.read_jobs);
+                            }
+                            if let Some(mut job) = fs::remove_job(d.id, &mut self.write_jobs) {
+                                err = match job.finish_write().await {
+                                    Ok(()) => job.job_error(),
+                                    Err(err) => Some(err.to_string()),
+                                };
                             }
                             self.handle_job_status(d.id, d.file_num, err);
+                        }
+                        Some(file_response::Union::FileCommitted(committed)) => {
+                            if let Some(job) = fs::get_job(committed.id, &mut self.read_jobs) {
+                                job.acknowledge_uploaded_file(committed.file_num);
+                            }
                         }
                         Some(file_response::Union::Error(e)) => {
                             fs::remove_job(e.id, &mut self.write_jobs)
@@ -1813,6 +1891,15 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                     Some(misc::Union::ChatMessage(c)) => {
                         self.handler.new_message(c.text);
+                    }
+                    #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+                    Some(misc::Union::DesktopFileDrop(drop))
+                        if self.handler.is_default()
+                            && self.handler.lc.read().unwrap().peer_info.is_some() =>
+                    {
+                        if let Some(items) = crate::desktop_file_drop::event_payload(drop) {
+                            self.handler.desktop_file_drop(items);
+                        }
                     }
                     Some(misc::Union::PermissionInfo(_)) => {
                         log::debug!("Ignoring obsolete server permission bitmap in LAN-only mode");
@@ -1963,6 +2050,10 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                     Some(misc::Union::FollowCurrentDisplay(d_idx)) => {
                         self.handler.set_current_display(d_idx);
+                    }
+                    #[cfg(feature = "flutter")]
+                    Some(misc::Union::VirtualDisplayModeResult(result)) => {
+                        self.handler.handle_virtual_display_mode_result(result);
                     }
                     _ => {}
                 },
@@ -2336,14 +2427,15 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     fn new_video_thread(&mut self, display: usize) {
-        let video_queue = Arc::new(RwLock::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE)));
+        let video_queue = Arc::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE));
         let (video_sender, video_receiver) = std::sync::mpsc::channel::<MediaData>();
         let decode_fps = Arc::new(RwLock::new(None));
         let frame_count = Arc::new(RwLock::new(0));
         let discard_queue = Arc::new(RwLock::new(false));
         let video_thread = VideoThread {
-            video_queue: video_queue.clone(),
+            video_queue,
             video_sender,
+            queued_frames: Default::default(),
             decode_fps: decode_fps.clone(),
             frame_count: frame_count.clone(),
             fps_control: Default::default(),
@@ -2354,7 +2446,6 @@ impl<T: InvokeUiSession> Remote<T> {
             self.handler.clone(),
             display,
             video_receiver,
-            video_queue,
             decode_fps,
             self.chroma.clone(),
             discard_queue,
@@ -2441,16 +2532,38 @@ struct FpsControl {
     refresh_times: usize,
     last_refresh_instant: Option<Instant>,
     idle_counter: usize,
-    inactive_counter: usize,
+    received_frame: bool,
+}
+
+impl FpsControl {
+    fn allow_refresh(&mut self, interval: Duration) -> bool {
+        let now = Instant::now();
+        if self
+            .last_refresh_instant
+            .is_some_and(|last| now - last < interval)
+        {
+            return false;
+        }
+        self.last_refresh_instant = Some(now);
+        true
+    }
 }
 
 struct VideoThread {
-    video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,
+    video_queue: Arc<ArrayQueue<QueuedVideoFrame>>,
     video_sender: MediaSender,
+    // Keyframes and retained delta queues share one decoder backlog.
+    queued_frames: Arc<AtomicUsize>,
     decode_fps: Arc<RwLock<Option<usize>>>,
     frame_count: Arc<RwLock<usize>>,
     discard_queue: Arc<RwLock<bool>>,
     fps_control: FpsControl,
+}
+
+impl VideoThread {
+    fn queued_frame_count(&self) -> usize {
+        self.queued_frames.load(Ordering::Relaxed)
+    }
 }
 
 impl Drop for VideoThread {
@@ -2458,6 +2571,368 @@ impl Drop for VideoThread {
         // since channels are buffered, messages sent before the disconnect will still be properly received.
         *self.discard_queue.write().unwrap() = true;
     }
+}
+
+#[cfg(all(test, feature = "flutter"))]
+#[tokio::test]
+async fn desktop_session_does_not_erase_paused_file_transfers() {
+    const CHILD: &str = "SUBNETDESK_TEST_FILE_TRANSFER_SNAPSHOT";
+    if std::env::var_os(CHILD).is_none() {
+        let directory = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "client::io_loop::desktop_session_does_not_erase_paused_file_transfers",
+            ])
+            .env("SUBNETDESK_DATA_DIR", &directory)
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+
+    hbb_common::app_paths::initialize("SubnetDesk", "com.zibochen").unwrap();
+    let peer = "a".repeat(64);
+    let session = Session::<crate::flutter::FlutterHandler>::default();
+    session.lc.write().unwrap().initialize(peer.clone(), ConnType::DEFAULT_CONN, None);
+
+    let mut saved = PeerConfig::load(&peer);
+    saved.transfer.read_jobs = vec!["paused upload metadata".into()];
+    saved.transfer.write_jobs = vec!["paused download metadata".into()];
+    saved.store(&peer);
+
+    let (_ui, receiver) = mpsc::unbounded_channel();
+    let (sender, _events) = mpsc::unbounded_channel();
+    let mut remote = Remote::new(session.clone(), receiver, sender);
+    remote.is_connected = true;
+    remote.sync_jobs_status_to_local().await;
+    assert_eq!(PeerConfig::load(&peer).transfer, saved.transfer);
+
+    session.lc.write().unwrap().toggle_option("test-session-option".into());
+    let updated = PeerConfig::load(&peer);
+    assert_eq!(updated.transfer, saved.transfer);
+    assert_eq!(updated.options.get("test-session-option").map(String::as_str), Some("Y"));
+
+    session.lc.write().unwrap().conn_type = ConnType::FILE_TRANSFER;
+    remote.sync_jobs_status_to_local().await;
+    assert_eq!(PeerConfig::load(&peer).transfer, TransferSerde::default());
+}
+
+#[cfg(all(test, feature = "flutter"))]
+#[tokio::test]
+async fn delayed_fps_feedback_does_not_override_a_new_target() {
+    let session = Session::<crate::flutter::FlutterHandler>::default();
+    let (sender, mut receiver) = mpsc::unbounded_channel();
+    let (_unused, remote_receiver) = mpsc::unbounded_channel();
+    let remote = Remote::new(session.clone(), remote_receiver, sender);
+
+    let previous_target = Some(60);
+    *session.lc.read().unwrap().custom_fps.lock().unwrap() = previous_target;
+    // The preset changes while the I/O thread is computing feedback for 60 FPS.
+    *session.lc.read().unwrap().custom_fps.lock().unwrap() = Some(120);
+
+    remote.send_fps_feedback(previous_target, 54);
+    assert!(matches!(
+        receiver.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    assert_eq!(session.lc.read().unwrap().last_auto_fps, None);
+
+    remote.send_fps_feedback(Some(120), 120);
+    let Data::Message(message) = receiver.try_recv().unwrap() else {
+        panic!("Expected frame rate feedback");
+    };
+    assert_eq!(message.misc().auto_adjust_fps(), 120);
+    assert_eq!(session.lc.read().unwrap().last_auto_fps, Some(120));
+}
+
+#[cfg(all(test, feature = "flutter"))]
+#[tokio::test]
+async fn fps_feedback_keeps_the_requested_rate_until_the_decoder_is_overloaded() {
+    let session = Session::<crate::flutter::FlutterHandler>::default();
+    *session.lc.read().unwrap().custom_fps.lock().unwrap() = Some(120);
+    let (_ui, receiver) = mpsc::unbounded_channel();
+    let (sender, mut feedback) = mpsc::unbounded_channel();
+    let mut remote = Remote::new(session, receiver, sender);
+    let (video_sender, _video_receiver) = std::sync::mpsc::channel();
+    let queue = Arc::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE));
+    let queued_frames = Arc::new(AtomicUsize::new(0));
+    remote.video_threads.insert(
+        0,
+        VideoThread {
+            video_queue: queue.clone(),
+            video_sender,
+            queued_frames: queued_frames.clone(),
+            decode_fps: Arc::new(RwLock::new(Some(100))),
+            frame_count: Default::default(),
+            discard_queue: Default::default(),
+            fps_control: Default::default(),
+        },
+    );
+    let (new_display_sender, _new_display_receiver) = std::sync::mpsc::channel();
+    let new_display_decode_fps = Arc::new(RwLock::new(None));
+    let new_display_queue = Arc::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE));
+    let new_display_queued_frames = Arc::new(AtomicUsize::new(0));
+    remote.video_threads.insert(
+        1,
+        VideoThread {
+            video_queue: new_display_queue.clone(),
+            video_sender: new_display_sender,
+            queued_frames: new_display_queued_frames.clone(),
+            decode_fps: new_display_decode_fps.clone(),
+            frame_count: Default::default(),
+            discard_queue: Default::default(),
+            fps_control: Default::default(),
+        },
+    );
+    let take_fps =
+        |feedback: &mut mpsc::UnboundedReceiver<Data>| match feedback.try_recv().unwrap() {
+            Data::Message(message) => message.misc().auto_adjust_fps(),
+            _ => panic!("Expected frame rate feedback"),
+        };
+    let tick = |remote: &mut Remote<_>, receiving: &[usize]| {
+        for display in receiving {
+            remote
+                .video_threads
+                .get_mut(display)
+                .unwrap()
+                .fps_control
+                .received_frame = true;
+        }
+        remote.fps_control(true);
+    };
+    tick(&mut remote, &[0]);
+    // The first estimate alone should not limit a decoder with an empty queue.
+    assert_eq!(take_fps(&mut feedback), 120);
+    *remote.video_threads[&0].decode_fps.write().unwrap() = Some(125);
+
+    for _ in 0..65 {
+        queue
+            .push(QueuedVideoFrame::new(VideoFrame::new(), &queued_frames))
+            .unwrap();
+    }
+    tick(&mut remote, &[0]);
+    assert_eq!(take_fps(&mut feedback), 108);
+
+    while queue.pop().is_some() {}
+    for _ in 0..4 {
+        tick(&mut remote, &[0]);
+    }
+    assert_eq!(take_fps(&mut feedback), 120);
+
+    *new_display_decode_fps.write().unwrap() = Some(50);
+    for _ in 0..2 {
+        new_display_queue
+            .push(QueuedVideoFrame::new(
+                VideoFrame::new(),
+                &new_display_queued_frames,
+            ))
+            .unwrap();
+    }
+    // Display 1 is receiving data even though the decoder has not output a frame.
+    assert_eq!(*remote.video_threads[&1].frame_count.read().unwrap(), 0);
+    tick(&mut remote, &[0, 1]);
+    assert_eq!(take_fps(&mut feedback), 45);
+
+    // Display 1 stopped receiving frames, but its old queue still has a backlog.
+    for _ in 0..98 {
+        new_display_queue
+            .push(QueuedVideoFrame::new(
+                VideoFrame::new(),
+                &new_display_queued_frames,
+            ))
+            .unwrap();
+    }
+    *remote.video_threads[&0].decode_fps.write().unwrap() = Some(100);
+    for _ in 0..2 {
+        queue
+            .push(QueuedVideoFrame::new(VideoFrame::new(), &queued_frames))
+            .unwrap();
+    }
+    remote.handler.lc.write().unwrap().last_auto_fps = Some(120);
+    tick(&mut remote, &[0]);
+    assert_eq!(take_fps(&mut feedback), 90);
+    assert_eq!(remote.video_threads[&1].fps_control.refresh_times, 0);
+
+    // A stable decoder can return to the requested rate even within the deadband.
+    while queue.pop().is_some() {}
+    *remote.video_threads[&0].decode_fps.write().unwrap() = Some(125);
+    for previous in [118, 119] {
+        remote.handler.lc.write().unwrap().last_auto_fps = Some(previous);
+        let active = remote.video_threads.get_mut(&0).unwrap();
+        active.fps_control.idle_counter = 0;
+        for _ in 0..3 {
+            tick(&mut remote, &[0]);
+            assert!(matches!(
+                feedback.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+        }
+        tick(&mut remote, &[0]);
+        assert_eq!(take_fps(&mut feedback), 120);
+    }
+
+    // Frames from a 1 FPS source can arrive on either side of a feedback tick.
+    remote.handler.lc.write().unwrap().last_auto_fps = Some(1);
+    remote
+        .video_threads
+        .get_mut(&0)
+        .unwrap()
+        .fps_control
+        .idle_counter = 0;
+    for _ in 0..3 {
+        tick(&mut remote, &[0]);
+        tick(&mut remote, &[]);
+        assert!(matches!(
+            feedback.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+    tick(&mut remote, &[0]);
+    assert_eq!(take_fps(&mut feedback), 120);
+}
+
+#[cfg(all(test, feature = "flutter"))]
+#[tokio::test]
+async fn overflowing_video_requests_one_refresh_and_limits_an_unmeasured_decoder() {
+    let session = Session::<crate::flutter::FlutterHandler>::default();
+    *session.lc.read().unwrap().custom_fps.lock().unwrap() = Some(120);
+    let (_ui, receiver) = mpsc::unbounded_channel();
+    let (sender, mut feedback) = mpsc::unbounded_channel();
+    *session.sender.write().unwrap() = Some(sender.clone());
+    let mut remote = Remote::new(session, receiver, sender);
+    remote.first_frame = true;
+    let (video_sender, video_receiver) = std::sync::mpsc::channel();
+    let queue = Arc::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE));
+    let decode_fps = Arc::new(RwLock::new(None));
+    remote.video_threads.insert(
+        0,
+        VideoThread {
+            video_queue: queue.clone(),
+            video_sender,
+            queued_frames: Default::default(),
+            decode_fps: decode_fps.clone(),
+            frame_count: Default::default(),
+            discard_queue: Default::default(),
+            fps_control: Default::default(),
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let tcp = tokio::net::TcpStream::connect(address).await.unwrap();
+    let (_accepted, _) = listener.accept().await.unwrap();
+    let mut peer = Stream::from(tcp, address);
+    let mut frame = Message::new();
+    frame.set_video_frame(VideoFrame::new());
+    let bytes = frame.write_to_bytes().unwrap();
+
+    assert!(remote.handle_msg_from_peer(&bytes, &mut peer).await);
+    remote.fps_control(true);
+    assert!(feedback.try_recv().is_err());
+
+    for _ in 0..client::VIDEO_QUEUE_SIZE + 4 {
+        assert!(remote.handle_msg_from_peer(&bytes, &mut peer).await);
+    }
+    assert_eq!(
+        remote.video_threads[&0].queued_frame_count(),
+        client::VIDEO_QUEUE_SIZE
+    );
+    let mut refreshes = 0;
+    while let Ok(Data::Message(message)) = feedback.try_recv() {
+        assert!(message.misc().refresh_video());
+        refreshes += 1;
+    }
+    assert_eq!(refreshes, 1);
+
+    remote.fps_control(true);
+    let Data::Message(reduced) = feedback.try_recv().unwrap() else {
+        panic!("expected rate feedback for the congested queue");
+    };
+    assert_eq!(reduced.misc().auto_adjust_fps(), 108);
+    assert!(feedback.try_recv().is_err());
+
+    remote.video_threads.get_mut(&0).unwrap().fps_control.last_refresh_instant =
+        Some(Instant::now() - Duration::from_secs(2));
+    assert!(remote.handle_msg_from_peer(&bytes, &mut peer).await);
+    let Data::Message(retry) = feedback.try_recv().unwrap() else {
+        panic!("expected a keyframe refresh retry as long as the queue overflows");
+    };
+    assert!(retry.misc().refresh_video());
+
+    while queue.pop().is_some() {}
+    assert_eq!(remote.video_threads[&0].queued_frame_count(), 0);
+    *decode_fps.write().unwrap() = Some(150);
+    for _ in 0..4 {
+        assert!(remote.handle_msg_from_peer(&bytes, &mut peer).await);
+        queue.pop();
+        remote.fps_control(true);
+    }
+    let Data::Message(restored) = feedback.try_recv().unwrap() else {
+        panic!("expected the requested rate after the decoder recovers");
+    };
+    assert_eq!(restored.misc().auto_adjust_fps(), 120);
+    assert!(feedback.try_recv().is_err());
+    while video_receiver.try_recv().is_ok() {}
+
+    let packet = |pts: i64, key: bool| {
+        let mut frame = VideoFrame::new();
+        frame.set_vp9s(EncodedVideoFrames {
+            frames: vec![EncodedVideoFrame {
+                pts,
+                key,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let mut message = Message::new();
+        message.set_video_frame(frame);
+        message.write_to_bytes().unwrap()
+    };
+    assert!(remote
+        .handle_msg_from_peer(&packet(10, false), &mut peer)
+        .await);
+    assert!(remote
+        .handle_msg_from_peer(&packet(11, true), &mut peer)
+        .await);
+    for pts in 12..13 + client::VIDEO_QUEUE_SIZE as i64 {
+        assert!(remote
+            .handle_msg_from_peer(&packet(pts, false), &mut peer)
+            .await);
+    }
+    // A worker still processing older wakeups must not read deltas that need
+    // keyframe 11 until it handles that keyframe.
+    let MediaData::VideoQueue(older) = video_receiver.try_recv().unwrap() else {
+        panic!("expected the delta preceding the keyframe");
+    };
+    assert_eq!(older.pop().unwrap().into_frame().vp9s().frames[0].pts, 10);
+    let MediaData::VideoFrame(keyframe) = video_receiver.try_recv().unwrap() else {
+        panic!("expected the new keyframe between delta queues");
+    };
+    assert_eq!(keyframe.into_frame().vp9s().frames[0].pts, 11);
+    let MediaData::VideoQueue(newer) = video_receiver.try_recv().unwrap() else {
+        panic!("expected a delta following the keyframe");
+    };
+    assert_eq!(newer.pop().unwrap().into_frame().vp9s().frames[0].pts, 13);
+
+    while feedback.try_recv().is_ok() {}
+    assert!(remote
+        .handle_msg_from_peer(&packet(1000, true), &mut peer)
+        .await);
+    assert!(remote.video_threads[&0].video_queue.is_empty());
+    // A keyframe opens a new delta queue. The decoder is still behind on old frames.
+    remote.fps_control(true);
+    assert!(
+        std::iter::from_fn(|| feedback.try_recv().ok())
+            .any(|data| matches!(data, Data::Message(msg) if msg.misc().auto_adjust_fps() == 108)),
+        "the new queue must not hide frames still waiting in the previous queue"
+    );
 }
 
 #[cfg(test)]

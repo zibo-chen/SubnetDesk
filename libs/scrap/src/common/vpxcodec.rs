@@ -8,7 +8,7 @@ use hbb_common::log;
 use hbb_common::ResultType;
 use base::message_proto::{Chroma, EncodedVideoFrame, EncodedVideoFrames, VideoFrame};
 
-use crate::codec::{base_bitrate, codec_thread_num, EncoderApi};
+use crate::codec::{codec_thread_num, software_target_bitrate, EncoderApi, BITRATE_REFERENCE_FPS};
 use crate::{EncodeInput, EncodeYuvFormat, GoogleImage, Pixfmt, STRIDE_ALIGN};
 
 use super::vpx::{vp8e_enc_control_id::*, vpx_codec_err_t::*, *};
@@ -19,6 +19,8 @@ use std::{ptr, slice};
 
 generate_call_macro!(call_vpx, false);
 generate_call_ptr_macro!(call_vpx_ptr);
+
+const DEFAULT_FRAME_DROP_THRESHOLD: u32 = 25;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum VpxVideoCodecId {
@@ -39,6 +41,9 @@ pub struct VpxEncoder {
     id: VpxVideoCodecId,
     i444: bool,
     yuvfmt: EncodeYuvFormat,
+    quality: f32,
+    bitrate_fps: u32,
+    keyframe_interval: Option<usize>,
 }
 
 pub struct VpxDecoder {
@@ -70,7 +75,7 @@ impl EncoderApi for VpxEncoder {
                 c.rc_undershoot_pct = 95;
                 // When the data buffer falls below this percentage of fullness, a dropped frame is indicated. Set the threshold to zero (0) to disable this feature.
                 // In dynamic scenes, low bitrate gets low fps while high bitrate gets high fps.
-                c.rc_dropframe_thresh = 25;
+                c.rc_dropframe_thresh = DEFAULT_FRAME_DROP_THRESHOLD;
                 c.g_threads = codec_thread_num(64) as _;
                 c.g_error_resilient = VPX_ERROR_RESILIENT_DEFAULT;
                 // https://developers.google.com/media/vp9/bitrate-modes/
@@ -86,8 +91,12 @@ impl EncoderApi for VpxEncoder {
                 let (q_min, q_max) = Self::calc_q_values(config.quality);
                 c.rc_min_quantizer = q_min;
                 c.rc_max_quantizer = q_max;
-                c.rc_target_bitrate =
-                    Self::bitrate(config.width as _, config.height as _, config.quality);
+                c.rc_target_bitrate = software_target_bitrate(
+                    config.width,
+                    config.height,
+                    config.quality,
+                    BITRATE_REFERENCE_FPS,
+                );
                 // https://chromium.googlesource.com/webm/libvpx/+/refs/heads/main/vp9/common/vp9_enums.h#29
                 // https://chromium.googlesource.com/webm/libvpx/+/refs/heads/main/vp8/vp8_cx_iface.c#282
                 c.g_profile = if i444 && config.codec == VpxVideoCodecId::VP9 {
@@ -165,6 +174,9 @@ impl EncoderApi for VpxEncoder {
                     id: config.codec,
                     i444,
                     yuvfmt: Self::get_yuvfmt(config.width, config.height, i444),
+                    quality: config.quality,
+                    bitrate_fps: BITRATE_REFERENCE_FPS,
+                    keyframe_interval: config.keyframe_interval,
                 })
             }
             _ => Err(anyhow!("encoder type mismatch")),
@@ -205,9 +217,45 @@ impl EncoderApi for VpxEncoder {
         let (q_min, q_max) = Self::calc_q_values(ratio);
         c.rc_min_quantizer = q_min;
         c.rc_max_quantizer = q_max;
-        c.rc_target_bitrate = Self::bitrate(self.width as _, self.height as _, ratio);
+        c.rc_target_bitrate =
+            software_target_bitrate(self.width as _, self.height as _, ratio, self.bitrate_fps);
         call_vpx!(vpx_codec_enc_config_set(&mut self.ctx, &c));
+        self.quality = ratio;
         Ok(())
+    }
+
+    fn set_frame_rate(&mut self, fps: u32) -> ResultType<bool> {
+        let fps = fps.max(BITRATE_REFERENCE_FPS);
+        if self.bitrate_fps == fps {
+            return Ok(false);
+        }
+
+        if fps == BITRATE_REFERENCE_FPS {
+            // Clear the rate-control debt before re-enabling the frame dropper.
+            let config = crate::codec::EncoderCfg::VPX(VpxEncoderConfig {
+                width: self.width as _,
+                height: self.height as _,
+                quality: self.quality,
+                codec: self.id,
+                keyframe_interval: self.keyframe_interval,
+            });
+            let replacement = Self::new(config, self.i444)?;
+            let bitrate_changed = replacement.bitrate() != self.bitrate();
+            *self = replacement;
+            return Ok(bitrate_changed);
+        }
+
+        let mut c = unsafe { *self.ctx.config.enc.to_owned() };
+        let bitrate = software_target_bitrate(self.width as _, self.height as _, self.quality, fps);
+        // Keep the selected cadence in high-FPS mode. Decoder feedback can still lower it.
+        let bitrate_changed = bitrate != c.rc_target_bitrate;
+        if bitrate_changed || c.rc_dropframe_thresh != 0 {
+            c.rc_target_bitrate = bitrate;
+            c.rc_dropframe_thresh = 0;
+            call_vpx!(vpx_codec_enc_config_set(&mut self.ctx, &c));
+        }
+        self.bitrate_fps = fps;
+        Ok(bitrate_changed)
     }
 
     fn bitrate(&self) -> u32 {
@@ -314,11 +362,6 @@ impl VpxEncoder {
             pts: frame.pts,
             ..Default::default()
         }
-    }
-
-    fn bitrate(width: u32, height: u32, ratio: f32) -> u32 {
-        let bitrate = base_bitrate(width, height) as f32;
-        (bitrate * ratio) as u32
     }
 
     #[inline]
@@ -600,3 +643,53 @@ impl Drop for Image {
 }
 
 unsafe impl Send for vpx_codec_ctx_t {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vpx_rate_control_follows_the_effective_frame_rate_and_current_quality() {
+        for codec in [VpxVideoCodecId::VP8, VpxVideoCodecId::VP9] {
+            let config = crate::codec::EncoderCfg::VPX(VpxEncoderConfig {
+                width: 640,
+                height: 480,
+                quality: 1.0,
+                codec,
+                keyframe_interval: None,
+            });
+            let mut encoder = VpxEncoder::new(config, false).unwrap();
+            let standard_bitrate = encoder.bitrate();
+
+            assert!(!encoder.set_frame_rate(30).unwrap());
+            assert!(encoder.set_frame_rate(120).unwrap());
+            assert_eq!(encoder.bitrate(), standard_bitrate * 2);
+            assert_eq!(unsafe { (*encoder.ctx.config.enc).rc_dropframe_thresh }, 0);
+            assert!(!encoder.set_frame_rate(120).unwrap());
+
+            encoder.set_quality(0.5).unwrap();
+            assert_eq!(encoder.bitrate(), standard_bitrate);
+            assert!(encoder.set_frame_rate(90).unwrap());
+            assert_eq!(encoder.bitrate(), standard_bitrate * 3 / 4);
+            let pixels = vec![128; 640 * 480 * 3 / 2];
+            encoder
+                .encode_to_message(EncodeInput::YUV(&pixels), 0)
+                .unwrap();
+
+            assert!(encoder.set_frame_rate(60).unwrap());
+            assert_eq!(encoder.bitrate(), standard_bitrate / 2);
+            assert_eq!(
+                unsafe { (*encoder.ctx.config.enc).rc_dropframe_thresh },
+                DEFAULT_FRAME_DROP_THRESHOLD,
+            );
+            let frame = encoder
+                .encode_to_message(EncodeInput::YUV(&pixels), 12)
+                .unwrap();
+            let frames = match codec {
+                VpxVideoCodecId::VP8 => &frame.vp8s().frames,
+                VpxVideoCodecId::VP9 => &frame.vp9s().frames,
+            };
+            assert!(frames[0].key);
+        }
+    }
+}

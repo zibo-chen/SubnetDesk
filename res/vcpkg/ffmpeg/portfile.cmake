@@ -28,6 +28,7 @@ vcpkg_from_github(
     patch/0010.disable-loading-DLLs-from-app-dir.patch
     patch/0011-android-mediacodec-encode-align-64.patch
     patch/0012-fix-macos-big-sur-CVBufferCopyAttachments.patch
+    patch/0013-macos-videotoolbox-av1.patch
 )
 
 if(SOURCE_PATH MATCHES " ")
@@ -169,8 +170,9 @@ elseif(VCPKG_TARGET_IS_OSX)
     string(APPEND OPTIONS "\
 --disable-autodetect \
 --enable-videotoolbox \
+--enable-decoder=av1 \
 --enable-encoder=h264_videotoolbox,hevc_videotoolbox \
---enable-hwaccel=h264_videotoolbox,hevc_videotoolbox \
+--enable-hwaccel=h264_videotoolbox,hevc_videotoolbox,av1_videotoolbox \
 ")
 elseif(VCPKG_TARGET_IS_IOS)
     string(APPEND OPTIONS "\

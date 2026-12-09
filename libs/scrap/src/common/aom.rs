@@ -6,7 +6,7 @@
 
 include!(concat!(env!("OUT_DIR"), "/aom_ffi.rs"));
 
-use crate::codec::{base_bitrate, codec_thread_num};
+use crate::codec::{codec_thread_num, software_target_bitrate, BITRATE_REFERENCE_FPS};
 use crate::{codec::EncoderApi, EncodeFrame, STRIDE_ALIGN};
 use crate::{common::GoogleImage, generate_call_macro, generate_call_ptr_macro, Error, Result};
 use crate::{EncodeInput, EncodeYuvFormat, Pixfmt};
@@ -16,7 +16,7 @@ use hbb_common::{
     log, ResultType,
 };
 use base::message_proto::{Chroma, EncodedVideoFrame, EncodedVideoFrames, VideoFrame};
-use std::{ptr, slice};
+use std::{marker::PhantomData, ptr, slice};
 
 generate_call_macro!(call_aom, false);
 generate_call_macro!(call_aom_allow_err, true);
@@ -54,6 +54,8 @@ pub struct AomEncoder {
     height: usize,
     i444: bool,
     yuvfmt: EncodeYuvFormat,
+    quality: f32,
+    bitrate_fps: u32,
 }
 
 // https://webrtc.googlesource.com/src/+/refs/heads/main/modules/video_coding/codecs/av1/libaom_av1_encoder.cc
@@ -116,7 +118,8 @@ mod webrtc {
         let (q_min, q_max) = AomEncoder::calc_q_values(cfg.quality);
         c.rc_min_quantizer = q_min;
         c.rc_max_quantizer = q_max;
-        c.rc_target_bitrate = AomEncoder::bitrate(cfg.width as _, cfg.height as _, cfg.quality);
+        c.rc_target_bitrate =
+            software_target_bitrate(cfg.width, cfg.height, cfg.quality, BITRATE_REFERENCE_FPS);
         c.rc_undershoot_pct = 50;
         c.rc_overshoot_pct = 50;
         c.rc_buf_initial_sz = 600;
@@ -215,6 +218,106 @@ mod webrtc {
             assert_eq!(three_threads, 2);
             assert_eq!(max_threads, 6);
         }
+
+        #[test]
+        fn software_av1_preserves_the_encoded_matrix_and_range() {
+            use crate::{ImageFormat, ImageRgb};
+
+            for (full_range, expected_rgb) in [(false, [239, 21, 121]), (true, [225, 33, 121])] {
+                let config = crate::codec::EncoderCfg::AOM(AomEncoderConfig {
+                    width: 64,
+                    height: 64,
+                    quality: 1.0,
+                    keyframe_interval: None,
+                });
+                let mut encoder = AomEncoder::new(config, false).unwrap();
+                unsafe {
+                    assert_eq!(
+                        aom_codec_control(
+                            &mut encoder.ctx,
+                            aome_enc_control_id::AV1E_SET_MATRIX_COEFFICIENTS as i32,
+                            aom_matrix_coefficients_t::AOM_CICP_MC_BT_709 as i32,
+                        ),
+                        aom_codec_err_t::AOM_CODEC_OK,
+                    );
+                    assert_eq!(
+                        aom_codec_control(
+                            &mut encoder.ctx,
+                            aome_enc_control_id::AV1E_SET_COLOR_RANGE as i32,
+                            i32::from(full_range),
+                        ),
+                        aom_codec_err_t::AOM_CODEC_OK,
+                    );
+                }
+                let layout = encoder.yuvfmt();
+                let mut planes = vec![220; layout.v + layout.stride[2] * layout.h];
+                planes[..layout.u].fill(80);
+                planes[layout.u..layout.v].fill(150);
+                let packet = encoder
+                    .encode_to_message(EncodeInput::YUV(&planes), 0)
+                    .unwrap();
+                let mut decoder = AomDecoder::new().unwrap();
+                let decoded = decoder
+                    .decode(&packet.av1s().frames[0].data)
+                    .unwrap()
+                    .next()
+                    .unwrap();
+                let mut rgb = ImageRgb::new(ImageFormat::ABGR, 64);
+                decoded.to(&mut rgb);
+                assert!(
+                    rgb.raw[..3]
+                        .iter()
+                        .zip(expected_rgb)
+                        .all(|(actual, expected)| actual.abs_diff(expected) <= 4),
+                    "expected {expected_rgb:?}, got {:?}",
+                    &rgb.raw[..3]
+                );
+            }
+        }
+
+        #[test]
+        fn av1_keeps_the_per_frame_bitrate_at_high_capture_rates() {
+            let config = crate::codec::EncoderCfg::AOM(AomEncoderConfig {
+                width: 640,
+                height: 480,
+                quality: 1.0,
+                keyframe_interval: None,
+            });
+            let mut encoder = AomEncoder::new(config, false).unwrap();
+            let standard_bitrate = encoder.bitrate();
+            assert!(!encoder.set_frame_rate(30).unwrap());
+            assert!(encoder.set_frame_rate(120).unwrap());
+            assert_eq!(encoder.bitrate(), standard_bitrate * 2);
+            assert!(!encoder.set_frame_rate(120).unwrap());
+
+            let layout = encoder.yuvfmt();
+            let mut planes = vec![128; layout.v + layout.stride[2] * layout.h];
+            for index in 0..120 {
+                planes[..layout.u].fill((index * 17 % 256) as u8);
+                let pts = index * 1000 / 120;
+                let frame = encoder
+                    .encode_to_message(EncodeInput::YUV(&planes), pts)
+                    .unwrap();
+                assert_eq!(frame.av1s().frames[0].pts, pts);
+            }
+            encoder.set_quality(0.5).unwrap();
+            assert_eq!(encoder.bitrate(), standard_bitrate);
+            planes[..layout.u].fill(200);
+            let frame = encoder
+                .encode_to_message(EncodeInput::YUV(&planes), 1000)
+                .unwrap();
+            assert_eq!(frame.av1s().frames[0].pts, 1000);
+
+            assert!(encoder.set_frame_rate(90).unwrap());
+            assert_eq!(encoder.bitrate(), standard_bitrate * 3 / 4);
+            assert!(encoder.set_frame_rate(60).unwrap());
+            assert_eq!(encoder.bitrate(), standard_bitrate / 2);
+            planes[..layout.u].fill(32);
+            let frame = encoder
+                .encode_to_message(EncodeInput::YUV(&planes), 1017)
+                .unwrap();
+            assert_eq!(frame.av1s().frames[0].pts, 1017);
+        }
     }
 }
 
@@ -245,6 +348,8 @@ impl EncoderApi for AomEncoder {
                     height: config.height as _,
                     i444,
                     yuvfmt: Self::get_yuvfmt(config.width, config.height, i444),
+                    quality: config.quality,
+                    bitrate_fps: BITRATE_REFERENCE_FPS,
                 })
             }
             _ => Err(anyhow!("encoder type mismatch")),
@@ -280,9 +385,28 @@ impl EncoderApi for AomEncoder {
         let (q_min, q_max) = Self::calc_q_values(ratio);
         c.rc_min_quantizer = q_min;
         c.rc_max_quantizer = q_max;
-        c.rc_target_bitrate = Self::bitrate(self.width as _, self.height as _, ratio);
+        c.rc_target_bitrate =
+            software_target_bitrate(self.width as _, self.height as _, ratio, self.bitrate_fps);
         call_aom!(aom_codec_enc_config_set(&mut self.ctx, &c));
+        self.quality = ratio;
         Ok(())
+    }
+
+    fn set_frame_rate(&mut self, fps: u32) -> ResultType<bool> {
+        let fps = fps.max(BITRATE_REFERENCE_FPS);
+        if fps == self.bitrate_fps {
+            return Ok(false);
+        }
+
+        let mut c = unsafe { *self.ctx.config.enc.to_owned() };
+        let bitrate = software_target_bitrate(self.width as _, self.height as _, self.quality, fps);
+        let changed = bitrate != c.rc_target_bitrate;
+        if changed {
+            c.rc_target_bitrate = bitrate;
+            call_aom!(aom_codec_enc_config_set(&mut self.ctx, &c));
+        }
+        self.bitrate_fps = fps;
+        Ok(changed)
     }
 
     fn bitrate(&self) -> u32 {
@@ -366,11 +490,6 @@ impl AomEncoder {
             pts: frame.pts,
             ..Default::default()
         }
-    }
-
-    fn bitrate(width: u32, height: u32, ratio: f32) -> u32 {
-        let bitrate = base_bitrate(width, height) as f32;
-        (bitrate * ratio) as u32
     }
 
     #[inline]
@@ -485,6 +604,17 @@ impl AomDecoder {
         Ok(Self { ctx })
     }
 
+    /// Decode a packet. The returned images borrow this decode operation.
+    ///
+    /// ```compile_fail
+    /// use scrap::aom::AomDecoder;
+    ///
+    /// fn cannot_keep_an_image_across_flush(decoder: &mut AomDecoder, packet: &[u8]) {
+    ///     let image = decoder.decode(packet).unwrap().next().unwrap();
+    ///     decoder.flush().unwrap();
+    ///     let _ = image.format();
+    /// }
+    /// ```
     pub fn decode<'a>(&'a mut self, data: &[u8]) -> Result<DecodeFrames<'a>> {
         call_aom!(aom_codec_decode(
             &mut self.ctx,
@@ -531,29 +661,23 @@ pub struct DecodeFrames<'a> {
 }
 
 impl<'a> Iterator for DecodeFrames<'a> {
-    type Item = Image;
+    type Item = Image<'a>;
     fn next(&mut self) -> Option<Self::Item> {
-        let img = unsafe { aom_codec_get_frame(self.ctx, &mut self.iter) };
-        if img.is_null() {
-            return None;
-        } else {
-            return Some(Image(img));
-        }
+        let image = unsafe { aom_codec_get_frame(self.ctx, &mut self.iter).as_ref()? };
+        Some(Image {
+            image: *image,
+            decoder: PhantomData,
+        })
     }
 }
 
-pub struct Image(*mut aom_image_t);
-impl Image {
-    #[inline]
-    pub fn new() -> Self {
-        Self(std::ptr::null_mut())
-    }
+pub struct Image<'a> {
+    // Copy the descriptor while libaom still owns the pixel planes.
+    image: aom_image_t,
+    decoder: PhantomData<&'a aom_codec_ctx_t>,
+}
 
-    #[inline]
-    pub fn is_null(&self) -> bool {
-        self.0.is_null()
-    }
-
+impl Image<'_> {
     #[inline]
     pub fn format(&self) -> aom_img_fmt_t {
         self.inner().fmt
@@ -561,11 +685,11 @@ impl Image {
 
     #[inline]
     pub fn inner(&self) -> &aom_image_t {
-        unsafe { &*self.0 }
+        &self.image
     }
 }
 
-impl GoogleImage for Image {
+impl GoogleImage for Image<'_> {
     #[inline]
     fn width(&self) -> usize {
         self.inner().d_w as _
@@ -592,13 +716,13 @@ impl GoogleImage for Image {
             _ => Chroma::I420,
         }
     }
-}
 
-impl Drop for Image {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe { aom_img_free(self.0) };
-        }
+    fn yuv_colorimetry(&self) -> (i32, bool) {
+        let image = self.inner();
+        (
+            image.mc as i32,
+            image.range == aom_color_range_t::AOM_CR_FULL_RANGE,
+        )
     }
 }
 

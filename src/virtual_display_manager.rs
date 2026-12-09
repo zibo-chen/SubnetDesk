@@ -5,6 +5,7 @@ use hbb_common::{bail, ResultType};
 //  https://github.com/rustdesk-org/RustDeskIddDriver/blob/b370aad3f50028b039aad211df60c8051c4a64d6/RustDeskIddDriver/RustDeskIddDriver.inf#LL73C1-L73C40
 pub const RUSTDESK_IDD_DEVICE_STRING: &'static str = "RustDeskIddDriver Device\0";
 pub const AMYUNI_IDD_DEVICE_STRING: &'static str = "USB Mobile Monitor Virtual Display\0";
+pub(crate) const MAX_VIRTUAL_DISPLAY_SIDE: i32 = 8192;
 
 const IDD_IMPL: &str = IDD_IMPL_AMYUNI;
 const IDD_IMPL_RUSTDESK: &str = "rustdesk_idd";
@@ -42,6 +43,13 @@ pub fn plug_in_headless() -> ResultType<()> {
     }
 }
 
+pub(crate) fn headless_driver_missing() -> ResultType<bool> {
+    match IDD_IMPL {
+        IDD_IMPL_AMYUNI => amyuni_idd::driver_missing(),
+        _ => Ok(false),
+    }
+}
+
 pub fn get_platform_additions() -> serde_json::Map<String, serde_json::Value> {
     let mut map = serde_json::Map::new();
     map.insert("idd_impl".into(), serde_json::json!(IDD_IMPL));
@@ -56,10 +64,32 @@ pub fn get_platform_additions() -> serde_json::Map<String, serde_json::Value> {
             }
         }
         IDD_IMPL_AMYUNI => {
-            let c = amyuni_idd::get_monitor_count();
-            if c > 0 {
-                map.insert("amyuni_virtual_displays".into(), serde_json::json!(c));
+            let names = amyuni_idd::active_monitor_names();
+            if !names.is_empty() {
+                map.insert(
+                    "amyuni_virtual_displays".into(),
+                    serde_json::json!(names.len()),
+                );
             }
+            map.insert(
+                "amyuni_virtual_display_names".into(),
+                serde_json::json!(names),
+            );
+            let configured_modes = amyuni_idd::configured_modes();
+            if !configured_modes.is_empty() {
+                map.insert(
+                    "amyuni_configured_modes".into(),
+                    serde_json::json!(configured_modes),
+                );
+            }
+            map.insert(
+                "virtual_display_mode_request".into(),
+                serde_json::json!(is_virtual_display_supported()),
+            );
+            map.insert(
+                "virtual_display_scale_request".into(),
+                serde_json::json!(is_virtual_display_supported()),
+            );
         }
         _ => {}
     }
@@ -381,19 +411,25 @@ pub mod rustdesk_idd {
 
 pub mod amyuni_idd {
     use super::windows;
-    use crate::platform::{reg_display_settings, win_device};
-    use hbb_common::{bail, lazy_static, log, tokio::time::Instant, ResultType};
+    use crate::platform::{self, win_device};
+    use base::config::keys;
+    use hbb_common::{anyhow, bail, config::Config, lazy_static, log, ResultType};
     use std::{
-        ptr::null_mut,
+        os::windows::process::CommandExt,
+        path::{Path, PathBuf},
+        process::{Child, Command},
         sync::{atomic, Arc, Mutex},
-        time::Duration,
+        time::{Duration, Instant},
     };
     use winapi::{
         shared::{guiddef::GUID, winerror::ERROR_NO_MORE_ITEMS},
-        um::shellapi::ShellExecuteA,
+        um::winbase::CREATE_NO_WINDOW,
     };
+    use winreg::{enums::*, RegKey};
 
     const INF_PATH: &str = r#"usbmmidd_v2\usbmmIdd.inf"#;
+    const MONITOR_MODES_KEY: &str =
+        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\WUDF\Services\usbmmIdd\Parameters\Monitors";
     const INTERFACE_GUID: GUID = GUID {
         Data1: 0xb5ffd75f,
         Data2: 0xda40,
@@ -405,7 +441,8 @@ pub mod amyuni_idd {
     const INSTALLER_EXE_FILE: &str = "deviceinstaller64.exe";
 
     lazy_static::lazy_static! {
-        static ref LOCK: Arc<Mutex<()>> = Default::default();
+        static ref DRIVER_INSTALLER: Mutex<Option<Child>> = Mutex::new(None);
+        static ref DISPLAY_CHANGES: Mutex<()> = Mutex::new(());
         static ref LAST_PLUG_IN_HEADLESS_TIME: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
     }
     const VIRTUAL_DISPLAY_MAX_COUNT: usize = 4;
@@ -417,33 +454,20 @@ pub mod amyuni_idd {
     // to-do: Maybe a better way is to add an option asking the user if plug out all virtual displays on disconnect.
     static VIRTUAL_DISPLAY_COUNT: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
 
-    fn get_deviceinstaller64_work_dir() -> ResultType<Option<Vec<u8>>> {
+    fn bundled_device_installer() -> ResultType<Option<PathBuf>> {
         let cur_exe = std::env::current_exe()?;
         let Some(cur_dir) = cur_exe.parent() else {
             bail!("Cannot get parent of current exe file.");
         };
-        let work_dir = cur_dir.join("usbmmidd_v2");
-        if !work_dir.exists() {
-            return Ok(None);
-        }
-        let exe_path = work_dir.join(INSTALLER_EXE_FILE);
-        if !exe_path.exists() {
-            return Ok(None);
-        }
-
-        let Some(work_dir) = work_dir.to_str() else {
-            bail!("Cannot convert work_dir to string.");
-        };
-        let mut work_dir2 = work_dir.as_bytes().to_vec();
-        work_dir2.push(0);
-        Ok(Some(work_dir2))
+        let executable = cur_dir.join("usbmmidd_v2").join(INSTALLER_EXE_FILE);
+        Ok(executable.is_file().then_some(executable))
     }
 
     pub fn uninstall_driver() -> ResultType<()> {
-        if let Ok(Some(work_dir)) = get_deviceinstaller64_work_dir() {
+        if let Ok(Some(executable)) = bundled_device_installer() {
             if crate::platform::windows::is_x64() {
                 log::info!("Uninstalling driver by deviceinstaller64.exe");
-                install_if_x86_on_x64(&work_dir, "remove usbmmidd")?;
+                let _installer = run_device_installer(&executable, &["remove", HARDWARE_ID])?;
                 // Sleep some time to wait for the driver to be uninstalled.
                 std::thread::sleep(Duration::from_secs(2));
                 return Ok(());
@@ -458,48 +482,45 @@ pub mod amyuni_idd {
 
     // SetupDiCallClassInstaller() will always fail if current_exe() is built as x86 and running on x64.
     // So we need to call another x64 version exe to install and uninstall the driver.
-    fn install_if_x86_on_x64(work_dir: &[u8], args: &str) -> ResultType<()> {
-        const SW_HIDE: i32 = 0;
-        let mut args = args.bytes().collect::<Vec<_>>();
-        args.push(0);
-        let mut exe_file = INSTALLER_EXE_FILE.bytes().collect::<Vec<_>>();
-        exe_file.push(0);
-        let hi = unsafe {
-            ShellExecuteA(
-                null_mut(),
-                "open\0".as_ptr() as _,
-                exe_file.as_ptr() as _,
-                args.as_ptr() as _,
-                work_dir.as_ptr() as _,
-                SW_HIDE,
-            ) as i32
+    fn run_device_installer(executable: &Path, args: &[&str]) -> ResultType<Child> {
+        let Some(directory) = executable.parent() else {
+            bail!("Cannot get parent of bundled device installer.");
         };
-        if hi <= 32 {
-            log::error!("Failed to run deviceinstaller: {}", hi);
-            bail!("Failed to run deviceinstaller.")
-        }
-        Ok(())
+        // The helper uses files beside its executable. Start it without the shell.
+        Ok(Command::new(executable)
+            .args(args)
+            .current_dir(directory)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()?)
     }
 
-    // If the driver is installed by "deviceinstaller64.exe", the driver will be installed asynchronously.
-    // The caller must wait some time before using the driver.
-    fn check_install_driver(is_async: &mut bool) -> ResultType<()> {
-        let _l = LOCK.lock().unwrap();
+    // Keep an install that outlives a capture retry window for the next retry.
+    fn check_install_driver(installer: &mut Option<Child>) -> ResultType<bool> {
+        if installer.is_some() {
+            return Ok(true);
+        }
+        if !driver_missing()? {
+            return Ok(false);
+        }
         let drivers = windows::get_display_drivers();
         if drivers
             .iter()
             .any(|(s, c)| s == super::AMYUNI_IDD_DEVICE_STRING && *c == 0)
         {
-            *is_async = false;
-            return Ok(());
+            return Ok(false);
+        }
+        if !Config::get_bool_option(keys::OPTION_ALLOW_INSTALL_VIRTUAL_DISPLAY_DRIVER) {
+            bail!("Allow virtual display driver installation in Advanced host settings on the host.");
         }
 
-        if let Ok(Some(work_dir)) = get_deviceinstaller64_work_dir() {
+        if let Ok(Some(executable)) = bundled_device_installer() {
             if crate::platform::windows::is_x64() {
                 log::info!("Installing driver by deviceinstaller64.exe");
-                install_if_x86_on_x64(&work_dir, "install usbmmidd.inf usbmmidd")?;
-                *is_async = true;
-                return Ok(());
+                *installer = Some(run_device_installer(
+                    &executable,
+                    &["install", "usbmmidd.inf", HARDWARE_ID],
+                )?);
+                return Ok(true);
             }
         }
 
@@ -517,8 +538,10 @@ pub mod amyuni_idd {
         let mut reboot_required = false;
         let _ =
             unsafe { win_device::install_driver(&inf_path, HARDWARE_ID, &mut reboot_required)? };
-        *is_async = false;
-        Ok(())
+        if reboot_required {
+            bail!("Windows must restart to finish installing the virtual display driver");
+        }
+        Ok(true)
     }
 
     pub fn reset_all() -> ResultType<()> {
@@ -565,65 +588,242 @@ pub mod amyuni_idd {
 
     // `std::thread::sleep()` with a timeout is acceptable here.
     // Because user can wait for a while to plug in a monitor.
-    fn plug_in_monitor_(
-        add: bool,
-        is_driver_async_installed: bool,
-        wait_timeout: Option<Duration>,
-    ) -> ResultType<()> {
+    fn plug_in_monitor_(installer: &mut Option<Child>, driver_starting: bool) -> ResultType<()> {
         let timeout = Duration::from_secs(3);
         let now = Instant::now();
-        let reg_connectivity_old = reg_display_settings::read_reg_connectivity();
         loop {
-            match plug_monitor_(add, wait_timeout) {
-                Ok(_) => {
-                    break;
-                }
-                Err(e) => {
-                    if is_driver_async_installed {
-                        if let win_device::DeviceError::WinApiLastErr(_, e2) = &e {
-                            if e2.raw_os_error() == Some(ERROR_NO_MORE_ITEMS as _) {
-                                if now.elapsed() < timeout {
-                                    std::thread::sleep(Duration::from_millis(100));
-                                    continue;
-                                }
-                            }
-                        }
+            if let Some(process) = installer.as_mut() {
+                if let Some(status) = process.try_wait()? {
+                    *installer = None;
+                    if !status.success() {
+                        bail!("Virtual display driver installer failed: {status}");
                     }
-                    return Err(e.into());
+                }
+            }
+            let Err(err) = plug_monitor_(true, None) else {
+                return Ok(());
+            };
+            let waiting_for_interface = driver_starting
+                && matches!(
+                    &err,
+                    win_device::DeviceError::WinApiLastErr(_, error)
+                        if error.raw_os_error() == Some(ERROR_NO_MORE_ITEMS as _)
+                );
+            if !waiting_for_interface {
+                return Err(err.into());
+            }
+            if now.elapsed() >= timeout {
+                if installer.is_some() {
+                    bail!("Virtual display driver installation is still running");
+                }
+                return Err(err.into());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn try_apply_initial_resolution(existing_names: &[String]) {
+        const WIDTH: i32 = 1920;
+        const HEIGHT: i32 = 1080;
+        let Some(name) = wait_for_new_monitor(existing_names) else {
+            return;
+        };
+        if let Ok(current) = platform::current_resolution(&name) {
+            if current.width < WIDTH
+                && current.height < HEIGHT
+                && supports_mode(&name, WIDTH, HEIGHT)
+            {
+                if let Err(err) = platform::change_resolution(&name, WIDTH as _, HEIGHT as _) {
+                    log::debug!("Could not set initial virtual display resolution for {name}: {err}");
                 }
             }
         }
-        // Workaround for the issue that we can't set the default the resolution.
-        if let Ok(old_connectivity_old) = reg_connectivity_old {
-            std::thread::spawn(move || {
-                try_reset_resolution_on_first_plug_in(old_connectivity_old.len(), 1920, 1080);
-            });
-        }
+    }
 
+    fn virtual_monitor_names() -> Vec<String> {
+        windows::get_device_names(Some(super::AMYUNI_IDD_DEVICE_STRING))
+    }
+
+    pub(crate) fn active_monitor_names() -> Vec<String> {
+        virtual_monitor_names()
+            .into_iter()
+            .map(|name| name.trim_end_matches('\0').to_owned())
+            .collect()
+    }
+
+    pub(super) fn configured_modes() -> Vec<(i32, i32)> {
+        let Ok(key) = RegKey::predef(HKEY_LOCAL_MACHINE)
+            .open_subkey_with_flags(MONITOR_MODES_KEY, KEY_READ | KEY_WOW64_64KEY)
+        else {
+            return Vec::new();
+        };
+        read_monitor_modes(&key)
+    }
+
+    fn read_monitor_modes(key: &RegKey) -> Vec<(i32, i32)> {
+        let valid_side = 1..=super::MAX_VIRTUAL_DISPLAY_SIDE;
+        let mut modes = Vec::new();
+        for name in std::iter::once(String::new()).chain((0..10).map(|slot| slot.to_string())) {
+            let Ok(value) = key.get_value::<String, _>(name) else {
+                continue;
+            };
+            let Some((width, height)) = value.split_once(',') else {
+                continue;
+            };
+            let (Ok(width), Ok(height)) = (width.trim().parse(), height.trim().parse()) else {
+                continue;
+            };
+            if valid_side.contains(&width)
+                && valid_side.contains(&height)
+                && !modes.contains(&(width, height))
+            {
+                modes.push((width, height));
+            }
+        }
+        modes
+    }
+
+    fn wait_for_new_monitor(existing: &[String]) -> Option<String> {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(name) = newly_connected_monitor(existing, &virtual_monitor_names()) {
+                return Some(name.to_owned());
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn newly_connected_monitor<'a>(existing: &[String], current: &'a [String]) -> Option<&'a str> {
+        if current.len() != existing.len() + 1 || !existing.iter().all(|name| current.contains(name))
+        {
+            return None;
+        }
+        let mut new_names = current.iter().filter(|name| !existing.contains(name));
+        let name = new_names.next()?;
+        new_names.next().is_none().then_some(name.as_str())
+    }
+
+    fn supports_mode(name: &str, width: i32, height: i32) -> bool {
+        platform::resolutions(name)
+            .iter()
+            .any(|mode| mode.width == width && mode.height == height)
+    }
+
+    fn is_mode_active(name: &str, width: i32, height: i32) -> bool {
+        platform::current_resolution(name)
+            .is_ok_and(|mode| mode.width == width && mode.height == height)
+    }
+
+    fn wait_for_active_mode(name: &str, width: i32, height: i32) -> ResultType<()> {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !is_mode_active(name, width, height) {
+            if Instant::now() >= deadline {
+                bail!("Windows did not activate the virtual display at {width} × {height}.");
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
         Ok(())
     }
 
-    fn try_reset_resolution_on_first_plug_in(
-        old_connectivity_len: usize,
-        width: usize,
-        height: usize,
-    ) {
-        for _ in 0..10 {
-            std::thread::sleep(Duration::from_millis(300));
-            if let Ok(reg_connectivity_new) = reg_display_settings::read_reg_connectivity() {
-                if reg_connectivity_new.len() != old_connectivity_len {
-                    for name in
-                        windows::get_device_names(Some(super::AMYUNI_IDD_DEVICE_STRING)).iter()
-                    {
-                        crate::platform::change_resolution(&name, width, height).ok();
-                    }
-                    break;
-                }
+    pub fn open_with_settings<T>(
+        width: i32,
+        height: i32,
+        scale_percent: u32,
+        display_name: &str,
+        confirm_display: impl FnOnce(&str) -> ResultType<T>,
+    ) -> ResultType<(String, ResultType<u32>, T)> {
+        if !(1..=super::MAX_VIRTUAL_DISPLAY_SIDE).contains(&width)
+            || !(1..=super::MAX_VIRTUAL_DISPLAY_SIDE).contains(&height)
+        {
+            bail!("Invalid virtual display resolution: {width} × {height}");
+        }
+        if scale_percent != 0 && !(50..=500).contains(&scale_percent) {
+            bail!("Invalid virtual display scale: {scale_percent}%.");
+        }
+        // Keep capture confirmation serialized with other virtual display changes.
+        let _change = DISPLAY_CHANGES.lock().unwrap();
+        let finish = |name: &str| {
+            let scale = if scale_percent == 0 {
+                Ok(0)
+            } else {
+                crate::virtual_display_dpi::apply(name, scale_percent)
+            };
+            let name = name.trim_end_matches('\0');
+            Ok((name.to_owned(), scale, confirm_display(name)?))
+        };
+        let existing = virtual_monitor_names();
+        let unsupported =
+            || format!("The virtual display driver does not offer {width} × {height}.");
+        let apply_mode = |name: &str| {
+            if !supports_mode(name, width, height) {
+                bail!("{}", unsupported());
+            }
+            platform::change_resolution(name, width as _, height as _)?;
+            // Windows reports its recommended scale for the active resolution.
+            wait_for_active_mode(name, width, height)
+        };
+        if !display_name.is_empty() {
+            let name = existing
+                .iter()
+                .find(|name| name.trim_end_matches('\0') == display_name)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("The selected Windows virtual display is unavailable.")
+                })?;
+            if !is_mode_active(name, width, height) {
+                apply_mode(name)?;
+            }
+            return finish(name);
+        }
+        if let Some(name) = existing
+            .iter()
+            .find(|name| is_mode_active(name, width, height))
+        {
+            return finish(name);
+        }
+        if !existing.is_empty() && !existing.iter().any(|name| supports_mode(name, width, height)) {
+            bail!("{}", unsupported());
+        }
+        add_monitor(&existing)?;
+        let Some(name) = wait_for_new_monitor(&existing) else {
+            bail!("Windows did not report a newly attached virtual display.");
+        };
+        let result = apply_mode(&name).and_then(|()| finish(&name));
+        // Amyuni can only remove the last display. Roll back when the new display
+        // is still the only virtual display and at least one other screen remains.
+        if result.is_err()
+            && existing.is_empty()
+            && virtual_monitor_names().as_slice() == std::slice::from_ref(&name)
+            && windows::get_device_names(None).len() > 1
+        {
+            if let Err(cleanup_err) = plug_monitor_(false, Some(Duration::from_secs(1))) {
+                log::warn!("Could not remove virtual display after a preparation failure: {cleanup_err}");
             }
         }
+        result
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn initial_mode_targets_only_one_new_virtual_display() {
+        let existing = ["DISPLAY2".to_owned()];
+        let current = ["DISPLAY3".to_owned(), "DISPLAY2".to_owned()];
+        assert_eq!(
+            newly_connected_monitor(&existing, &current),
+            Some("DISPLAY3")
+        );
+        assert_eq!(newly_connected_monitor(&existing, &existing), None);
+        assert_eq!(newly_connected_monitor(&[], &current), None);
+        assert_eq!(
+            newly_connected_monitor(&["DISPLAY1".to_owned()], &current),
+            None
+        );
     }
 
     pub fn plug_in_headless() -> ResultType<()> {
+        let _change = DISPLAY_CHANGES.lock().unwrap();
         // An existing virtual output can temporarily disappear from capture
         // enumeration during an RDP/desktop transition. Do not add another one.
         if get_monitor_count() > 0 {
@@ -638,27 +838,30 @@ pub mod amyuni_idd {
         *tm = Some(Instant::now());
         drop(tm);
 
-        let mut is_async = false;
-        if let Err(e) = check_install_driver(&mut is_async) {
-            log::error!("Failed to install driver: {}", e);
-            bail!("Failed to install driver.");
-        }
+        add_monitor(&[])?;
+        try_apply_initial_resolution(&[]);
+        Ok(())
+    }
 
-        plug_in_monitor_(true, is_async, Some(Duration::from_millis(3_000)))
+    pub(super) fn driver_missing() -> ResultType<bool> {
+        Ok(!win_device::device_interface_present(&INTERFACE_GUID)?)
     }
 
     pub fn plug_in_monitor() -> ResultType<()> {
-        let mut is_async = false;
-        if let Err(e) = check_install_driver(&mut is_async) {
-            log::error!("Failed to install driver: {}", e);
-            bail!("Failed to install driver.");
-        }
+        let _change = DISPLAY_CHANGES.lock().unwrap();
+        let existing = virtual_monitor_names();
+        add_monitor(&existing)?;
+        try_apply_initial_resolution(&existing);
+        Ok(())
+    }
 
-        if get_monitor_count() == VIRTUAL_DISPLAY_MAX_COUNT {
+    fn add_monitor(existing: &[String]) -> ResultType<()> {
+        if existing.len() >= VIRTUAL_DISPLAY_MAX_COUNT {
             bail!("There are already {VIRTUAL_DISPLAY_MAX_COUNT} monitors plugged in.");
         }
-
-        plug_in_monitor_(true, is_async, None)
+        let mut installer = DRIVER_INSTALLER.lock().unwrap();
+        let driver_starting = check_install_driver(&mut installer)?;
+        plug_in_monitor_(&mut installer, driver_starting)
     }
 
     // `index` the display index to plug out. -1 means plug out all.
@@ -666,6 +869,7 @@ pub mod amyuni_idd {
     // `force_one` is used to forcibly plug out one virtual display managed by other processes
     //             if there're no virtual displays managed by RustDesk.
     pub fn plug_out_monitor(index: i32, force_all: bool, force_one: bool) -> ResultType<()> {
+        let _change = DISPLAY_CHANGES.lock().unwrap();
         let plug_out_all = index == super::IDD_PLUG_OUT_ALL_INDEX;
         // If `plug_out_all and force_all` is true, forcibly plug out all virtual displays.
         // Though the driver may be controlled by other processes,
@@ -752,8 +956,8 @@ mod windows {
             cfgmgr32::{CM_Get_DevNode_Status, CR_SUCCESS},
             cguid::GUID_NULL,
             setupapi::{
-                SetupDiEnumDeviceInfo, SetupDiGetClassDevsW, SetupDiGetDeviceRegistryPropertyW,
-                SP_DEVINFO_DATA,
+                SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW,
+                SetupDiGetDeviceRegistryPropertyW, SP_DEVINFO_DATA,
             },
             wingdi::{
                 DEVMODEW, DISPLAY_DEVICEW, DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICE_MIRRORING_DRIVER,
@@ -923,6 +1127,12 @@ mod windows {
             device_index += 1;
         }
 
+        if unsafe { SetupDiDestroyDeviceInfoList(device_info_set) } == FALSE {
+            hbb_common::log::warn!(
+                "Could not release display driver information: {}",
+                std::io::Error::last_os_error()
+            );
+        }
         display_drivers
     }
 }

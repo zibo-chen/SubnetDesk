@@ -16,6 +16,7 @@ import audit_win7_pe
 import audit_dart_aot
 import prepare_win7_flutter
 import package_win7_installer
+import win7_virtual_display
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOLCHAIN = "nightly-2025-08-01"  # Rust 1.90.0 nightly; rust-src is required.
@@ -138,6 +139,7 @@ def main():
     host.rename(runtime / "SubnetDesk.exe")
     shutil.copy2(ROOT / "LICENCE", runtime / "SubnetDesk-LICENSE.txt")
     shutil.copy2(sdk / "LICENSE", runtime / "Flutter-LICENSE.txt")
+    win7_virtual_display.stage(runtime, engine_archive.parent / "usbmmidd_v2.zip")
     manifest = (ROOT / "Cargo.toml").read_text(encoding="utf-8").split("[package]", 1)[1].split("\n[", 1)[0]
     version_match = re.search(r'^version\s*=\s*"([^"\n]+)"', manifest, re.MULTILINE)
     if not version_match:
@@ -150,6 +152,10 @@ def main():
         "rust_target": TARGETS[args.arch], "rust_toolchain": TOOLCHAIN,
         "ui_source_sha256": ui_metadata["source_sha256"],
         "engine": prepare_win7_flutter.ENGINE, "engine_dll_sha256": expected,
+        "virtual_display_driver": {
+            "minimum_windows_build": 19041,
+            "archive_sha256": win7_virtual_display.ARCHIVE_SHA256,
+        },
         "source_commit": os.environ.get("GITHUB_SHA") or subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
         "run": os.environ.get("GITHUB_SERVER_URL", "https://github.com") + "/" +
@@ -167,6 +173,9 @@ def main():
                 raise RuntimeError("Unexpected shared object in the Windows package: " + str(path))
             snapshots.append(audit_dart_aot.inspect(path))
         if path.suffix.lower() in (".exe", ".dll"):
+            # Windows 10+ loads this separately verified UMDF driver on demand.
+            if path.relative_to(runtime) == win7_virtual_display.DRIVER_DLL:
+                continue
             report = audit_win7_pe.inspect(path)
             report["errors"] = audit_win7_pe.violations(report, "x64")
             reports.append(report)

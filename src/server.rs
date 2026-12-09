@@ -482,7 +482,12 @@ pub async fn start_server(is_server: bool, no_server: bool) {
         input_service::fix_key_down_timeout_loop();
         #[cfg(target_os = "linux")]
         if input_service::wayland_use_uinput() {
-            allow_err!(input_service::setup_uinput(0, 1920, 0, 1080).await);
+            if let Err(err) = input_service::setup_uinput(0, 1920, 0, 1080).await {
+                log::error!("Cannot initialize Wayland input: {err}");
+                if crate::is_wayland_greeter() {
+                    return;
+                }
+            }
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if !crate::desktop_runtime::is_host() {

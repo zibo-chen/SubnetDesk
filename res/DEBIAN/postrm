@@ -3,6 +3,11 @@
 set -e
 
 case $1 in
+    remove)
+        if [ "${DPKG_MAINTSCRIPT_PACKAGE:-}" = subnetdesk-unattended-wayland ] && [ -d /run/systemd/system ]; then
+            systemctl daemon-reload || true
+        fi
+        ;;
     purge)
 		rm -rf /root/.config/subnetdesk || true
         ;;

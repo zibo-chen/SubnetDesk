@@ -7,6 +7,19 @@ case $1 in
 		INITSYS=$(ls -al /proc/1/exe | awk -F' ' '{print $NF}' | awk -F'/' '{print $NF}')
 
 		if [ "systemd" == "${INITSYS}" ]; then
+			if [ "$1" = remove ] && [ -f /lib/systemd/system/subnetdesk-wayland-drm.service ]; then
+				# list-unit-files can show only the template, even when instances are enabled.
+				{
+					find /etc/systemd/system /run/systemd/system -maxdepth 2 -type l \
+						-name 'subnetdesk-wayland-greeter@?*.service' -printf '%f\n'
+					systemctl list-units 'subnetdesk-wayland-greeter@?*.service' \
+						--all --type=service --plain --no-legend --no-pager | awk '{print $1}'
+				} | sort -u | while read -r unit; do
+					systemctl disable --now "$unit" || true
+					systemctl disable --runtime "$unit" || true
+				done
+				systemctl disable --now subnetdesk-wayland-drm.service || true
+			fi
 			systemctl stop subnetdesk || true
 			systemctl disable subnetdesk || true
 			rm -f /etc/systemd/system/subnetdesk.service \

@@ -1,0 +1,14 @@
+[Unit]
+Description=SubnetDesk experimental Wayland DRM capture
+Wants=systemd-logind.service
+After=systemd-logind.service
+
+[Service]
+ExecStart=/usr/share/subnetdesk/subnetdesk --wayland-drm-service
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

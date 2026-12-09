@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter_hbb/common/widgets/lan_proxy_settings.dart';
 import 'package:flutter_hbb/common/widgets/setting_widgets.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_home_page.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
@@ -84,6 +85,12 @@ class _SettingsState extends State<SettingsPage> {
               leading: const Icon(Icons.lan),
               onPressed: (context) => showLanSettingsDialog(context),
             ),
+            if (!isWeb && !bind.isIncomingOnly())
+              SettingsTile(
+                title: Text(translate('Socks5 Proxy')),
+                leading: const Icon(Icons.router_outlined),
+                onPressed: (context) => showLanProxySettings(context),
+              ),
             if (isAndroid && !bind.isIncomingOnly())
               SettingsTile(
                 title: Text(subnetText(context, '已保存的 LAN 凭据', 'Saved LAN credentials')),

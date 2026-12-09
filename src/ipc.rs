@@ -91,6 +91,7 @@ use std::{
 
 // IPC actions here.
 pub const IPC_ACTION_CLOSE: &str = "close";
+pub(crate) const LAN_SERVER_RUNTIME_KEY: &str = "lan-server-runtime";
 #[cfg(target_os = "windows")]
 const PORTABLE_SERVICE_IPC_HANDSHAKE_TIMEOUT_MS: u64 = 3_000;
 #[cfg(target_os = "windows")]
@@ -167,6 +168,9 @@ pub enum FS {
         id: i32,
         file_num: i32,
         files: Vec<(String, u64)>,
+        // Older connection managers exchange file names and times only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_sizes: Option<Vec<u64>>,
         overwrite_detection: bool,
         total_size: u64,
         conn_id: i32,
@@ -201,6 +205,8 @@ pub enum FS {
         last_modified: u64,
         is_upload: bool,
         is_resume: bool,
+        #[serde(default)]
+        supports_large_resume_offset: bool,
     },
     SendConfirm(Vec<u8>),
     Rename {
@@ -227,6 +233,8 @@ pub enum FS {
         file_num: i32,
         skip: bool,
         offset_blk: u32,
+        #[serde(default)]
+        resume_offset_bytes: u64,
         conn_id: i32,
     },
     ReadAllFiles {
@@ -702,18 +710,7 @@ pub async fn new_listener(postfix: &str) -> ResultType<Incoming> {
 }
 
 pub struct CheckIfRestart {
-    stop_service: String,
-    lan_listen_addresses: String,
-    lan_listen_port: String,
-    lan_allowed_networks: String,
-    web_access_enabled: String,
-    web_listen_port: String,
-    web_certificate_path: String,
-    web_private_key_path: String,
-    web_listen_addresses: String,
-    web_allowed_networks: String,
-    web_allowed_hosts: String,
-    web_permission_profile: String,
+    listener_options: crate::lan_server::ListenerOptions,
     audio_input: String,
     voice_call_input: String,
 }
@@ -721,18 +718,7 @@ pub struct CheckIfRestart {
 impl CheckIfRestart {
     pub fn new() -> CheckIfRestart {
         CheckIfRestart {
-            stop_service: Config::get_option("stop-service"),
-            lan_listen_addresses: Config::get_option("lan-listen-addresses"),
-            lan_listen_port: Config::get_option("lan-listen-port"),
-            lan_allowed_networks: Config::get_option("lan-allowed-networks"),
-            web_access_enabled: Config::get_option("web-access-enabled"),
-            web_listen_port: Config::get_option("web-listen-port"),
-            web_certificate_path: Config::get_option("web-certificate-path"),
-            web_private_key_path: Config::get_option("web-private-key-path"),
-            web_listen_addresses: Config::get_option("web-listen-addresses"),
-            web_allowed_networks: Config::get_option("web-allowed-networks"),
-            web_allowed_hosts: Config::get_option("web-allowed-hosts"),
-            web_permission_profile: Config::get_option("web-permission-profile"),
+            listener_options: crate::lan_server::ListenerOptions::current(),
             audio_input: Config::get_option("audio-input"),
             voice_call_input: Config::get_option("voice-call-input"),
         }
@@ -740,19 +726,7 @@ impl CheckIfRestart {
 }
 impl Drop for CheckIfRestart {
     fn drop(&mut self) {
-        if self.stop_service != Config::get_option("stop-service")
-            || self.lan_listen_addresses != Config::get_option("lan-listen-addresses")
-            || self.lan_listen_port != Config::get_option("lan-listen-port")
-            || self.lan_allowed_networks != Config::get_option("lan-allowed-networks")
-            || self.web_access_enabled != Config::get_option("web-access-enabled")
-            || self.web_listen_port != Config::get_option("web-listen-port")
-            || self.web_certificate_path != Config::get_option("web-certificate-path")
-            || self.web_private_key_path != Config::get_option("web-private-key-path")
-            || self.web_listen_addresses != Config::get_option("web-listen-addresses")
-            || self.web_allowed_networks != Config::get_option("web-allowed-networks")
-            || self.web_allowed_hosts != Config::get_option("web-allowed-hosts")
-            || self.web_permission_profile != Config::get_option("web-permission-profile")
-        {
+        if self.listener_options != crate::lan_server::ListenerOptions::current() {
             crate::lan_server::LanServer::restart();
         }
         if self.audio_input != Config::get_option("audio-input") {
@@ -839,7 +813,17 @@ async fn handle(data: Data, stream: &mut Connection) {
         Data::Config((name, value)) => match value {
             None => {
                 let value;
-                if name == "fingerprint" {
+                if name == LAN_SERVER_RUNTIME_KEY {
+                    value = match serde_json::to_string(
+                        &crate::lan_server::LanServer::runtime_status(),
+                    ) {
+                        Ok(snapshot) => Some(snapshot),
+                        Err(err) => {
+                            log::warn!("Could not serialize LAN server status: {err}");
+                            None
+                        }
+                    };
+                } else if name == "fingerprint" {
                     value = Some(hbb_common::lan::device_fingerprint(
                         &Config::get_key_pair().1,
                     ));
@@ -970,29 +954,43 @@ async fn handle(data: Data, stream: &mut Connection) {
             }
         }
         Data::WaylandScreencastRestoreToken((key, value)) => {
-            let v = if value == "get" {
-                let opt = get_local_option(key.clone());
-                #[cfg(not(target_os = "linux"))]
-                {
-                    Some(opt)
+            #[cfg(target_os = "linux")]
+            let v = {
+                use scrap::wayland::pipewire;
+
+                if key != pipewire::RESTORE_TOKEN_CONF_KEY {
+                    return;
                 }
-                #[cfg(target_os = "linux")]
-                {
-                    let v = if opt.is_empty() {
-                        if scrap::wayland::pipewire::is_rdp_session_hold() {
-                            "fake token".to_string()
-                        } else {
-                            "".to_owned()
+                match value.as_str() {
+                    "get" => match tokio::task::spawn_blocking(pipewire::has_saved_screen_selection)
+                        .await
+                    {
+                        Ok(Ok(true)) => Some("true".to_owned()),
+                        Ok(Ok(false)) => Some(String::new()),
+                        Ok(Err(error)) => {
+                            log::warn!("Cannot read the Wayland screen selection: {error}");
+                            Some(String::new())
                         }
-                    } else {
-                        opt
-                    };
-                    Some(v)
+                        Err(error) => {
+                            log::warn!("Cannot check the Wayland screen selection: {error}");
+                            Some(String::new())
+                        }
+                    },
+                    "clear" => Some(
+                        match tokio::task::spawn_blocking(pipewire::clear_screen_selection).await {
+                            Ok(Ok(())) => String::new(),
+                            Ok(Err(error)) => error.to_string(),
+                            Err(error) => error.to_string(),
+                        },
+                    ),
+                    _ => None,
                 }
+            };
+            #[cfg(not(target_os = "linux"))]
+            let v = if value == "get" {
+                Some(get_local_option(key.clone()))
             } else if value == "clear" {
                 set_local_option(key.clone(), "".to_owned());
-                #[cfg(target_os = "linux")]
-                scrap::wayland::pipewire::close_session();
                 Some("".to_owned())
             } else {
                 None

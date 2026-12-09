@@ -22,9 +22,12 @@ Future<void> openFavorites(
   FavoriteGroupModel model, {
   Future<UndoDeviceAddress> Function(WorkspaceDevice, String, bool)?
   onEditAddress,
+  Future<void> Function(WorkspaceDevice, String)? onRenameDevice,
   double scale = 1,
   bool allSources = false,
+  List<WorkspaceDevice>? savedDevices,
 }) async {
+  final saved = savedDevices ?? devices();
   await tester.pumpWidget(
     MaterialApp(
       theme: SubnetPalette.apply(ThemeData()),
@@ -36,9 +39,9 @@ Future<void> openFavorites(
         child: AnimatedBuilder(
           animation: model,
           builder: (_, __) => LanWorkspace(
-            nearby: allSources ? devices() : const [],
-            recent: allSources ? devices() : const [],
-            favorites: devices(),
+            nearby: allSources ? saved : const [],
+            recent: allSources ? saved : const [],
+            favorites: saved,
             groups: model.groups,
             groupFor: model.groupIdForPeer,
             onAssignGroups: model.setPeerGroups,
@@ -48,8 +51,9 @@ Future<void> openFavorites(
             onRenameGroup: model.renameGroup,
             onDeleteGroup: model.deleteGroup,
             onEditAddress: onEditAddress,
+            onRenameDevice: onRenameDevice,
             onConnect: (_, __) {},
-            onFavorite: (_) {},
+            onFavorite: (_, __) {},
             onRefresh: () {},
             onSettings: () {},
           ),
@@ -64,6 +68,218 @@ Future<void> openFavorites(
 }
 
 void main() {
+  testWidgets('recent devices and favorites keep separate ports on one IP', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(966, 677));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final saved = [
+      for (final port in [21118, 21119])
+        WorkspaceDevice(
+          id: fingerprint(port),
+          fingerprint: fingerprint(port),
+          name: 'Workstation',
+          address: '192.0.2.1:$port',
+        ),
+    ];
+    final connected = <(String, String)>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: LanWorkspace(
+          nearby: saved,
+          recent: saved,
+          favorites: saved,
+          onConnect: (device, _) =>
+              connected.add((device.id, device.connectionAddress)),
+          onFavorite: (_, __) {},
+          onRefresh: () {},
+          onSettings: () {},
+        ),
+      ),
+    );
+    await tester.tap(find.byKey(const ValueKey('workspace-nav-1')));
+    await tester.pumpAndSettle();
+    for (final source in ['Recent', 'Favorites']) {
+      await tester.tap(find.widgetWithText(ChoiceChip, source));
+      await tester.pumpAndSettle();
+      for (final device in saved) {
+        final row = find.byKey(ValueKey('device-row-${device.id}'));
+        expect(row, findsOneWidget);
+        expect(
+          find.descendant(of: row, matching: find.text(device.displayAddress)),
+          findsOneWidget,
+        );
+        await tester.tap(row);
+      }
+    }
+    final expected = saved.map((device) => (device.id, device.address));
+    expect(connected, [...expected, ...expected]);
+  });
+
+  testWidgets('mobile can switch between all, favorite, and recent devices', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final [first, second, other] = devices().take(3).toList();
+    final model = FavoriteGroupModel(read: () => '', write: (_) {});
+    model.createGroup('Office');
+    model.setPeerGroup(first.id, model.groups.first.id);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: LanWorkspace(
+          mobile: true,
+          nearby: [other],
+          recent: [first, second, other],
+          favorites: [first, second],
+          groups: model.groups,
+          groupFor: model.groupIdForPeer,
+          onConnect: (_, __) {},
+          onFavorite: (_, __) {},
+          onRefresh: () {},
+          onSettings: () {},
+        ),
+      ),
+    );
+    await tester.tap(find.byKey(const ValueKey('workspace-nav-1')));
+    await tester.pumpAndSettle();
+
+    final selector = find.byKey(
+      const ValueKey('workspace-mobile-device-source'),
+    );
+    final otherRow = find.byKey(ValueKey('device-row-${other.id}'));
+    expect(otherRow, findsOneWidget);
+    for (final source in ['Favorites', 'Recent connections']) {
+      await tester.tap(selector);
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(PopupMenuItem<int>, source));
+      await tester.pumpAndSettle();
+      expect(find.byKey(ValueKey('device-row-${first.id}')), findsOneWidget);
+      expect(find.byKey(ValueKey('device-row-${second.id}')), findsOneWidget);
+      expect(otherRow, source == 'Favorites' ? findsNothing : findsOneWidget);
+    }
+
+    Future<void> showFavorites() async {
+      await tester.tap(selector);
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(PopupMenuItem<int>, 'Favorites'));
+      await tester.pumpAndSettle();
+    }
+
+    final secondRow = find.byKey(ValueKey('device-row-${second.id}'));
+    await showFavorites();
+    await tester.tap(find.widgetWithText(ChoiceChip, 'Office'));
+    await tester.pumpAndSettle();
+    expect(secondRow, findsNothing);
+    await showFavorites();
+    expect(secondRow, findsOneWidget);
+  });
+
+  testWidgets(
+    'the Favorites source shows every group after using a group filter',
+    (tester) async {
+      tester.view.physicalSize = const Size(1440, 1000);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final model = FavoriteGroupModel(read: () => '', write: (_) {});
+      model.createGroup('Office');
+      final saved = devices().take(2).toList();
+      final [first, second] = saved;
+      model.setPeerGroup(first.id, model.groups.first.id);
+      await openFavorites(tester, model, allSources: true, savedDevices: saved);
+      final firstRow = find.byKey(ValueKey('device-row-${first.id}'));
+      final secondRow = find.byKey(ValueKey('device-row-${second.id}'));
+      final office = find.widgetWithText(TextButton, 'Office');
+      final favorites = find.widgetWithText(ChoiceChip, 'Favorites');
+      final recent = find.widgetWithText(ChoiceChip, 'Recent');
+
+      for (final switchViaRecent in [false, true]) {
+        await tester.tap(office);
+        await tester.pumpAndSettle();
+        expect(firstRow, findsOneWidget);
+        expect(secondRow, findsNothing);
+        if (switchViaRecent) {
+          await tester.tap(recent);
+          await tester.pumpAndSettle();
+          expect(secondRow, findsOneWidget);
+        }
+        await tester.tap(favorites);
+        await tester.pumpAndSettle();
+        expect(firstRow, findsOneWidget);
+        expect(secondRow, findsOneWidget);
+      }
+      expect(model.groupIdForPeer(first.id), model.groups.first.id);
+      expect(model.groupIdForPeer(second.id), isNull);
+    },
+  );
+
+  testWidgets(
+    'Favorites opens with all device statuses after switching sources',
+    (tester) async {
+      tester.view.physicalSize = const Size(1440, 1000);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final saved = devices().take(3).toList();
+      await openFavorites(
+        tester,
+        FavoriteGroupModel(read: () => '', write: (_) {}),
+        allSources: true,
+        savedDevices: saved,
+      );
+      final nearby = find.widgetWithText(ChoiceChip, 'Nearby');
+      final favorites = find.widgetWithText(ChoiceChip, 'Favorites');
+      final status = find.byType(DropdownButtonFormField<String>).first;
+      await tester.tap(nearby);
+      await tester.pumpAndSettle();
+      await tester.tap(status);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Reachable').last);
+      await tester.pumpAndSettle();
+
+      Finder row(WorkspaceDevice device) =>
+          find.byKey(ValueKey('device-row-${device.id}'));
+      expect(row(saved.first), findsNothing);
+      expect(row(saved[1]), findsNothing);
+      expect(row(saved[2]), findsOneWidget);
+
+      await tester.tap(favorites);
+      await tester.pumpAndSettle();
+      for (final device in saved) {
+        expect(row(device), findsOneWidget);
+      }
+      expect(tester.state<FormFieldState<String>>(status).value, 'all');
+    },
+  );
+
+  testWidgets('renaming one favorite targets only its fingerprint', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final changes = <String, String>{};
+    await openFavorites(
+      tester,
+      FavoriteGroupModel(read: () => '', write: (_) {}),
+      onRenameDevice: (device, alias) async => changes[device.id] = alias,
+    );
+    await tester.tap(find.byKey(ValueKey('device-actions-${fingerprint(1)}')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Rename device'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextFormField), '  Test laptop  ');
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(changes, {fingerprint(1): 'Test laptop'});
+    expect(
+      find.byKey(ValueKey('device-row-${fingerprint(0)}')),
+      findsOneWidget,
+    );
+  });
+
   testWidgets('source tabs retain the same desktop layout', (tester) async {
     tester.view.physicalSize = const Size(1440, 1000);
     tester.view.devicePixelRatio = 1;

@@ -32,6 +32,7 @@ class WorkspaceDevice {
     this.platform = '',
     this.deviceType = '',
     this.hostname = '',
+    this.alias = '',
     this.online,
     this.fingerprint = '',
     this.address = '',
@@ -42,7 +43,7 @@ class WorkspaceDevice {
   final String id;
   final String name;
   final String platform;
-  final String deviceType, hostname;
+  final String deviceType, hostname, alias;
   final bool? online;
   final String fingerprint;
   final String address, addressSource;
@@ -75,6 +76,7 @@ class WorkspaceDevice {
     platform: peer.platform,
     deviceType: peer.deviceType,
     hostname: peer.hostname,
+    alias: peer.alias,
     online: peer.online,
     fingerprint: peer.fingerprint,
     address: peer.address,
@@ -268,38 +270,32 @@ class _LanWorkspacePageState extends State<LanWorkspacePage>
     }
   }
 
-  Future<void> _favorite(WorkspaceDevice device) async {
+  Future<void> _favorite(WorkspaceDevice device, bool favorite) async {
     try {
-      final ids = (await bind.mainGetFav()).toSet();
       final id = device.fingerprint.isNotEmpty
           ? device.fingerprint.toLowerCase()
           : device.id;
-      if (!isDeviceFingerprint(id) && !ids.contains(id)) {
-        if (mounted) {
-          showToast(
-            subnetText(
-              context,
-              '请先连接并确认设备指纹',
-              'Connect and verify the device fingerprint first',
-            ),
-          );
-        }
-        return;
-      }
-      if (!ids.remove(id)) ids.add(id);
-      await bind.mainStoreFav(favs: ids.toList());
-      if (!ids.contains(device.id)) favoriteGroupModel.removePeer(device.id);
+      final selected = await bind.mainSetLanFavorite(id: id, favorite: favorite);
+      if (!selected) favoriteGroupModel.removePeer(id);
       await bind.mainLoadFavPeers();
     } catch (error) {
       debugPrint('Updating favorite failed: $error');
-      if (mounted)
+      if (mounted) {
+        final unverified = error.toString().contains('unverified_device');
         showToast(
-          subnetText(
-            context,
-            '无法保存收藏，请重试',
-            'Could not save favorites. Try again.',
-          ),
+          unverified
+              ? subnetText(
+                  context,
+                  '请先连接并确认设备指纹',
+                  'Connect and verify the device fingerprint first',
+                )
+              : subnetText(
+                  context,
+                  '无法保存收藏，请重试',
+                  'Could not save favorites. Try again.',
+                ),
         );
+      }
     }
   }
 
@@ -361,6 +357,10 @@ class _LanWorkspacePageState extends State<LanWorkspacePage>
       onAssignGroups: favoriteGroupModel.setPeerGroups,
       captureGroupUndo: favoriteGroupModel.captureUndo,
       onEditAddress: _editAddress,
+      onRenameDevice: (device, alias) async {
+        await bind.mainSetPeerAlias(id: device.id, alias: alias);
+        if (mounted) _refresh();
+      },
       onCreateGroup: favoriteGroupModel.createGroup,
       onRenameGroup: favoriteGroupModel.renameGroup,
       onDeleteGroup: favoriteGroupModel.deleteGroup,
@@ -414,6 +414,7 @@ class LanWorkspace extends StatefulWidget {
     this.onAssignGroups,
     this.captureGroupUndo,
     this.onEditAddress,
+    this.onRenameDevice,
     this.onCreateGroup,
     this.onRenameGroup,
     this.onDeleteGroup,
@@ -425,7 +426,7 @@ class LanWorkspace extends StatefulWidget {
   });
   final List<WorkspaceDevice> nearby, recent, favorites;
   final void Function(WorkspaceDevice, LanTool) onConnect;
-  final ValueChanged<WorkspaceDevice> onFavorite;
+  final void Function(WorkspaceDevice, bool) onFavorite;
   final VoidCallback onRefresh, onSettings;
   final bool mobile;
   final bool incomingOnly;
@@ -437,6 +438,7 @@ class LanWorkspace extends StatefulWidget {
   final bool Function() Function()? captureGroupUndo;
   final Future<UndoDeviceAddress> Function(WorkspaceDevice, String, bool)?
   onEditAddress;
+  final Future<void> Function(WorkspaceDevice, String)? onRenameDevice;
   final bool Function(String)? onCreateGroup, onDeleteGroup;
   final bool Function(String, String)? onRenameGroup;
   final ValueChanged<int>? onNavigationChanged;
@@ -585,6 +587,7 @@ class _LanWorkspaceState extends State<LanWorkspace> {
                                 ...widget.favorites,
                               ].where((d) => d.id == _detail!.id).firstOrNull ??
                               _detail!,
+                          favorite: _favoriteIds.contains(_detail!.id),
                           compact:
                               !mobile &&
                               (constraints.maxWidth < 1000 ||
@@ -1289,11 +1292,15 @@ class _LanWorkspaceState extends State<LanWorkspace> {
                 _showDeviceInformation(device);
               }
               return;
-            case 'favorite':
-              widget.onFavorite(device);
+            case 'add-favorite':
+            case 'remove-favorite':
+              widget.onFavorite(device, value == 'add-favorite');
               return;
             case 'edit-address':
               _editDeviceAddress(device);
+              return;
+            case 'rename-device':
+              _renameDevice(device);
               return;
             case 'copy-address':
               _copy(device.connectionAddress);
@@ -1303,6 +1310,11 @@ class _LanWorkspaceState extends State<LanWorkspace> {
           }
         },
         itemBuilder: (_) => [
+          if (widget.onRenameDevice != null && _favoriteIds.contains(device.id))
+            PopupMenuItem(
+              value: 'rename-device',
+              child: Text(t('重命名设备', 'Rename device')),
+            ),
           if (widget.onEditAddress != null && isDeviceFingerprint(device.id))
             PopupMenuItem(
               value: 'edit-address',
@@ -1322,7 +1334,9 @@ class _LanWorkspaceState extends State<LanWorkspace> {
           if (!widget.mobile) ...[
             const PopupMenuDivider(),
             PopupMenuItem(
-              value: 'favorite',
+              value: _favoriteIds.contains(device.id)
+                  ? 'remove-favorite'
+                  : 'add-favorite',
               child: Text(
                 _favoriteIds.contains(device.id)
                     ? t('取消收藏', 'Remove favorite')
@@ -1340,6 +1354,45 @@ class _LanWorkspaceState extends State<LanWorkspace> {
           ],
         ],
       );
+
+  Future<void> _renameDevice(WorkspaceDevice device) async {
+    var alias = device.alias;
+    final updated = await showDialog<String>(
+      context: context,
+      builder: (context) {
+        void submit() => Navigator.pop(context, alias.trim());
+        return AlertDialog(
+          title: Text(t('重命名设备', 'Rename device')),
+          content: TextFormField(
+            initialValue: alias,
+            autofocus: true,
+            decoration: InputDecoration(
+              labelText: t('设备备注', 'Device alias'),
+              hintText: device.hostname,
+            ),
+            onChanged: (value) => alias = value,
+            onFieldSubmitted: (_) => submit(),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: Text(t('取消', 'Cancel')),
+            ),
+            ElevatedButton(onPressed: submit, child: Text(t('保存', 'Save'))),
+          ],
+        );
+      },
+    );
+    if (!mounted || updated == null || updated == device.alias) return;
+    try {
+      await widget.onRenameDevice?.call(device, updated);
+    } catch (error) {
+      debugPrint('Renaming device failed: $error');
+      if (mounted) {
+        showToast(t('无法重命名设备，请重试', 'Could not rename the device. Try again.'));
+      }
+    }
+  }
 
   void _groupUndoNotice(String message, bool Function()? undo) {
     ScaffoldMessenger.of(context).showSnackBar(
@@ -1812,6 +1865,12 @@ class _LanWorkspaceState extends State<LanWorkspace> {
       );
     }
     final devices = _listedDevices;
+    final sourceLabels = [
+      t('附近的设备', 'Nearby devices'),
+      t('收藏', 'Favorites'),
+      t('全部设备', 'All devices'),
+      t('最近连接', 'Recent connections'),
+    ];
     return Padding(
       padding: EdgeInsets.symmetric(horizontal: widget.mobile ? 16 : 32),
       child: Center(
@@ -1859,17 +1918,42 @@ class _LanWorkspaceState extends State<LanWorkspace> {
                                   runSpacing: 4,
                                   crossAxisAlignment: WrapCrossAlignment.center,
                                   children: [
-                                    Text(
-                                      _isFavorite
-                                          ? t('收藏', 'Favorites')
-                                          : _filter == 0
-                                          ? t('附近的设备', 'Nearby devices')
-                                          : _filter == 3
-                                          ? t('最近连接', 'Recent connections')
-                                          : t('全部设备', 'All devices'),
-                                      style: TextStyle(
-                                        fontSize: widget.mobile ? 24 : 28,
-                                        fontWeight: FontWeight.w600,
+                                    PopupMenuButton<int>(
+                                      key: const ValueKey(
+                                        'workspace-mobile-device-source',
+                                      ),
+                                      tooltip: t(
+                                        '切换设备列表',
+                                        'Choose device list',
+                                      ),
+                                      initialValue: _filter,
+                                      onSelected: (value) {
+                                        setState(() {
+                                          _filter = value;
+                                          _group = null;
+                                        });
+                                      },
+                                      itemBuilder: (_) => [
+                                        for (final source in [2, 0, 3, 1])
+                                          PopupMenuItem<int>(
+                                            value: source,
+                                            child: Text(sourceLabels[source]),
+                                          ),
+                                      ],
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Flexible(
+                                            child: Text(
+                                              sourceLabels[_filter],
+                                              style: const TextStyle(
+                                                fontSize: 24,
+                                                fontWeight: FontWeight.w600,
+                                              ),
+                                            ),
+                                          ),
+                                          const Icon(Icons.expand_more_rounded),
+                                        ],
                                       ),
                                     ),
                                     Text(
@@ -2275,6 +2359,7 @@ class _LanWorkspaceState extends State<LanWorkspace> {
 
   Widget _deviceDetail(
     WorkspaceDevice device, {
+    required bool favorite,
     bool compact = false,
   }) => Padding(
     padding: EdgeInsets.symmetric(
@@ -2305,12 +2390,12 @@ class _LanWorkspaceState extends State<LanWorkspace> {
               ),
             ),
             IconButton(
-              tooltip: _favoriteIds.contains(device.id)
+              tooltip: favorite
                   ? t('取消收藏', 'Remove favorite')
                   : t('收藏设备', 'Favorite device'),
-              onPressed: () => widget.onFavorite(device),
+              onPressed: () => widget.onFavorite(device, !favorite),
               icon: Icon(
-                _favoriteIds.contains(device.id)
+                favorite
                     ? Icons.star_rounded
                     : Icons.star_outline_rounded,
               ),

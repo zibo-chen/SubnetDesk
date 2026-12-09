@@ -49,7 +49,8 @@ pub enum DeviceError {
 impl DeviceError {
     #[inline]
     fn new_api_last_err(api: &str) -> Self {
-        Self::WinApiLastErr(api.to_string(), io::Error::last_os_error())
+        let error = io::Error::last_os_error();
+        Self::WinApiLastErr(api.to_string(), error)
     }
 }
 
@@ -58,7 +59,7 @@ struct DeviceInfo(HDEVINFO);
 impl DeviceInfo {
     fn setup_di_create_device_info_list(class_guid: &mut GUID) -> Result<Self, DeviceError> {
         let dev_info = unsafe { SetupDiCreateDeviceInfoList(class_guid, null_mut()) };
-        if dev_info == null_mut() {
+        if dev_info == INVALID_HANDLE_VALUE {
             return Err(DeviceError::new_api_last_err("SetupDiCreateDeviceInfoList"));
         }
 
@@ -80,7 +81,7 @@ impl DeviceInfo {
                 null_mut(),
             )
         };
-        if dev_info == null_mut() {
+        if dev_info == INVALID_HANDLE_VALUE {
             return Err(DeviceError::new_api_last_err("SetupDiGetClassDevsExW"));
         }
         Ok(Self(dev_info))
@@ -353,9 +354,10 @@ pub unsafe fn device_io_control(
         &mut bytes_returned,
         null_mut(),
     );
+    let error = (result == FALSE).then(|| DeviceError::new_api_last_err("DeviceIoControl"));
     CloseHandle(h_device);
-    if result == FALSE {
-        return Err(DeviceError::new_api_last_err("DeviceIoControl"));
+    if let Some(error) = error {
+        return Err(error);
     }
     if outbuf_max_len > 0 {
         outbuf.set_len(bytes_returned as _);
@@ -365,28 +367,53 @@ pub unsafe fn device_io_control(
     }
 }
 
-unsafe fn get_device_path(interface_guid: &GUID) -> Result<Vec<u16>, DeviceError> {
+pub(crate) fn device_interface_present(interface_guid: &GUID) -> Result<bool, DeviceError> {
     let dev_info = DeviceInfo::setup_di_get_class_devs_ex_w(
         interface_guid,
         DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
     )?;
+    match first_device_interface(&dev_info, interface_guid) {
+        Ok(_) => Ok(true),
+        Err(DeviceError::WinApiLastErr(_, error))
+            if error.raw_os_error() == Some(ERROR_NO_MORE_ITEMS as _) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn first_device_interface(
+    dev_info: &DeviceInfo,
+    interface_guid: &GUID,
+) -> Result<SP_DEVICE_INTERFACE_DATA, DeviceError> {
     let mut device_interface_data = SP_DEVICE_INTERFACE_DATA {
         cbSize: std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as _,
         InterfaceClassGuid: *interface_guid,
         Flags: 0,
         Reserved: 0,
     };
-    if SetupDiEnumDeviceInterfaces(
-        *dev_info,
-        null_mut(),
-        interface_guid,
-        0,
-        &mut device_interface_data,
-    ) == FALSE
+    if unsafe {
+        SetupDiEnumDeviceInterfaces(
+            **dev_info,
+            null_mut(),
+            interface_guid,
+            0,
+            &mut device_interface_data,
+        )
+    } == FALSE
     {
         return Err(DeviceError::new_api_last_err("SetupDiEnumDeviceInterfaces"));
     }
+    Ok(device_interface_data)
+}
 
+unsafe fn get_device_path(interface_guid: &GUID) -> Result<Vec<u16>, DeviceError> {
+    let dev_info = DeviceInfo::setup_di_get_class_devs_ex_w(
+        interface_guid,
+        DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+    )?;
+    let mut device_interface_data = first_device_interface(&dev_info, interface_guid)?;
     let mut required_length = 0;
     if SetupDiGetDeviceInterfaceDetailW(
         *dev_info,

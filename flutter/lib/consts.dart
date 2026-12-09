@@ -27,6 +27,9 @@ const String kPlatformAdditionsRustDeskVirtualDisplays =
     "rustdesk_virtual_displays";
 const String kPlatformAdditionsAmyuniVirtualDisplays =
     "amyuni_virtual_displays";
+const String kPlatformAdditionsAmyuniVirtualDisplayNames =
+    "amyuni_virtual_display_names";
+const String kPlatformAdditionsAmyuniConfiguredModes = "amyuni_configured_modes";
 const String kPlatformAdditionsHasFileClipboard = "has_file_clipboard";
 const String kPlatformAdditionsSupportedPrivacyModeImpl =
     "supported_privacy_mode_impl";
@@ -155,6 +158,8 @@ const String kOptionAllowLinuxHeadless = "allow-linux-headless";
 const String kOptionAllowRemoveWallpaper = "allow-remove-wallpaper";
 const String kOptionStopService = "stop-service";
 const String kOptionDirectxCapture = "enable-directx-capture";
+const String kOptionAllowInstallVirtualDisplayDriver =
+    "allow-install-virtual-display-driver";
 const String kOptionAllowRemoteCmModification = "allow-remote-cm-modification";
 const String kOptionAllowSyncClipboardBetweenSessions =
     "allow-sync-clipboard-between-sessions";

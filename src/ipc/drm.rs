@@ -67,6 +67,27 @@ pub(crate) async fn connect_drm(ms_timeout: u64) -> ResultType<DrmConn> {
     Ok(DrmConn::new(stream))
 }
 
+fn lock_drm_listener() -> ResultType<std::fs::File> {
+    use hbb_common::libc;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let path = drm_ipc_path();
+    ensure_secure_ipc_parent_dir(&path, "_service")?;
+    let lock_path = std::path::Path::new(&path).with_file_name("ipc_drm.lock");
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(lock_path)?;
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(lock)
+}
+
 /// Bind the `_drm` listener 0666: connectable by any local uid, authorized in `handle_drm_conn`.
 fn new_drm_listener() -> ResultType<Incoming> {
     let path = drm_ipc_path();
@@ -671,47 +692,42 @@ fn drm_prewarm() {
     }
 }
 
-/// Capture producer in the ROOT `--service`: one task per consumer, reader on a worker thread.
+/// Privileged capture producer with one task and one reader thread per consumer.
 #[tokio::main(flavor = "current_thread")]
-pub async fn start_drm() {
-    match new_drm_listener() {
-        Ok(mut incoming) => {
-            if let Err(err) = std::thread::Builder::new()
-                .name("drm-prewarm".into())
-                .spawn(drm_prewarm)
-            {
-                log::warn!("drm: could not spawn the pre-warm thread ({err}); skipping the warmup");
-            }
-            if let Err(err) = std::thread::Builder::new()
-                .name("drm-udev".into())
-                .spawn(drm_udev_listener)
-            {
-                log::warn!(
-                    "drm: could not spawn the udev listener ({err}); a mid-session topology change \
-                     will not be pushed, and consumers pick it up on their next handshake"
-                );
-            }
-            loop {
-                match incoming.next().await {
-                    Some(Ok(stream)) => {
-                        tokio::spawn(async move {
-                            if let Err(err) = handle_drm_conn(Connection::new(stream)).await {
-                                log::info!("drm ipc connection ended: {}", err);
-                            }
-                        });
+pub async fn start_drm(greeter_input: bool) -> ResultType<()> {
+    let _listener_lock = lock_drm_listener()?;
+    let mut incoming = new_drm_listener()?;
+    if greeter_input {
+        crate::platform::linux::start_uinput_service(true);
+    }
+    if let Err(err) = std::thread::Builder::new()
+        .name("drm-prewarm".into())
+        .spawn(drm_prewarm)
+    {
+        log::warn!("drm: could not spawn the pre-warm thread ({err}); skipping the warmup");
+    }
+    if let Err(err) = std::thread::Builder::new()
+        .name("drm-udev".into())
+        .spawn(drm_udev_listener)
+    {
+        log::warn!(
+            "drm: could not spawn the udev listener ({err}); a mid-session topology change \
+             will not be pushed, and consumers pick it up on their next handshake"
+        );
+    }
+    while let Some(result) = incoming.next().await {
+        match result {
+            Ok(stream) => {
+                tokio::spawn(async move {
+                    if let Err(err) = handle_drm_conn(Connection::new(stream)).await {
+                        log::info!("drm ipc connection ended: {err}");
                     }
-                    Some(Err(err)) => log::error!("Couldn't get drm client: {:?}", err),
-                    None => {
-                        log::error!("drm ipc listener stream ended; stopping drm producer");
-                        break;
-                    }
-                }
+                });
             }
-        }
-        Err(err) => {
-            log::error!("Failed to start drm ipc server: {}", err);
+            Err(err) => log::error!("Couldn't get drm client: {err:?}"),
         }
     }
+    bail!("DRM IPC listener stopped");
 }
 
 const MAX_DRM_CONNS: usize = 8;
@@ -784,10 +800,19 @@ async fn handle_drm_conn(stream: Connection) -> ResultType<()> {
     }
     let _conn_guard = DrmConnGuard;
 
-    // Re-authorized per frame below: DRM/KMS capture is NOT session-scoped, so unless a stream stops
-    // when the active session changes the outgoing user's --server keeps receiving the incoming
-    // user's screen (and the greeter in between).
+    // DRM/KMS captures the whole seat. Bind non-root consumers to this session,
+    // including when another session of the same user becomes active.
     let peer_uid = stream.peer_uid();
+    let seat = peer_uid
+        .filter(|uid| *uid != 0)
+        .and_then(crate::platform::linux::watch_active_seat);
+    if peer_uid != Some(0) && seat.is_none() {
+        return Ok(());
+    }
+    let seat_changed = || {
+        seat.as_ref()
+            .is_some_and(|seat| seat.has_changed().unwrap_or(true))
+    };
 
     let mut conn = dup_to_drm_conn(&stream)?;
     drop(stream);
@@ -811,6 +836,9 @@ async fn handle_drm_conn(stream: Connection) -> ResultType<()> {
             return Ok(());
         }
     };
+    if seat_changed() {
+        return Ok(());
+    }
     conn.send_msg(&Data::DrmDisplayList(displays.clone()), None).await?;
 
     let (display_idx, need_cpu) = match conn.recv_msg_timeout2(10_000).await {
@@ -887,7 +915,7 @@ async fn handle_drm_conn(stream: Connection) -> ResultType<()> {
         // Re-authorize per frame with the CACHE-ONLY active uid: a fresh lookup forks `loginctl` and
         // would stall every stream on this single-threaded runtime. A miss is fail-closed for a non-root peer
             // (root stays authorized; see `drm_peer_authorized`).
-        let peer_ok = drm_peer_authorized(peer_uid, active_uid_cached());
+        let peer_ok = !seat_changed() && drm_peer_authorized(peer_uid, active_uid_cached());
         if !peer_ok {
             log::warn!("drm: _drm peer no longer matches the active session (or it is unknown); closing");
             break;

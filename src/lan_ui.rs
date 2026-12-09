@@ -8,46 +8,40 @@ use hbb_common::{
 use zeroize::Zeroize;
 
 pub(crate) fn lan_server_info() -> String {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let runtime = get_lan_server_runtime_status();
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let runtime = crate::lan_server::LanServer::runtime_status();
+    lan_server_info_with_runtime(runtime)
+}
+
+pub(crate) fn lan_server_info_with_runtime(
+    runtime: crate::lan_server::LanServerRuntimeStatus,
+) -> String {
     let configured = Config::lan_credentials_configured();
     #[cfg(target_os = "windows")]
     let portable_service_running = crate::portable_service::client::running();
     #[cfg(not(target_os = "windows"))]
     let portable_service_running = false;
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let (runtime_state, runtime_error) = get_lan_server_runtime_status();
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    let (runtime_state, runtime_error) = {
-        let status = crate::lan_server::LanServer::runtime_status();
-        (status.state, status.last_error)
+    let running = lan_server_running_for_ui(&runtime.state);
+    let (addresses, port) = match runtime.listeners {
+        Some(listeners) => (
+            crate::lan::local_addresses_covered_by(&listeners.addresses),
+            listeners.port,
+        ),
+        None => (
+            crate::lan::local_lan_listener_addresses(),
+            Config::get_option("lan-listen-port")
+                .parse::<u16>()
+                .ok()
+                .filter(|value| *value > 0)
+                .unwrap_or(hbb_common::lan::DEFAULT_PORT),
+        ),
     };
-    let running = lan_server_running_for_ui(&runtime_state);
-    #[cfg(not(target_os = "ios"))]
-    let configured_listen_addresses: std::collections::HashSet<String> =
-        Config::get_option("lan-listen-addresses")
-            .split(',')
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(ToOwned::to_owned)
-            .collect();
-    #[cfg(not(target_os = "ios"))]
-    let addresses: Vec<String> = crate::lan::local_connectable_addresses()
+    let addresses: Vec<String> = addresses
         .into_iter()
-        .filter(|address| {
-            if configured_listen_addresses.is_empty() {
-                crate::lan_server::source_allowed(*address)
-            } else {
-                configured_listen_addresses.contains(&address.to_string())
-            }
-        })
         .map(|address| address.to_string())
         .collect();
-    #[cfg(target_os = "ios")]
-    let addresses: Vec<String> = Vec::new();
-    let port = Config::get_option("lan-listen-port")
-        .parse::<u16>()
-        .ok()
-        .filter(|value| *value > 0)
-        .unwrap_or(hbb_common::lan::DEFAULT_PORT);
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let (web_listen_port, web_https_enabled, web_runtime, web_ca_certificate_path) = (
         crate::web_gateway::configured_port(),
@@ -71,8 +65,8 @@ pub(crate) fn lan_server_info() -> String {
         "configured": configured,
         "running": running,
         "portable_service_running": portable_service_running,
-        "runtime_state": runtime_state,
-        "runtime_error": runtime_error,
+        "runtime_state": runtime.state,
+        "runtime_error": runtime.last_error,
         "username": Config::get_lan_access_username(),
         "credential_revision": Config::get_credential_revision(),
         "device_name": crate::lan::device_display_name(),
@@ -125,6 +119,14 @@ pub(crate) fn should_sync_lan_settings_to_background() -> bool {
     }
 }
 
+#[derive(serde::Deserialize)]
+pub(crate) struct LanWebOptions {
+    pub listen_addresses: String,
+    pub allowed_networks: String,
+    pub allowed_hosts: String,
+    pub permission_profile: String,
+}
+
 pub(crate) fn apply_lan_settings(
     username: String,
     mut password: String,
@@ -136,6 +138,7 @@ pub(crate) fn apply_lan_settings(
     web_listen_port: String,
     web_certificate_path: String,
     web_private_key_path: String,
+    web_options: Option<LanWebOptions>,
 ) -> String {
     let result = (|| -> ResultType<()> {
         let username = hbb_common::lan::validate_username(&username)?;
@@ -175,6 +178,43 @@ pub(crate) fn apply_lan_settings(
         };
         let listen_addresses = crate::lan_server::normalize_listen_addresses(&listen_addresses)?;
         let allowed_networks = crate::lan_server::normalize_allowed_networks(&allowed_networks)?;
+        let web_options = if let Some(web) = web_options {
+            if !matches!(
+                web.permission_profile.as_str(),
+                "view-only" | "control" | "collaboration"
+            ) {
+                hbb_common::bail!("Invalid browser permission profile");
+            }
+            let addresses = web.listen_addresses.trim();
+            let networks = web.allowed_networks.trim();
+            let hosts = web.allowed_hosts.trim();
+            let (addresses, networks) = if web_access_enabled {
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                {
+                    if hosts.is_empty() && !web_certificate_path.is_empty() {
+                        hbb_common::bail!(
+                            "Web allowed host names are required with a custom certificate"
+                        );
+                    }
+                    crate::web_gateway::configured_allowed_hosts(hosts, Vec::new())?;
+                }
+                (
+                    crate::lan_server::normalize_listen_addresses(addresses)?,
+                    crate::lan_server::normalize_allowed_networks(networks)?,
+                )
+            } else {
+                (addresses.to_owned(), networks.to_owned())
+            };
+            Some([
+                ("web-listen-addresses", addresses),
+                ("web-allowed-networks", networks),
+                ("web-allowed-hosts", hosts.to_owned()),
+                ("web-permission-profile", web.permission_profile),
+            ])
+        } else {
+            None
+        };
+        let listener_options = crate::lan_server::ListenerOptions::current();
 
         let current_username = Config::get_lan_access_username();
         if password.is_empty() {
@@ -186,23 +226,47 @@ pub(crate) fn apply_lan_settings(
         } else {
             Config::set_lan_credentials(&username, password.as_bytes())?;
         }
-        Config::set_option("lan-listen-addresses".to_owned(), listen_addresses);
-        Config::set_option("lan-listen-port".to_owned(), port.to_string());
-        Config::set_option("lan-allowed-networks".to_owned(), allowed_networks);
-        Config::set_option(
-            "lan-discovery-enabled".to_owned(),
-            if discovery_enabled { "Y" } else { "N" }.to_owned(),
-        );
-        Config::set_option(
-            "web-access-enabled".to_owned(),
-            if web_access_enabled { "Y" } else { "N" }.to_owned(),
-        );
-        Config::set_option("web-listen-port".to_owned(), web_port.to_string());
-        Config::set_option("web-https-enabled".to_owned(), "Y".to_owned());
-        Config::set_option("web-certificate-path".to_owned(), web_certificate_path);
-        Config::set_option("web-private-key-path".to_owned(), web_private_key_path);
-        Config::set_option("stop-service".to_owned(), String::new());
-        crate::lan_server::LanServer::restart();
+        let mut options = Config::get_options();
+        let lan_options = [
+            ("lan-listen-addresses", listen_addresses),
+            ("lan-listen-port", port.to_string()),
+            ("lan-allowed-networks", allowed_networks),
+            (
+                "lan-discovery-enabled",
+                if discovery_enabled { "Y" } else { "N" }.to_owned(),
+            ),
+            (
+                "web-access-enabled",
+                if web_access_enabled { "Y" } else { "N" }.to_owned(),
+            ),
+            ("web-listen-port", web_port.to_string()),
+            ("web-https-enabled", "Y".to_owned()),
+            ("web-certificate-path", web_certificate_path),
+            ("web-private-key-path", web_private_key_path),
+            ("stop-service", String::new()),
+        ];
+        for (key, value) in lan_options
+            .into_iter()
+            .chain(web_options.into_iter().flatten())
+        {
+            if value.is_empty() {
+                options.remove(key);
+            } else {
+                options.insert(key.to_owned(), value);
+            }
+        }
+        Config::set_options(options);
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let retry_web =
+            web_access_enabled && crate::web_gateway::runtime_status().state == "failed";
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let retry_web = false;
+        if !crate::lan_server::LanServer::is_running()
+            || listener_options != crate::lan_server::ListenerOptions::current()
+            || retry_web
+        {
+            crate::lan_server::LanServer::restart();
+        }
         Ok(())
     })();
     password.zeroize();
@@ -219,33 +283,6 @@ pub(crate) fn apply_lan_settings(
     }
 
     String::new()
-}
-
-pub(crate) fn favorite_lan_endpoints(
-    favorites: Vec<String>,
-    recent: Vec<RecentLanEndpoint>,
-    discovered: &[config::DiscoveryPeer],
-) -> Vec<RecentLanEndpoint> {
-    let mut recent: std::collections::HashMap<_, _> = recent
-        .into_iter()
-        .map(|peer| (peer.endpoint.clone(), peer))
-        .collect();
-    favorites
-        .into_iter()
-        .map(|endpoint| {
-            recent.remove(&endpoint).unwrap_or_else(|| {
-                let peer = crate::lan::find_discovered_peer(discovered, "", &endpoint);
-                RecentLanEndpoint {
-                    hostname: peer.map(|p| p.hostname.clone()).unwrap_or_default(),
-                    platform: peer.map(|p| p.platform.clone()).unwrap_or_default(),
-                    device_type: peer.map(|p| p.device_type.clone()).unwrap_or_default(),
-                    fingerprint: peer.map(|p| p.fingerprint.clone()).unwrap_or_default(),
-                    endpoint,
-                    ..Default::default()
-                }
-            })
-        })
-        .collect()
 }
 
 pub(crate) fn recent_lan_endpoint_to_map(
@@ -277,50 +314,7 @@ pub(crate) fn recent_lan_endpoint_to_map(
 
 #[cfg(test)]
 mod lan_server_info_tests {
-    use super::{favorite_lan_endpoints, lan_server_running_for_ui, should_sync_lan_settings_to_background};
-    use hbb_common::config::{DiscoveryPeer, RecentLanEndpoint};
-
-    #[test]
-    fn favorites_include_discovered_devices_before_the_first_connection() {
-        let endpoint = "192.168.1.20:21118";
-        let peers = favorite_lan_endpoints(
-            vec![endpoint.to_owned()],
-            vec![],
-            &[DiscoveryPeer {
-                id: endpoint.to_owned(),
-                endpoint: endpoint.to_owned(),
-                hostname: "QA workstation".to_owned(),
-                platform: "Mac OS".to_owned(),
-                fingerprint: "fingerprint".to_owned(),
-                ..Default::default()
-            }],
-        );
-        assert_eq!(peers.len(), 1);
-        assert_eq!(peers[0].endpoint, endpoint);
-        assert_eq!(peers[0].hostname, "QA workstation");
-        assert_eq!(peers[0].platform, "Mac OS");
-        assert_eq!(peers[0].fingerprint, "fingerprint");
-    }
-
-    #[test]
-    fn favorites_keep_offline_entries_and_existing_connection_metadata() {
-        let recent = RecentLanEndpoint {
-            endpoint: "saved.local:21118".to_owned(),
-            username: "operator".to_owned(),
-            hostname: "Saved workstation".to_owned(),
-            last_connected_at: 123,
-            ..Default::default()
-        };
-        let peers = favorite_lan_endpoints(
-            vec!["offline.local:22000".to_owned(), recent.endpoint.clone()],
-            vec![recent.clone(), RecentLanEndpoint::default()],
-            &[],
-        );
-        assert_eq!(peers.len(), 2);
-        assert_eq!(peers[0].endpoint, "offline.local:22000");
-        assert_eq!(peers[1], recent);
-        assert!(favorite_lan_endpoints(vec![], peers, &[]).is_empty());
-    }
+    use super::{lan_server_running_for_ui, should_sync_lan_settings_to_background};
 
     #[test]
     fn reports_cached_background_listener_status() {

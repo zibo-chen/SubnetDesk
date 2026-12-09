@@ -1,7 +1,7 @@
 pub use self::vpxcodec::*;
 use base::message_proto::{video_frame, Chroma, VideoFrame};
 use hbb_common::{bail, log, ResultType};
-use std::{ffi::c_void, slice};
+use std::{ffi::c_void, ptr::addr_of, slice};
 
 cfg_if! {
     if #[cfg(quartz)] {
@@ -39,6 +39,8 @@ cfg_if! {
 }
 
 pub mod codec;
+#[cfg(all(target_os = "macos", feature = "hwcodec"))]
+mod av1_videotoolbox;
 pub mod convert;
 #[cfg(feature = "hwcodec")]
 pub mod hwcodec;
@@ -424,12 +426,39 @@ macro_rules! generate_call_ptr_macro {
     };
 }
 
+// The matrix codes are shared by the AV1 bitstream, libaom and libavcodec.
+const BT709_MATRIX: i32 = 1;
+const UNSPECIFIED_MATRIX: i32 = 2;
+const BT2020_NCL_MATRIX: i32 = 9;
+
+fn yuv_to_rgb_matrices(
+    colorspace: i32,
+    full_range: bool,
+) -> (*const crate::YuvConstants, *const crate::YuvConstants) {
+    use crate::{
+        kYuv2020Constants, kYuvF709Constants, kYuvH709Constants, kYuvI601Constants,
+        kYuvJPEGConstants, kYuvV2020Constants, kYvu2020Constants, kYvuF709Constants,
+        kYvuH709Constants, kYvuI601Constants, kYvuJPEGConstants, kYvuV2020Constants,
+    };
+    match (colorspace, full_range) {
+        (BT709_MATRIX, false) => (addr_of!(kYuvH709Constants), addr_of!(kYvuH709Constants)),
+        (BT709_MATRIX, true) => (addr_of!(kYuvF709Constants), addr_of!(kYvuF709Constants)),
+        (BT2020_NCL_MATRIX, false) => (addr_of!(kYuv2020Constants), addr_of!(kYvu2020Constants)),
+        (BT2020_NCL_MATRIX, true) => (addr_of!(kYuvV2020Constants), addr_of!(kYvuV2020Constants)),
+        (_, false) => (addr_of!(kYuvI601Constants), addr_of!(kYvuI601Constants)),
+        (_, true) => (addr_of!(kYuvJPEGConstants), addr_of!(kYvuJPEGConstants)),
+    }
+}
+
 pub trait GoogleImage {
     fn width(&self) -> usize;
     fn height(&self) -> usize;
     fn stride(&self) -> Vec<i32>;
     fn planes(&self) -> Vec<*mut u8>;
     fn chroma(&self) -> Chroma;
+    fn yuv_colorimetry(&self) -> (i32, bool) {
+        (UNSPECIFIED_MATRIX, false)
+    }
     fn get_bytes_per_row(w: usize, fmt: ImageFormat, align: usize) -> usize {
         let bytes_per_pixel = match fmt {
             ImageFormat::Raw => 3,
@@ -447,83 +476,38 @@ pub trait GoogleImage {
         rgb.raw.resize(rgb.h * bytes_per_row, 0);
         let stride = self.stride();
         let planes = self.planes();
-        unsafe {
-            match (self.chroma(), rgb.fmt()) {
-                (Chroma::I420, ImageFormat::Raw) => {
-                    super::I420ToRAW(
-                        planes[0],
-                        stride[0],
-                        planes[1],
-                        stride[1],
-                        planes[2],
-                        stride[2],
-                        rgb.raw.as_mut_ptr(),
-                        bytes_per_row as _,
-                        self.width() as _,
-                        self.height() as _,
-                    );
-                }
-                (Chroma::I420, ImageFormat::ARGB) => {
-                    super::I420ToARGB(
-                        planes[0],
-                        stride[0],
-                        planes[1],
-                        stride[1],
-                        planes[2],
-                        stride[2],
-                        rgb.raw.as_mut_ptr(),
-                        bytes_per_row as _,
-                        self.width() as _,
-                        self.height() as _,
-                    );
-                }
-                (Chroma::I420, ImageFormat::ABGR) => {
-                    super::I420ToABGR(
-                        planes[0],
-                        stride[0],
-                        planes[1],
-                        stride[1],
-                        planes[2],
-                        stride[2],
-                        rgb.raw.as_mut_ptr(),
-                        bytes_per_row as _,
-                        self.width() as _,
-                        self.height() as _,
-                    );
-                }
-                (Chroma::I444, ImageFormat::ARGB) => {
-                    super::I444ToARGB(
-                        planes[0],
-                        stride[0],
-                        planes[1],
-                        stride[1],
-                        planes[2],
-                        stride[2],
-                        rgb.raw.as_mut_ptr(),
-                        bytes_per_row as _,
-                        self.width() as _,
-                        self.height() as _,
-                    );
-                }
-                (Chroma::I444, ImageFormat::ABGR) => {
-                    super::I444ToABGR(
-                        planes[0],
-                        stride[0],
-                        planes[1],
-                        stride[1],
-                        planes[2],
-                        stride[2],
-                        rgb.raw.as_mut_ptr(),
-                        bytes_per_row as _,
-                        self.width() as _,
-                        self.height() as _,
-                    );
-                }
-                // (Chroma::I444, ImageFormat::Raw), new version libyuv have I444ToRAW
-                _ => log::error!("unsupported pixfmt: {:?}", self.chroma()),
+        let (colorspace, full_range) = self.yuv_colorimetry();
+        let (matrix, mirrored) = yuv_to_rgb_matrices(colorspace, full_range);
+        let (matrix, u, v) = match rgb.fmt() {
+            ImageFormat::ARGB => (matrix, 1, 2),
+            ImageFormat::ABGR | ImageFormat::Raw => (mirrored, 2, 1),
+        };
+        let convert = match (self.chroma(), rgb.fmt()) {
+            (Chroma::I420, ImageFormat::Raw) => crate::I420ToRGB24Matrix,
+            (Chroma::I420, _) => crate::I420ToARGBMatrix,
+            (Chroma::I444, ImageFormat::ARGB | ImageFormat::ABGR) => crate::I444ToARGBMatrix,
+            _ => {
+                log::error!("unsupported pixfmt: {:?}", self.chroma());
+                return;
             }
+        };
+        unsafe {
+            convert(
+                planes[0],
+                stride[0],
+                planes[u],
+                stride[u],
+                planes[v],
+                stride[v],
+                rgb.raw.as_mut_ptr(),
+                bytes_per_row as _,
+                matrix,
+                self.width() as _,
+                self.height() as _,
+            );
         }
     }
+
     fn data(&self) -> (&[u8], &[u8], &[u8]) {
         unsafe {
             let stride = self.stride();

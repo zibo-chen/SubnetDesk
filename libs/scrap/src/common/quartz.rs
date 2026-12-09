@@ -1,7 +1,7 @@
 use crate::{quartz, Frame, Pixfmt};
+use std::io;
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex, TryLockError};
-use std::{io, mem};
 
 pub struct Capturer {
     inner: quartz::Capturer,
@@ -21,9 +21,8 @@ impl Capturer {
             quartz::PixelFormat::Argb8888,
             Default::default(),
             move |inner| {
-                if let Ok(mut f) = f.lock() {
-                    *f = Some(inner);
-                }
+                let previous = f.lock().ok().and_then(|mut latest| latest.replace(inner));
+                drop(previous);
             },
         )
         .map_err(|_| io::Error::from(io::ErrorKind::Other))?;
@@ -46,31 +45,32 @@ impl Capturer {
 
 impl crate::TraitCapturer for Capturer {
     fn frame<'a>(&'a mut self, _timeout_ms: std::time::Duration) -> io::Result<Frame<'a>> {
-        match self.frame.try_lock() {
-            Ok(mut handle) => {
-                let mut frame = None;
-                mem::swap(&mut frame, &mut handle);
-
-                match frame {
-                    Some(mut frame) => {
-                        crate::would_block_if_equal(&mut self.saved_raw_data, frame.inner())?;
-                        frame.surface_to_bgra(self.height());
-                        Ok(Frame::PixelBuffer(PixelBuffer {
-                            frame,
-                            data: PhantomData,
-                            width: self.width(),
-                            height: self.height(),
-                        }))
-                    }
-
-                    None => Err(io::ErrorKind::WouldBlock.into()),
-                }
-            }
-
-            Err(TryLockError::WouldBlock) => Err(io::ErrorKind::WouldBlock.into()),
-
-            Err(TryLockError::Poisoned(..)) => Err(io::ErrorKind::Other.into()),
+        let frame = match self.frame.try_lock() {
+            Ok(mut latest) => latest.take().ok_or(io::ErrorKind::WouldBlock)?,
+            Err(TryLockError::WouldBlock) => return Err(io::ErrorKind::WouldBlock.into()),
+            Err(TryLockError::Poisoned(..)) => return Err(io::ErrorKind::Other.into()),
+        };
+        let width = self.width();
+        let height = self.height();
+        let len = height
+            .checked_mul(frame.stride())
+            .filter(|len| *len > 0 && *len <= frame.inner().len())
+            .ok_or(io::ErrorKind::InvalidData)?;
+        if width
+            .checked_mul(4)
+            .filter(|bytes| *bytes <= frame.stride())
+            .is_none()
+        {
+            return Err(io::ErrorKind::InvalidData.into());
         }
+        crate::would_block_if_equal(&mut self.saved_raw_data, &frame.inner()[..len])?;
+        Ok(Frame::PixelBuffer(PixelBuffer {
+            frame,
+            data: PhantomData,
+            width,
+            height,
+            len,
+        }))
     }
 }
 
@@ -79,11 +79,12 @@ pub struct PixelBuffer<'a> {
     data: PhantomData<&'a [u8]>,
     width: usize,
     height: usize,
+    len: usize,
 }
 
 impl<'a> crate::TraitPixelBuffer for PixelBuffer<'a> {
     fn data(&self) -> &[u8] {
-        &*self.frame
+        &self.frame.inner()[..self.len]
     }
 
     fn width(&self) -> usize {

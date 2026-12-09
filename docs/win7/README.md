@@ -73,6 +73,10 @@ Windows ARM64 仍使用现代 Windows 构建，不属于 Win7 支持范围。
 身份和日志。测试 ZIP 不覆盖现有配置。配套 `*-provenance.json` 提供源码、引擎和包的哈希，
 `*-imports.json` 提供逐个 PE 文件的检查结果，`*-aot.json` 记录 Dart 快照检查。
 
+新保存的 LAN 设备密码和登录身份密码由当前 Windows 用户的 DPAPI 加密，文件位于
+`userdata/config/lan-credentials/`。将目录复制到其他电脑或 Windows 用户后，可能需要重新输入密码。
+旧版保存在 Windows 凭据管理器中的密码仍可读取，重新保存时使用当前目录的加密配置。
+
 也可直接将已验证的绿色目录包封装成安装版（不会重新编译或修改运行文件）：
 
 ```powershell

@@ -4,6 +4,8 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
+import 'package:flutter_hbb/generated_bridge.dart'
+    if (dart.library.html) 'package:flutter_hbb/web/bridge.dart' show RustdeskImpl;
 import 'package:flutter_hbb/utils/event_loop.dart';
 import 'package:get/get.dart';
 import 'package:path/path.dart' as path;
@@ -71,7 +73,12 @@ class FileModel {
     getSessionID = () => parent.target!.sessionId;
     getDialogManager = () => parent.target?.dialogManager;
     fileFetcher = FileFetcher(getSessionID);
-    jobController = JobController(getSessionID, getDialogManager);
+    jobController = JobController(
+      getSessionID,
+      getDialogManager,
+      remoteIsWindows: () =>
+          parent.target?.ffiModel.pi.platform == kPeerPlatformWindows,
+    );
     localController = FileController(
         isLocal: true,
         getSessionID: getSessionID,
@@ -91,12 +98,15 @@ class FileModel {
 
   Future<void> onReady() async {
     fileFetcher.beginRemoteSession();
+    jobController._cancelPendingEmptyDirectories();
     await evtLoop.onReady();
     if (!isWeb) await localController.onReady();
     await remoteController.onReady();
   }
 
   Future<void> close() async {
+    fileFetcher.beginRemoteSession();
+    jobController._cancelPendingEmptyDirectories();
     await evtLoop.close();
     parent.target?.dialogManager.dismissAll();
     await localController.close();
@@ -162,53 +172,37 @@ class FileModel {
         _FileDialogEvent(WeakReference(this), FileDialogType.overwrite, evt));
   }
 
-  Future<void> overrideFileConfirm(Map<String, dynamic> evt,
-      {bool? overrideConfirm, bool skip = false}) async {
+  Future<void> overrideFileConfirm(Map<String, dynamic> evt) async {
     final id = int.tryParse(evt['id']?.toString() ?? '') ?? 0;
-    if (id == 0 || !jobController.hasTransferConflictJob(id)) {
+    final batchId = jobController.transferConflictBatchId(id);
+    if (id == 0 || batchId == null) {
       debugPrint("Ignore override confirm for inactive job: $evt");
       return;
     }
-    // If `skip == true`, it means to skip this file without showing dialog.
-    // Because `resp` may be null after the user operation or the last remembered operation,
-    // and we should distinguish them.
-    final resp = overrideConfirm ??
-        (!skip
-            ? await showFileConfirmDialog(translate("Overwrite"),
-                "${evt['read_path']}", true, evt['is_identical'] == "true")
-            : null);
+    final remembered = jobController.isTransferConflictRememberBatch(batchId);
+    final resp = remembered
+        ? jobController.transferConflictRememberOverrideConfirm(batchId)
+        : await showFileConfirmDialog(translate("Overwrite"),
+            "${evt['read_path']}", true, evt['is_identical'] == "true");
     if (!jobController.hasTransferConflictJob(id)) {
       debugPrint("Ignore override confirm result for inactive job: $evt");
       return;
     }
     if (false == resp) {
       await jobController.cancelTransferConflictBatch(id);
-    } else {
-      var need_override = false;
-      if (resp == null) {
-        // skip
-        need_override = false;
-      } else {
-        // overwrite
-        need_override = true;
-      }
-      // Update the loop config.
-      if (fileConfirmCheckboxRemember) {
-        jobController.rememberTransferConflictBatch(id, resp);
-        evtLoop.setSkip(!need_override);
-      }
-      await bind.sessionSetConfirmOverrideFile(
-          sessionId: sessionId,
-          actId: id,
-          fileNum: int.parse(evt['file_num']),
-          needOverride: need_override,
-          remember: fileConfirmCheckboxRemember,
-          isUpload: evt['is_upload'] == "true");
+      return;
     }
-    // Update the loop config.
-    if (fileConfirmCheckboxRemember) {
-      evtLoop.setOverrideConfirm(resp);
+    final remember = remembered || fileConfirmCheckboxRemember;
+    if (!remembered && remember) {
+      jobController.rememberTransferConflictBatch(id, resp);
     }
+    await bind.sessionSetConfirmOverrideFile(
+        sessionId: sessionId,
+        actId: id,
+        fileNum: int.parse(evt['file_num']),
+        needOverride: resp == true,
+        remember: remember,
+        isUpload: evt['is_upload'] == "true");
   }
 
   bool fileConfirmCheckboxRemember = false;
@@ -346,6 +340,9 @@ class DirectoryData {
   final DirectoryOptions options;
   final FileDirectory directory;
   DirectoryData(this.directory, this.options);
+
+  bool canReceiveFiles(String path) =>
+      path.isNotEmpty && !(options.isWindows && path == '/');
 }
 
 class FileController {
@@ -589,78 +586,138 @@ class FileController {
     }
   }
 
-  /// sendFiles from current side (FileController.isLocal) to other side (SelectedItems).
-  Future<void> sendFiles(
-      SelectedItems items, DirectoryData otherSideData) async {
+  /// Returns the source paths submitted to the file transfer session.
+  Future<Set<String>> sendFiles(
+    SelectedItems items,
+    DirectoryData otherSideData, {
+    String? destinationPath,
+  }) async {
     /// ignore wrong items side status
     if (items.isLocal != isLocal) {
-      return;
+      return const {};
     }
 
     // alias
     final isRemoteToLocal = !isLocal;
 
-    final toPath = otherSideData.directory.path;
+    final toPath = destinationPath ?? otherSideData.directory.path;
+    if (!otherSideData.canReceiveFiles(toPath)) return const {};
     final isWindows = otherSideData.options.isWindows;
-    final showHidden = otherSideData.options.showHidden;
-    final transferJobs = <(Entry, int)>[];
-    final transferJobIds = <int>[];
-    for (var from in items.items) {
-      final jobID = jobController.addTransferJob(from, isRemoteToLocal);
-      transferJobs.add((from, jobID));
-      transferJobIds.add(jobID);
-    }
-    jobController.registerTransferConflictBatch(transferJobIds);
-    for (final (from, jobID) in transferJobs) {
-      bind.sessionSendFiles(
-          sessionId: sessionId,
-          actId: jobID,
-          path: from.path,
-          to: PathUtil.join(toPath, from.name, isWindows),
-          fileNum: 0,
-          includeHidden: showHidden,
-          isRemote: isRemoteToLocal,
-          isDir: from.isDirectory);
-      debugPrint(
-          "path: ${from.path}, toPath: $toPath, to: ${PathUtil.join(toPath, from.name, isWindows)}");
-    }
-
-    if (isWeb ||
-        (!isLocal &&
-            versionCmp(rootState.target!.ffiModel.pi.version, '1.3.3') < 0)) {
-      return;
-    }
-
-    final List<Entry> entrys = items.items.toList();
-    var isRemote = isLocal == true ? true : false;
-
-    await Future.forEach(entrys, (Entry item) async {
-      if (!item.isDirectory) {
-        return;
+    final showHidden = options.value.showHidden;
+    final sourceIsWindows = options.value.isWindows;
+    final jobsByDestination = <String, List<(Entry, int, String)>>{};
+    for (final from in items.items) {
+      if (from.isDrive || from.path.isEmpty) continue;
+      if (!PathUtil.validName(from.name, isWindows)) {
+        final jobID = jobController.addTransferJob(from, isRemoteToLocal);
+        jobController.updateJobStatus(jobID, error: 'Invalid file name');
+        continue;
       }
-
-      final List<String> paths = [];
-
-      final emptyDirs =
-          await fileFetcher.readEmptyDirs(item.path, isLocal, showHidden);
-
-      if (emptyDirs.isEmpty) {
-        return;
-      } else {
-        for (var dir in emptyDirs) {
-          paths.add(dir.path);
+      final to = PathUtil.join(toPath, from.name, isWindows);
+      final jobID = jobController.addTransferJob(from, isRemoteToLocal, to: to);
+      final key = PathUtil.transferDestinationKey(to, isWindows);
+      jobsByDestination.putIfAbsent(key, () => []).add((from, jobID, to));
+    }
+    final transferJobs = <(Entry, int, String)>[];
+    for (final entry in jobsByDestination.entries) {
+      final jobs = entry.value;
+      if (jobs.length == 1 &&
+          jobController.reserveTransferDestination(
+            jobs.single.$2,
+            isRemoteToLocal,
+            entry.key,
+            isWindows: isWindows,
+          )) {
+        transferJobs.add(jobs.single);
+        continue;
+      }
+      for (final (_, jobID, _) in jobs) {
+        jobController.updateJobStatus(jobID,
+            error: _kTransferDestinationConflict);
+      }
+    }
+    if (transferJobs.isEmpty) return const {};
+    jobController
+        .registerTransferConflictBatch(transferJobs.map((job) => job.$2));
+    final bridge = jobController._transferBridge;
+    final submittedPaths = <String>{};
+    final sentDirectories = <(Entry, int, String)>[];
+    late final copyEmptyDirectories = !isWeb &&
+        (isLocal ||
+            bridge.versionToNumber(v: rootState.target?.ffiModel.pi.version ?? '') >=
+                bridge.versionToNumber(v: '1.3.3'));
+    for (final (from, jobID, to) in transferJobs) {
+      if (!jobController.hasTransferConflictJob(jobID)) continue;
+      final hasDirectoryPhase = from.isDirectory && copyEmptyDirectories;
+      if (hasDirectoryPhase) {
+        // The file job can finish while the bridge acknowledges submission.
+        jobController._pendingEmptyDirectoryJobs[jobID] = false;
+      }
+      try {
+        final submitted = await jobController._submitTransfer(
+          jobID,
+          (session) => bridge.sessionSendFiles(
+              sessionId: session,
+              actId: jobID,
+              path: from.path,
+              to: to,
+              fileNum: 0,
+              includeHidden: showHidden,
+              isRemote: isRemoteToLocal,
+              isDir: from.isDirectory),
+        );
+        if (!submitted) continue;
+        submittedPaths.add(from.path);
+        if (hasDirectoryPhase) {
+          sentDirectories.add((from, jobID, to));
+        }
+      } catch (e) {
+        if (jobController.hasTransferConflictJob(jobID)) {
+          jobController.updateJobStatus(jobID, error: e.toString());
+          jobController.unregisterTransferConflictJob(jobID);
         }
       }
+    }
 
-      final dirs = paths.map((path) {
-        return PathUtil.getOtherSidePath(directory.value.path, path,
-            options.value.isWindows, toPath, isWindows);
-      });
-
-      for (var dir in dirs) {
-        createDirWithRemote(dir, isRemote);
+    for (final (item, jobID, to) in sentDirectories) {
+      if (!jobController._pendingEmptyDirectoryJobs.containsKey(jobID)) {
+        submittedPaths.remove(item.path);
+        continue;
       }
-    });
+      String? error;
+      try {
+        final emptyDirs =
+            await fileFetcher.readEmptyDirs(item.path, isLocal, showHidden);
+        for (final dir in emptyDirs) {
+          if (!jobController._pendingEmptyDirectoryJobs.containsKey(jobID)) break;
+          final destination = PathUtil.getOtherSidePath(
+            item.path,
+            dir.path,
+            sourceIsWindows,
+            to,
+            isWindows,
+          );
+          if (destination == null) {
+            throw StateError('Invalid folder name: ${dir.path}');
+          }
+          await jobController._createTransferDirectory(
+            jobID,
+            destination,
+            isLocal,
+          );
+        }
+      } catch (e) {
+        error = e.toString();
+        debugPrint('Could not create empty directories for ${item.path}: $e');
+      } finally {
+        if (error != null ||
+            !jobController._pendingEmptyDirectoryJobs.containsKey(jobID)) {
+          submittedPaths.remove(item.path);
+        }
+        jobController._finishEmptyDirectoryJob(jobID, error: error);
+      }
+    }
+    return submittedPaths;
   }
 
   bool _removeCheckboxRemember = false;
@@ -868,11 +925,16 @@ class FileController {
   }
 
   Future<void> createDirWithRemote(String path, bool isRemote) async {
-    bind.sessionCreateDir(
-        sessionId: sessionId,
-        actId: JobController.jobID.next(),
-        path: path,
-        isRemote: isRemote);
+    try {
+      await jobController._transferBridge.sessionCreateDir(
+          sessionId: sessionId,
+          actId: JobController.jobID.next(),
+          path: path,
+          isRemote: isRemote);
+    } catch (error) {
+      debugPrint('Could not request folder creation for $path: $error');
+      showToast(error.toString());
+    }
   }
 
   Future<void> createDir(String path) async {
@@ -953,21 +1015,39 @@ class FileController {
 
 const _kOneWayFileTransferError = 'one-way-file-transfer-tip';
 
+class _TransferSubmission {
+  _TransferSubmission(this.session, this.result);
+
+  final SessionID session;
+  final Future<void> result;
+  Future<void>? cancellation;
+}
+
 class JobController {
   static final JobID jobID = JobID();
   final jobTable = List<JobProgress>.empty(growable: true).obs;
   final jobResultListener = JobResultListener<Map<String, dynamic>>();
   int _nextTransferConflictBatchId = 1;
   final Map<int, int> _transferConflictJobToBatch = {};
-  int? _transferConflictRememberBatchId;
-  bool? _transferConflictRememberOverrideConfirm;
+  final _transferSubmissions = <int, _TransferSubmission>{};
+  final _transferDestinations = <int, ({bool isRemoteToLocal, String path})>{};
+  // Keep the destination reserved until both files and empty directories finish.
+  final _pendingEmptyDirectoryJobs = <int, bool>{};
+  final _pendingDirectoryCreations =
+      <int, ({int jobId, Completer<String?> reply})>{};
+  // A stored null is a remembered "skip" decision.
+  final Map<int, bool?> _transferConflictDecisions = {};
   final GetSessionID getSessionID;
   final GetDialogManager getDialogManager;
+  final bool Function()? remoteIsWindows;
+  final RustdeskImpl? fileTransferBridge;
   SessionID get sessionId => getSessionID();
   OverlayDialogManager? get alogManager => getDialogManager();
+  RustdeskImpl get _transferBridge => fileTransferBridge ?? bind;
   int _lastTimeShowMsgbox = DateTime.now().millisecondsSinceEpoch;
 
-  JobController(this.getSessionID, this.getDialogManager);
+  JobController(this.getSessionID, this.getDialogManager,
+      {this.remoteIsWindows, this.fileTransferBridge});
 
   int getJob(int id) {
     return jobTable.indexWhere((element) => element.id == id);
@@ -996,41 +1076,122 @@ class JobController {
   }
 
   bool isTransferConflictRememberBatch(int? batchId) {
-    return batchId != null && batchId == _transferConflictRememberBatchId;
+    return _transferConflictDecisions.containsKey(batchId);
   }
 
   bool? transferConflictRememberOverrideConfirm(int? batchId) {
-    if (!isTransferConflictRememberBatch(batchId)) {
-      return null;
-    }
-    return _transferConflictRememberOverrideConfirm;
+    return _transferConflictDecisions[batchId];
   }
 
   void rememberTransferConflictBatch(int jobId, bool? overrideConfirm) {
-    _transferConflictRememberBatchId = _transferConflictJobToBatch[jobId];
-    _transferConflictRememberOverrideConfirm = overrideConfirm;
+    final batchId = _transferConflictJobToBatch[jobId];
+    if (batchId != null) _transferConflictDecisions[batchId] = overrideConfirm;
   }
 
   void unregisterTransferConflictJob(int jobId) {
+    _pendingEmptyDirectoryJobs.remove(jobId);
+    _transferDestinations.remove(jobId);
+    final actions = _pendingDirectoryCreations.entries
+        .where((action) => action.value.jobId == jobId)
+        .map((action) => action.key)
+        .toList();
+    for (final id in actions) {
+      _completeDirectoryCreation(id, 'Transfer cancelled');
+    }
     final batchId = _transferConflictJobToBatch.remove(jobId);
     if (batchId == null) {
       return;
     }
     if (!_transferConflictJobToBatch.containsValue(batchId)) {
-      if (_transferConflictRememberBatchId == batchId) {
-        _transferConflictRememberBatchId = null;
-        _transferConflictRememberOverrideConfirm = null;
-      }
+      _transferConflictDecisions.remove(batchId);
     }
   }
 
-  // return jobID
-  int addTransferJob(Entry from, bool isRemoteToLocal) {
+  void _finishEmptyDirectoryJob(int jobId, {String? error}) {
+    final filesDone = _pendingEmptyDirectoryJobs.remove(jobId);
+    if (filesDone == null) return;
+    final index = getJob(jobId);
+    if (index >= 0) {
+      final job = jobTable[index];
+      if (error != null) job.err = error;
+      if (filesDone) {
+        job.state = job.err.isEmpty ? JobState.done : JobState.error;
+      }
+      jobTable.refresh();
+    }
+    if (filesDone) unregisterTransferConflictJob(jobId);
+  }
+
+  Future<void> _createTransferDirectory(
+    int jobId,
+    String path,
+    bool isRemote,
+  ) async {
+    final id = jobID.next();
+    final reply = Completer<String?>();
+    _pendingDirectoryCreations[id] = (jobId: jobId, reply: reply);
+    try {
+      await _transferBridge.sessionCreateDir(
+        sessionId: sessionId,
+        actId: id,
+        path: path,
+        isRemote: isRemote,
+      );
+      final error = await reply.future.timeout(
+        _kRemoteReadDirTimeout,
+        onTimeout: () => 'Timed out waiting for the destination',
+      );
+      if (error != null) throw StateError('$path: $error');
+    } finally {
+      _pendingDirectoryCreations.remove(id);
+    }
+  }
+
+  bool _completeDirectoryCreation(int id, String? error) {
+    final action = _pendingDirectoryCreations.remove(id);
+    action?.reply.complete(error);
+    return action != null;
+  }
+
+  void _cancelPendingEmptyDirectories() {
+    for (final id in _pendingEmptyDirectoryJobs.keys.toList()) {
+      updateJobStatus(
+        id,
+        error: 'File transfer cancelled because the session changed',
+      );
+      unregisterTransferConflictJob(id);
+    }
+  }
+
+  bool reserveTransferDestination(
+    int jobId,
+    bool isRemoteToLocal,
+    String path, {
+    required bool isWindows,
+  }) {
+    bool isWithin(String parent, String child) => isWindows
+        ? child.startsWith(parent.endsWith(r'\') ? parent : '$parent\\')
+        : PathUtil.posixContext.isWithin(parent, child);
+    final overlaps = _transferDestinations.entries.any((entry) {
+      final active = entry.value;
+      return entry.key != jobId &&
+          active.isRemoteToLocal == isRemoteToLocal &&
+          (active.path == path ||
+              isWithin(active.path, path) ||
+              isWithin(path, active.path));
+    });
+    if (overlaps) return false;
+    _transferDestinations[jobId] = (isRemoteToLocal: isRemoteToLocal, path: path);
+    return true;
+  }
+
+  int addTransferJob(Entry from, bool isRemoteToLocal, {String to = ''}) {
     final jobID = JobController.jobID.next();
     jobTable.add(JobProgress()
       ..type = JobType.transfer
       ..fileName = path.basename(from.path)
       ..jobName = from.path
+      ..to = to
       ..totalSize = from.size
       ..state = JobState.inProgress
       ..id = jobID
@@ -1084,16 +1245,14 @@ class JobController {
   }
 
   Future<bool> jobDone(Map<String, dynamic> evt) async {
+    final id = int.tryParse(evt['id']?.toString() ?? '') ?? -1;
+    if (_completeDirectoryCreation(id, null)) return true;
     if (jobResultListener.isListening) {
       jobResultListener.complete(evt);
       // return;
     }
-    int id = -1;
     int? fileNum = 0;
     double? speed = 0;
-    try {
-      id = int.parse(evt['id']);
-    } catch (_) {}
     final jobIndex = getJob(id);
     if (jobIndex == -1) {
       unregisterTransferConflictJob(id);
@@ -1121,7 +1280,14 @@ class JobController {
       } catch (_) {}
       if (fileNum != null) job.fileNum = fileNum;
       if (speed != null) job.speed = speed;
-      job.state = JobState.done;
+      if (_pendingEmptyDirectoryJobs.containsKey(id)) {
+        _pendingEmptyDirectoryJobs[id] = true;
+      } else {
+        job.state =
+            job.err.isEmpty || job.err == 'cancel' || job.err == 'skipped'
+            ? JobState.done
+            : JobState.error;
+      }
     }
     jobTable.refresh();
     if (job.state == JobState.done || job.state == JobState.error) {
@@ -1141,6 +1307,7 @@ class JobController {
       debugPrint("Ignore job error with invalid id: $evt");
       return;
     }
+    if (_completeDirectoryCreation(id, err)) return;
     int jobIndex = getJob(id);
     if (jobIndex != -1) {
       final job = jobTable[jobIndex];
@@ -1208,8 +1375,58 @@ class JobController {
   }
 
   Future<void> cancelJob(int id) async {
+    final submission = _transferSubmissions[id];
+    if (submission != null) {
+      await (submission.cancellation ??=
+          _cancelPendingTransfer(id, submission));
+      return;
+    }
     unregisterTransferConflictJob(id);
-    await bind.sessionCancelJob(sessionId: sessionId, actId: id);
+    await _transferBridge.sessionCancelJob(sessionId: sessionId, actId: id);
+  }
+
+  Future<bool> _submitTransfer(
+    int id,
+    Future<void> Function(SessionID) send,
+  ) async {
+    final session = sessionId;
+    final submission = _TransferSubmission(session, send(session));
+    _transferSubmissions[id] = submission;
+    try {
+      await submission.result;
+      return submission.cancellation == null;
+    } catch (_) {
+      if (submission.cancellation != null) return false;
+      rethrow;
+    } finally {
+      final cancellation = submission.cancellation;
+      if (cancellation != null) await cancellation;
+      _transferSubmissions.remove(id);
+    }
+  }
+
+  Future<void> _cancelPendingTransfer(
+    int id,
+    _TransferSubmission submission,
+  ) async {
+    try {
+      // The bridge can finish the two calls out of order. Wait until the job
+      // is queued before cancelling it on the same connection.
+      final queued = await submission.result.then(
+        (_) => true,
+        onError: (Object _, StackTrace __) => false,
+      );
+      if (queued) {
+        await _transferBridge.sessionCancelJob(
+          sessionId: submission.session,
+          actId: id,
+        );
+      }
+    } catch (error) {
+      debugPrint('Failed to cancel transfer job $id: $error');
+    } finally {
+      unregisterTransferConflictJob(id);
+    }
   }
 
   Future<void> cancelTransferConflictBatch(int jobId) async {
@@ -1220,9 +1437,6 @@ class JobController {
         if (entry.value == batchId) {
           batchJobIds.add(entry.key);
         }
-      }
-      for (final id in batchJobIds) {
-        unregisterTransferConflictJob(id);
       }
     }
     final jobIdsToCancel = batchJobIds.toSet();
@@ -1235,13 +1449,13 @@ class JobController {
       job.recvJobRes = true;
     }
     jobTable.refresh();
-    for (final id in batchJobIds) {
+    await Future.wait(batchJobIds.map((id) async {
       try {
-        await bind.sessionCancelJob(sessionId: sessionId, actId: id);
+        await cancelJob(id);
       } catch (e) {
         debugPrint("Failed to cancel transfer job $id in conflict batch: $e");
       }
-    }
+    }));
   }
 
   Future<void> loadLastJob(Map<String, dynamic> evt) async {
@@ -1268,55 +1482,94 @@ class JobController {
       currJobId = JobController.jobID.next();
     }
 
-    if (!isAutoStart) {
-      if (!(isDesktop || isWebDesktop)) {
-        // Don't add to job table if not auto start on mobile.
-        // Because mobile does not support job list view now.
-        return;
+    if (!isAutoStart && !(isDesktop || isWebDesktop)) return;
+
+    final source = isRemote ? remote : to;
+    final destination = isRemote ? to : remote;
+    final jobIndex = getJob(currJobId);
+    final job = jobIndex == -1 ? JobProgress() : jobTable[jobIndex];
+    if (job.restoring) return;
+    job
+      ..type = JobType.transfer
+      ..fileName = path.basename(source)
+      ..jobName = source
+      ..id = currJobId
+      ..isRemoteToLocal = isRemote
+      ..fileNum = fileNum
+      ..remote = remote
+      ..to = destination
+      ..showHidden = showHidden
+      ..err = ''
+      ..state = JobState.paused
+      ..restoring = true;
+    if (jobIndex == -1) {
+      jobTable.add(job);
+    } else {
+      jobTable.refresh();
+    }
+    try {
+      await _transferBridge.sessionAddJob(
+        sessionId: sessionId,
+        isRemote: isRemote,
+        includeHidden: showHidden,
+        actId: currJobId,
+        path: source,
+        to: destination,
+        fileNum: fileNum,
+      );
+    } catch (e) {
+      if (jobTable.contains(job)) {
+        updateJobStatus(job.id, error: e.toString());
+        unregisterTransferConflictJob(job.id);
       }
-
-      // Add to job table if not auto start on desktop.
-      String fileName = path.basename(isRemote ? remote : to);
-      final jobProgress = JobProgress()
-        ..type = JobType.transfer
-        ..fileName = fileName
-        ..jobName = isRemote ? remote : to
-        ..id = currJobId
-        ..isRemoteToLocal = isRemote
-        ..fileNum = fileNum
-        ..remote = remote
-        ..to = to
-        ..showHidden = showHidden
-        ..state = JobState.paused;
-      jobTable.add(jobProgress);
+      return;
+    } finally {
+      job.restoring = false;
+      if (jobTable.contains(job)) jobTable.refresh();
     }
-    registerTransferConflictBatch([currJobId]);
-    await bind.sessionAddJob(
-      sessionId: sessionId,
-      isRemote: isRemote,
-      includeHidden: showHidden,
-      actId: currJobId,
-      path: isRemote ? remote : to,
-      to: isRemote ? to : remote,
-      fileNum: fileNum,
-    );
-
-    if (isAutoStart) {
-      await bind.sessionResumeJob(
-          sessionId: sessionId, actId: currJobId, isRemote: isRemote);
-    }
+    if (isAutoStart && jobTable.contains(job)) await resumeJob(job.id);
   }
 
-  void resumeJob(int jobId) {
+  Future<void> resumeJob(int jobId) async {
     final jobIndex = getJob(jobId);
-    if (jobIndex != -1) {
-      final job = jobTable[jobIndex];
-      bind.sessionResumeJob(
-          sessionId: sessionId, actId: job.id, isRemote: job.isRemoteToLocal);
-      job.state = JobState.inProgress;
+    if (jobIndex == -1) return;
+    final job = jobTable[jobIndex];
+    if (job.state != JobState.paused || job.restoring) return;
+
+    final windowsDestination = job.isRemoteToLocal
+        ? isWindows || isWebOnWindows
+        : remoteIsWindows?.call() ?? false;
+    final destination =
+        PathUtil.transferDestinationKey(job.to, windowsDestination);
+    if (!reserveTransferDestination(job.id, job.isRemoteToLocal, destination,
+        isWindows: windowsDestination)) {
+      unregisterTransferConflictJob(job.id);
+      job.err = _kTransferDestinationConflict;
       jobTable.refresh();
-    } else {
-      debugPrint("jobId $jobId is not exists");
+      return;
+    }
+    if (!hasTransferConflictJob(job.id)) {
+      registerTransferConflictBatch([job.id]);
+    }
+    job.err = '';
+    job.state = JobState.inProgress;
+    jobTable.refresh();
+    try {
+      await _submitTransfer(
+        job.id,
+        (session) => _transferBridge.sessionResumeJob(
+          sessionId: session,
+          actId: job.id,
+          isRemote: job.isRemoteToLocal,
+        ),
+      );
+    } catch (e) {
+      if (jobTable.contains(job) && job.state == JobState.inProgress) {
+        unregisterTransferConflictJob(job.id);
+        job.state = JobState.paused;
+        job.err = e.toString();
+        jobTable.refresh();
+      }
     }
   }
 
@@ -1337,10 +1590,11 @@ class JobController {
   }
 
   void clear() {
+    _cancelPendingEmptyDirectories();
     jobTable.clear();
     _transferConflictJobToBatch.clear();
-    _transferConflictRememberBatchId = null;
-    _transferConflictRememberOverrideConfirm = null;
+    _transferDestinations.clear();
+    _transferConflictDecisions.clear();
     jobResultListener.clear();
   }
 }
@@ -1385,9 +1639,9 @@ class JobResultListener<T> {
   }
 }
 
-class _RemoteReadTask {
+class _RemoteReadTask<T> {
   final bool includeHidden;
-  final Completer<FileDirectory> completer = Completer<FileDirectory>();
+  final Completer<T> completer = Completer<T>();
   final Completer<void> released = Completer<void>();
   late final Timer timer;
 
@@ -1396,21 +1650,31 @@ class _RemoteReadTask {
 
 class FileFetcher {
   // Map<String,Completer<FileDirectory>> localTasks = {}; // now we only use read local dir sync
-  final Map<String, _RemoteReadTask> _remoteReadTasks = {};
-  Map<String, Completer<List<FileDirectory>>> remoteEmptyDirsTasks = {};
+  final Map<String, _RemoteReadTask<FileDirectory>> _remoteReadTasks = {};
+  final Map<String, _RemoteReadTask<List<FileDirectory>>> _remoteEmptyDirTasks =
+      {};
   Map<int, Completer<FileDirectory>> readRecursiveTasks = {};
   int _remoteSessionGeneration = 0;
 
   final GetSessionID getSessionID;
   final ReadRemoteDirectory _readRemoteDirectory;
+  final ReadRemoteDirectory _readRemoteEmptyDirs;
   SessionID get sessionId => getSessionID();
 
-  FileFetcher(this.getSessionID, {ReadRemoteDirectory? readRemoteDirectory})
+  FileFetcher(this.getSessionID,
+      {ReadRemoteDirectory? readRemoteDirectory,
+      ReadRemoteDirectory? readRemoteEmptyDirs})
       : _readRemoteDirectory = readRemoteDirectory ??
             ((sessionId, path, includeHidden) => bind.sessionReadRemoteDir(
                 sessionId: sessionId,
                 path: path,
-                includeHidden: includeHidden));
+                includeHidden: includeHidden)),
+        _readRemoteEmptyDirs = readRemoteEmptyDirs ??
+            ((sessionId, path, includeHidden) =>
+                bind.sessionReadRemoteEmptyDirsRecursiveSync(
+                    sessionId: sessionId,
+                    path: path,
+                    includeHidden: includeHidden));
 
   bool hasPendingRemoteRead(String path) => _remoteReadTasks.containsKey(path);
 
@@ -1422,58 +1686,66 @@ class FileFetcher {
 
   void beginRemoteSession() {
     _remoteSessionGeneration++;
-    final pendingTasks = _remoteReadTasks.entries.toList(growable: false);
+    _cancelRemoteReadTasks(_remoteReadTasks);
+    _cancelRemoteReadTasks(_remoteEmptyDirTasks);
+  }
+
+  void _cancelRemoteReadTasks<T>(Map<String, _RemoteReadTask<T>> tasks) {
+    final pendingTasks = tasks.entries.toList(growable: false);
     for (final entry in pendingTasks) {
       final task = entry.value;
-      if (!_removeRemoteReadTask(entry.key, task)) continue;
+      if (!_removeRemoteReadTask(tasks, entry.key, task)) continue;
       task.completer.completeError(StateError(_kRemoteSessionChangedError));
     }
   }
 
-  _RemoteReadTask _registerRemoteReadTask(String path, bool includeHidden) {
-    if (hasPendingRemoteRead(path)) {
-      throw "Failed to registerReadTask, already have same read job";
+  Future<T> _requestRemoteRead<T>(
+    Map<String, _RemoteReadTask<T>> tasks,
+    ReadRemoteDirectory send,
+    String path,
+    bool includeHidden,
+  ) async {
+    final generation = _remoteSessionGeneration;
+    var pending = tasks[path];
+    while (pending != null) {
+      if (pending.includeHidden == includeHidden) {
+        return pending.completer.future;
+      }
+      await pending.released.future;
+      if (generation != _remoteSessionGeneration) {
+        throw StateError(_kRemoteSessionChangedError);
+      }
+      pending = tasks[path];
     }
-    final task = _RemoteReadTask(includeHidden);
-    _remoteReadTasks[path] = task;
+    final task = _RemoteReadTask<T>(includeHidden);
+    tasks[path] = task;
     task.timer = Timer(_kRemoteReadDirTimeout, () {
-      if (!_removeRemoteReadTask(path, task)) return;
+      if (!_removeRemoteReadTask(tasks, path, task)) return;
       task.completer.completeError("Failed to read dir, timeout");
     });
-    return task;
+    unawaited(Future<void>.sync(() => send(sessionId, path, includeHidden))
+        .catchError((Object error, StackTrace stackTrace) {
+      if (!_removeRemoteReadTask(tasks, path, task)) return;
+      task.completer.completeError(error, stackTrace);
+    }));
+    return task.completer.future;
   }
 
-  bool _removeRemoteReadTask(String path, _RemoteReadTask task) {
-    if (!identical(_remoteReadTasks[path], task)) return false;
-    _remoteReadTasks.remove(path);
+  bool _removeRemoteReadTask<T>(
+      Map<String, _RemoteReadTask<T>> tasks, String path, _RemoteReadTask<T> task) {
+    if (!identical(tasks[path], task)) return false;
+    tasks.remove(path);
     task.timer.cancel();
     task.released.complete();
     return true;
   }
 
-  bool _completeRemoteReadTask(String path, FileDirectory directory) {
-    final task = _remoteReadTasks[path];
-    if (task == null || !_removeRemoteReadTask(path, task)) return false;
-    task.completer.complete(directory);
+  bool _completeRemoteReadTask<T>(
+      Map<String, _RemoteReadTask<T>> tasks, String path, T result) {
+    final task = tasks[path];
+    if (task == null || !_removeRemoteReadTask(tasks, path, task)) return false;
+    task.completer.complete(result);
     return true;
-  }
-
-  Future<List<FileDirectory>> registerReadEmptyDirsTask(
-      bool isLocal, String path) {
-    // final jobs = isLocal?localJobs:remoteJobs; // maybe we will use read local dir async later
-    final tasks = remoteEmptyDirsTasks; // bypass now
-    if (tasks.containsKey(path)) {
-      throw "Failed to registerReadEmptyDirsTask, already have same read job";
-    }
-    final c = Completer<List<FileDirectory>>();
-    tasks[path] = c;
-
-    Timer(Duration(seconds: 2), () {
-      tasks.remove(path);
-      if (c.isCompleted) return;
-      c.completeError("Failed to read empty dirs, timeout");
-    });
-    return c.future;
   }
 
   Future<FileDirectory> registerReadRecursiveTask(int actID) {
@@ -1493,8 +1765,7 @@ class FileFetcher {
   }
 
   tryCompleteEmptyDirsTask(String? msg, String? isLocalStr) {
-    if (msg == null || isLocalStr == null) return;
-    late final Map<String, Completer<List<FileDirectory>>> tasks;
+    if (msg == null || isLocalStr != 'false') return;
     try {
       final map = jsonDecode(msg);
       final String path = map["path"];
@@ -1502,10 +1773,7 @@ class FileFetcher {
       final List<FileDirectory> fds =
           fdJsons.map((fdJson) => FileDirectory.fromJson(fdJson)).toList();
 
-      tasks = remoteEmptyDirsTasks;
-      final completer = tasks.remove(path);
-
-      completer?.complete(fds);
+      _completeRemoteReadTask(_remoteEmptyDirTasks, path, fds);
     } catch (e) {
       debugPrint("tryCompleteJob err: $e");
     }
@@ -1522,12 +1790,12 @@ class FileFetcher {
         return;
       }
       if (isLocalStr == "false" && fd.path.isNotEmpty) {
-        if (_completeRemoteReadTask(fd.path, fd)) {
+        if (_completeRemoteReadTask(_remoteReadTasks, fd.path, fd)) {
           return;
         }
         // A Home request uses an empty path but returns its resolved path.
         if (isLikelyRemoteHomeResponse(fd.path)) {
-          _completeRemoteReadTask("", fd);
+          _completeRemoteReadTask(_remoteReadTasks, "", fd);
         }
       }
     } catch (e) {
@@ -1539,7 +1807,7 @@ class FileFetcher {
     if (_remoteReadTasks.length != 1) return false;
     final entry = _remoteReadTasks.entries.single;
     final task = entry.value;
-    if (!_removeRemoteReadTask(entry.key, task)) return false;
+    if (!_removeRemoteReadTask(_remoteReadTasks, entry.key, task)) return false;
     task.completer.completeError(error);
     return true;
   }
@@ -1566,9 +1834,8 @@ class FileFetcher {
             fdJsons.map((fdJson) => FileDirectory.fromJson(fdJson)).toList();
         return fds;
       } else {
-        await bind.sessionReadRemoteEmptyDirsRecursiveSync(
-            sessionId: sessionId, path: path, includeHidden: showHidden);
-        return registerReadEmptyDirsTask(isLocal, path);
+        return _requestRemoteRead(
+            _remoteEmptyDirTasks, _readRemoteEmptyDirs, path, showHidden);
       }
     } catch (e) {
       return Future.error(e);
@@ -1584,26 +1851,8 @@ class FileFetcher {
         final fd = FileDirectory.fromJson(jsonDecode(res));
         return fd;
       } else {
-        final remoteSessionGeneration = _remoteSessionGeneration;
-        final pendingTask = _remoteReadTasks[path];
-        if (pendingTask != null) {
-          if (pendingTask.includeHidden == showHidden) {
-            return pendingTask.completer.future;
-          }
-          await pendingTask.released.future;
-          if (remoteSessionGeneration != _remoteSessionGeneration) {
-            throw StateError(_kRemoteSessionChangedError);
-          }
-          return fetchDirectory(path, isLocal, showHidden);
-        }
-        final task = _registerRemoteReadTask(path, showHidden);
-        unawaited(Future<void>.sync(
-                () => _readRemoteDirectory(sessionId, path, showHidden))
-            .catchError((Object error, StackTrace stackTrace) {
-          if (!_removeRemoteReadTask(path, task)) return;
-          task.completer.completeError(error, stackTrace);
-        }));
-        return task.completer.future;
+        return _requestRemoteRead(
+            _remoteReadTasks, _readRemoteDirectory, path, showHidden);
       }
     } catch (e) {
       return Future.error(e);
@@ -1711,10 +1960,13 @@ extension JobStateDisplay on JobState {
 
 enum JobType { none, transfer, deleteFile, deleteDir }
 
+const _kTransferDestinationConflict = 'Transfer destination conflict';
+
 class JobProgress {
   JobType type = JobType.none;
   JobState state = JobState.none;
   var recvJobRes = false;
+  bool restoring = false;
   var id = 0;
   var fileNum = 0;
   var speed = 0.0;
@@ -1733,6 +1985,10 @@ class JobProgress {
   var err = "";
   int lastTransferredSize = 0;
 
+  bool get hasConflictingDestination =>
+      (state == JobState.error || state == JobState.paused) &&
+      err == _kTransferDestinationConflict;
+
   double get percent =>
       totalSize > 0 ? (finishedSize.toDouble() / totalSize) : 0.0;
   String get percentText => '${(percent * 100).toStringAsFixed(0)}%';
@@ -1741,6 +1997,7 @@ class JobProgress {
     type = JobType.none;
     state = JobState.none;
     recvJobRes = false;
+    restoring = false;
     id = 0;
     fileNum = 0;
     speed = 0;
@@ -1771,6 +2028,14 @@ class JobProgress {
   }
 
   String getStatus() {
+    if (type == JobType.transfer &&
+        (state == JobState.error || state == JobState.paused) &&
+        err.isNotEmpty) {
+      if (hasConflictingDestination) {
+        return '${translate('Already exists')} · $to';
+      }
+      return '${display()} · ${translate(err)}';
+    }
     int handledFileCount = recvJobRes ? fileNum + 1 : fileNum;
     if (handledFileCount >= fileCount) {
       handledFileCount = fileCount;
@@ -1844,23 +2109,33 @@ class _PathStat {
 class PathUtil {
   static final windowsContext = path.Context(style: path.Style.windows);
   static final posixContext = path.Context(style: path.Style.posix);
+  static final _invalidWindowsCharacters = RegExp(r'[<>:"/\\|?*\x00-\x1f]');
+  static final _windowsDeviceName = RegExp(
+    r'^(?:CON|PRN|AUX|NUL|(?:COM|LPT)[1-9¹²³])$',
+    caseSensitive: false,
+  );
+  static final _asciiUppercase = RegExp(r'[A-Z]');
 
-  static String getOtherSidePath(String mainRootPath, String mainPath,
+  static String transferDestinationKey(String path, bool isWindows) =>
+      isWindows
+          // The receiver checks Unicode casing with Windows' own rules.
+          ? windowsContext.normalize(path).replaceAllMapped(
+              _asciiUppercase, (match) => match[0]!.toLowerCase())
+          : posixContext.normalize(path);
+
+  static String? getOtherSidePath(String mainRootPath, String mainPath,
       bool isMainWindows, String otherRootPath, bool isOtherWindows) {
     final mainPathUtil = isMainWindows ? windowsContext : posixContext;
     final relativePath = mainPathUtil.relative(mainPath, from: mainRootPath);
 
+    if (relativePath == '.') return otherRootPath;
     final names = mainPathUtil.split(relativePath);
-
-    final otherPathUtil = isOtherWindows ? windowsContext : posixContext;
-
-    String path = otherRootPath;
-
-    for (var name in names) {
-      path = otherPathUtil.join(path, name);
+    if (mainPathUtil.isAbsolute(relativePath) ||
+        names.any((name) => name == '..' || !validName(name, isOtherWindows))) {
+      return null;
     }
-
-    return path;
+    final otherPathUtil = isOtherWindows ? windowsContext : posixContext;
+    return otherPathUtil.joinAll([otherRootPath, ...names]);
   }
 
   static String join(String path1, String path2, bool isWindows) {
@@ -1885,10 +2160,14 @@ class PathUtil {
   }
 
   static bool validName(String name, bool isWindows) {
-    final unixFileNamePattern = RegExp(r'^[^/\0]+$');
-    final windowsFileNamePattern = RegExp(r'^[^<>:"/\\|?*]+$');
-    final reg = isWindows ? windowsFileNamePattern : unixFileNamePattern;
-    return reg.hasMatch(name);
+    if (name.isEmpty || name == '.' || name == '..') return false;
+    if (isWindows) {
+      return !name.endsWith('.') &&
+          !name.endsWith(' ') &&
+          !_invalidWindowsCharacters.hasMatch(name) &&
+          !_windowsDeviceName.hasMatch(name.split('.').first.trimRight());
+    }
+    return !name.contains('/') && !name.contains('\u0000');
   }
 }
 
@@ -2033,18 +2312,8 @@ enum FileDialogType { overwrite, unknown }
 
 class _FileDialogEvent extends BaseEvent<FileDialogType, Map<String, dynamic>> {
   WeakReference<FileModel> fileModel;
-  bool? _overrideConfirm;
-  bool _skip = false;
 
   _FileDialogEvent(this.fileModel, super.type, super.data);
-
-  void setOverrideConfirm(bool? confirm) {
-    _overrideConfirm = confirm;
-  }
-
-  void setSkip(bool skip) {
-    _skip = skip;
-  }
 
   @override
   EventCallback<Map<String, dynamic>>? findCallback(FileDialogType type) {
@@ -2054,10 +2323,7 @@ class _FileDialogEvent extends BaseEvent<FileDialogType, Map<String, dynamic>> {
     }
     switch (type) {
       case FileDialogType.overwrite:
-        return (data) async {
-          return await model.overrideFileConfirm(data,
-              overrideConfirm: _overrideConfirm, skip: _skip);
-        };
+        return model.overrideFileConfirm;
       default:
         debugPrint("Unknown event type: $type with $data");
         return null;
@@ -2066,55 +2332,4 @@ class _FileDialogEvent extends BaseEvent<FileDialogType, Map<String, dynamic>> {
 }
 
 class FileDialogEventLoop
-    extends BaseEventLoop<FileDialogType, Map<String, dynamic>> {
-  int? _batchId;
-  bool? _overrideConfirm;
-  bool _skip = false;
-
-  @override
-  Future<void> onPreConsume(
-      BaseEvent<FileDialogType, Map<String, dynamic>> evt) async {
-    final event = evt as _FileDialogEvent;
-    final model = event.fileModel.target;
-    final jobId = int.tryParse(evt.data['id']?.toString() ?? '');
-    final batchId = model == null || jobId == null
-        ? null
-        : model.jobController.transferConflictBatchId(jobId);
-    final keepRemembered = model != null &&
-        model.jobController.isTransferConflictRememberBatch(batchId);
-    // The loop only preloads the remembered batch choice. The model updates it
-    // after the user answers the current overwrite dialog.
-    if (_batchId != batchId && !keepRemembered) {
-      _batchId = batchId;
-      _overrideConfirm = null;
-      _skip = false;
-    } else {
-      _batchId = batchId;
-    }
-    if (keepRemembered) {
-      _overrideConfirm =
-          model.jobController.transferConflictRememberOverrideConfirm(batchId);
-      _skip = _overrideConfirm == null;
-    }
-    event.setOverrideConfirm(_overrideConfirm);
-    event.setSkip(_skip);
-    debugPrint(
-        "FileDialogEventLoop: consuming<jobId: ${evt.data['id']} batchId: $_batchId overrideConfirm: $_overrideConfirm, skip: $_skip>");
-  }
-
-  @override
-  Future<void> onEventsClear() {
-    _batchId = null;
-    _overrideConfirm = null;
-    _skip = false;
-    return super.onEventsClear();
-  }
-
-  void setOverrideConfirm(bool? confirm) {
-    _overrideConfirm = confirm;
-  }
-
-  void setSkip(bool skip) {
-    _skip = skip;
-  }
-}
+    extends BaseEventLoop<FileDialogType, Map<String, dynamic>> {}

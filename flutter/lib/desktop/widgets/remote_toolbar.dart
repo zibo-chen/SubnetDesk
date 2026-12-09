@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/widgets/audio_input.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
+import 'package:flutter_hbb/common/widgets/subnet_ui.dart';
 import 'package:flutter_hbb/common/widgets/toolbar.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
@@ -1357,7 +1358,7 @@ class ScreenAdjustor {
             children: [
               MenuButton(
                   child: Text(translate('Adjust Window')),
-                  onPressed: () => doAdjustWindow(context),
+                  onPressed: () => doAdjustWindow(context: context),
                   ffi: ffi),
               Divider(),
             ],
@@ -1578,7 +1579,35 @@ class ScreenAdjustor {
     return null;
   }
 
-  doAdjustWindow([BuildContext? context]) async {
+  Future<void> adjustWindowAfterResolutionChange({
+    required PeerInfo peer,
+    required int display,
+    required String displayName,
+    required Resolution requested,
+  }) async {
+    bool resolutionWasApplied() {
+      final mode = peer.resolutionOfDisplay(display);
+      return !ffi.closed &&
+          !isFullscreen &&
+          identical(ffi.ffiModel.pi, peer) &&
+          peer.currentDisplay == display &&
+          peer.tryGetDisplayIfNotAllDisplay()?.name == displayName &&
+          mode?.width == requested.width &&
+          mode?.height == requested.height;
+    }
+
+    if (!resolutionWasApplied() || !await isWindowCanBeAdjusted()) {
+      return;
+    }
+    if (await isWindowMaximized() == false && resolutionWasApplied()) {
+      await doAdjustWindow(stillApplies: resolutionWasApplied);
+    }
+  }
+
+  Future<void> doAdjustWindow({
+    BuildContext? context,
+    bool Function()? stillApplies,
+  }) async {
     // A resolution change is adjusted after a delay, when the menu context may
     // already be disposed. Each desktop_multi_window window has its own engine,
     // so that engine's first view is the current window.
@@ -1588,7 +1617,7 @@ class ScreenAdjustor {
     }
     final view = context != null ? View.of(context) : views.first;
     await updateScreen();
-    if (_screen != null) {
+    if (_screen != null && stillApplies?.call() != false) {
       final wc = WindowController.fromWindowId(windowId);
       final wasFullscreen = isFullscreen;
       cbExitFullscreen();
@@ -1599,10 +1628,12 @@ class ScreenAdjustor {
       }
       if (isLinux) {
         final isMaximized = await isWindowMaximized();
-        if (isMaximized == null) {
+        if (isMaximized == null || stillApplies?.call() == false) {
           return;
         }
         if (isMaximized == true) {
+          // Only a manual adjustment may restore a maximized window.
+          if (stillApplies != null) return;
           // setFrame may be ignored while the native window is maximized.
           try {
             await wc.unmaximize();
@@ -1618,7 +1649,7 @@ class ScreenAdjustor {
       }
       final mediaSize = MediaQueryData.fromView(view).size;
       final frame = await _getAdjustedWindowFrame(mediaSize);
-      if (frame == null) {
+      if (frame == null || stillApplies?.call() == false) {
         return;
       }
       try {
@@ -1733,6 +1764,7 @@ class _DisplayMenuState extends State<_DisplayMenu> {
         viewStyle(customPercent: _customPercent),
         scrollStyle(state, colorScheme),
         imageQuality(),
+        if (versionCmp(pi.version, '1.2.0') >= 0) frameRate(),
         codec(),
         if (ffi.connType == ConnType.defaultConn)
           _ResolutionsMenu(
@@ -2030,6 +2062,41 @@ class _DisplayMenuState extends State<_DisplayMenu> {
         });
   }
 
+  Widget frameRate() {
+    return futureBuilder(
+      future: bind
+          .sessionGetOption(sessionId: ffi.sessionId, arg: 'custom-fps')
+          .then((value) => value ?? ''),
+      hasData: (data) {
+        final fps = (int.tryParse(data as String) ?? kDefaultFps.toInt())
+            .clamp(kMinFps.toInt(), kMaxFps.toInt())
+            .toInt();
+        final choices = <int>{30, 60, 90, 120, fps}.toList()..sort();
+        return _SubmenuButton(
+          ffi: ffi,
+          child: Text('${translate('FPS')} · $fps'),
+          menuChildren: [
+            for (final value in choices)
+              RdoMenuButton<int>(
+                value: value,
+                groupValue: fps,
+                onChanged: (selected) {
+                  if (selected != null) {
+                    unawaited(bind.sessionSetCustomFps(
+                      sessionId: ffi.sessionId,
+                      fps: selected,
+                    ));
+                  }
+                },
+                child: Text('$value'),
+                ffi: ffi,
+              ),
+          ],
+        );
+      },
+    );
+  }
+
   codec() {
     return futureBuilder(
         future: toolbarCodec(context, id, ffi),
@@ -2264,7 +2331,7 @@ class _ResolutionsMenu extends StatefulWidget {
   final FFI ffi;
   final ScreenAdjustor screenAdjustor;
 
-  _ResolutionsMenu({
+  const _ResolutionsMenu({
     Key? key,
     required this.id,
     required this.ffi,
@@ -2278,66 +2345,548 @@ class _ResolutionsMenu extends StatefulWidget {
 const double _kCustomResolutionEditingWidth = 42;
 const _kCustomResolutionValue = 'custom';
 
+class LocalMonitorSettings {
+  final Resolution resolution;
+  final Resolution? pixelResolution;
+  final int scalePercent;
+
+  const LocalMonitorSettings({
+    required this.resolution,
+    required this.pixelResolution,
+    required this.scalePercent,
+  });
+
+  Resolution? get virtualMode {
+    final mode = pixelResolution;
+    return mode != null && _isVirtualDisplayMode(mode) ? mode : null;
+  }
+}
+
+@visibleForTesting
+Resolution? monitorResolutionForWindow(
+  window_size.Screen screen, {
+  required bool x11,
+  bool macPixels = false,
+}) {
+  // Windows reports pixels. Scale X11 coordinates and macOS points when the
+  // destination expects the local backing pixels.
+  final scale =
+      (x11 || macPixels) && screen.scaleFactor > 0 ? screen.scaleFactor : 1.0;
+  final size = screen.frame.size * scale;
+  if (!size.isFinite || size.isEmpty) return null;
+  return Resolution(size.width.round(), size.height.round());
+}
+
+bool _isVirtualDisplayMode(Resolution mode) =>
+    mode.width > 0 &&
+    mode.width <= 8192 &&
+    mode.height > 0 &&
+    mode.height <= 8192;
+
+@visibleForTesting
+LocalMonitorSettings? monitorSettingsForWindow(
+  window_size.Screen screen, {
+  required bool x11,
+  required bool macPixels,
+}) {
+  final resolution = monitorResolutionForWindow(screen, x11: x11);
+  if (resolution == null) return null;
+  final pixelResolution = macPixels
+      ? monitorResolutionForWindow(screen, x11: false, macPixels: true)
+      : resolution;
+  final scale = screen.scaleFactor * 100;
+  return LocalMonitorSettings(
+    resolution: resolution,
+    pixelResolution: pixelResolution,
+    scalePercent: scale >= 50 && scale <= 500 ? scale.round() : 0,
+  );
+}
+
+@visibleForTesting
+LocalMonitorSettings? monitorSettingsForWaylandWindow(
+  window_size.Screen screen,
+  List<Map<String, dynamic>> modes, {
+  required bool physicalLayout,
+}) {
+  final settings = monitorSettingsForWindow(
+    screen,
+    x11: false,
+    macPixels: false,
+  );
+  if (settings == null) return null;
+  final frame = screen.frame;
+  final matches = <(int, int, int)>{};
+  for (final mode in modes) {
+    if (mode['x'] != frame.left || mode['y'] != frame.top) continue;
+    final width = mode['width'];
+    final height = mode['height'];
+    if (width is! int || height is! int || width <= 0 || height <= 0) continue;
+    final logicalSize = switch (mode['logical_size']) {
+      [int w, int h] when w > 0 && h > 0 => (w, h),
+      _ => null,
+    };
+    final quarterTurn = mode['transform'] == 90 || mode['transform'] == 270;
+    // Some compositors already apply the rotation to their reported mode.
+    final logicalOrientation = logicalSize?.$1.compareTo(logicalSize.$2) ?? 0;
+    final alreadyOriented = logicalOrientation == 0
+        ? frame.width == width && frame.height == height
+        : width.compareTo(height) == logicalOrientation;
+    final (pixelsWide, pixelsHigh) = quarterTurn && !alreadyOriented
+        ? (height, width)
+        : (width, height);
+    final (logicalWide, logicalHigh) = logicalSize ?? (pixelsWide, pixelsHigh);
+    final logicalFrame =
+        frame.width == logicalWide && frame.height == logicalHigh;
+    final physicalFrame =
+        frame.width == pixelsWide && frame.height == pixelsHigh;
+    if (!logicalFrame && !physicalFrame) continue;
+    var scalePercent = settings.scalePercent;
+    if (logicalWide != pixelsWide || logicalHigh != pixelsHigh) {
+      final horizontal = pixelsWide / logicalWide;
+      final vertical = pixelsHigh / logicalHigh;
+      // Wayland rounds logical sizes to whole pixels.
+      final scale = (horizontal + vertical) * 50;
+      if ((horizontal - vertical).abs() < 0.02 && scale >= 50 && scale <= 500) {
+        scalePercent = scale.round();
+      }
+    }
+    matches.add((pixelsWide, pixelsHigh, scalePercent));
+  }
+
+  // An ambiguous or unavailable mode can still use GDK's integer scale.
+  final fallbackScale = physicalLayout || settings.scalePercent == 0
+      ? 1.0
+      : screen.scaleFactor;
+  final (width, height, scalePercent) = matches.length == 1
+      ? matches.single
+      : (
+          (frame.width * fallbackScale).round(),
+          (frame.height * fallbackScale).round(),
+          settings.scalePercent,
+        );
+  return LocalMonitorSettings(
+    resolution: settings.resolution,
+    pixelResolution: Resolution(width, height),
+    scalePercent: scalePercent,
+  );
+}
+
+@visibleForTesting
+Resolution? matchingLocalResolution(
+  LocalMonitorSettings? monitor,
+  PeerInfo peer,
+) {
+  if (monitor == null) return null;
+  final target = peer.platform == kPeerPlatformWindows
+      ? monitor.pixelResolution ?? monitor.resolution
+      : monitor.resolution;
+  if (peer.tryGetDisplayIfNotAllDisplay()?.isVirtualDisplayResolution == true) {
+    return target;
+  }
+  for (final mode in peer.resolutions) {
+    if (mode.width == target.width && mode.height == target.height) return mode;
+  }
+  return null;
+}
+
+@visibleForTesting
+Future<void> applyMatchingLocalResolution(
+  PeerInfo peer,
+  int displayIndex,
+  String displayName, {
+  required Future<LocalMonitorSettings?> Function() readMonitor,
+  required Future<void> Function(Resolution) applyResolution,
+}) async {
+  bool isTargetSelected() =>
+      peer.currentDisplay == displayIndex &&
+      peer.tryGetDisplayIfNotAllDisplay()?.name == displayName;
+
+  if (!isTargetSelected()) return;
+  final monitor = await readMonitor();
+  if (!isTargetSelected()) return;
+  final resolution = matchingLocalResolution(monitor, peer);
+  if (resolution != null) await applyResolution(resolution);
+}
+
+@visibleForTesting
+({Resolution mode, int scalePercent})? matchingVirtualDisplaySettings(
+  LocalMonitorSettings? monitor,
+  PeerInfo peer,
+  String displayName,
+) {
+  final mode = monitor?.virtualMode;
+  if (monitor == null || mode == null || !peer.supportsVirtualDisplayMode) {
+    return null;
+  }
+  if (displayName.isNotEmpty &&
+      (!peer.isAmyuniVirtualDisplay(displayName) ||
+          peer.tryGetDisplayIfNotAllDisplay()?.name != displayName)) {
+    return null;
+  }
+  return (
+    mode: mode,
+    scalePercent: peer.supportsVirtualDisplayScale ? monitor.scalePercent : 0,
+  );
+}
+
+@visibleForTesting
+Resolution? localModeForNewVirtualDisplay(
+  LocalMonitorSettings? monitor,
+  PeerInfo peer,
+) {
+  final settings = matchingVirtualDisplaySettings(monitor, peer, '');
+  if (settings == null ||
+      peer.isAmyuniVirtualDisplay(
+        peer.tryGetDisplayIfNotAllDisplay()?.name ?? '',
+      )) {
+    return null;
+  }
+  if (settings.scalePercent == 0 &&
+      matchingLocalResolution(monitor, peer) != null) {
+    return null;
+  }
+  return settings.mode;
+}
+
+@visibleForTesting
+List<Resolution> virtualDisplayModes(Resolution? unmatchedLocalMode) {
+  final ultraHd = Resolution(3840, 2160);
+  final local = unmatchedLocalMode;
+  return [
+    if (local != null &&
+        _isVirtualDisplayMode(local) &&
+        (local.width != ultraHd.width || local.height != ultraHd.height))
+      local,
+    ultraHd,
+  ];
+}
+
+@visibleForTesting
+class VirtualDisplaySettings extends StatefulWidget {
+  const VirtualDisplaySettings({
+    super.key,
+    required this.localMode,
+    required this.localScale,
+    this.currentMode,
+    this.supportedModes = const [],
+  });
+
+  final Resolution? localMode;
+  final int localScale;
+  final Resolution? currentMode;
+  final List<Resolution> supportedModes;
+
+  @override
+  State<VirtualDisplaySettings> createState() => _VirtualDisplaySettingsState();
+}
+
+class _VirtualDisplaySettingsState extends State<VirtualDisplaySettings> {
+  late final _supportedModes =
+      widget.supportedModes.where(_isVirtualDisplayMode).toList();
+  late final _modes = {
+    for (final mode in [
+      if (_supportedModes.isEmpty) ...[
+        Resolution(1920, 1080),
+        Resolution(2560, 1440),
+        ...virtualDisplayModes(widget.localMode),
+      ] else
+        ..._supportedModes,
+      if (widget.currentMode case final mode? when _isVirtualDisplayMode(mode))
+        mode,
+    ])
+      (mode.width, mode.height): mode,
+  }.values.toList();
+  bool get _editing => widget.currentMode != null;
+  Resolution? get _initialMode => widget.currentMode ?? widget.localMode;
+  late Resolution _mode = _modes.firstWhere(
+        (mode) =>
+            mode.width == _initialMode?.width &&
+            mode.height == _initialMode?.height,
+        orElse: () => _modes.first,
+      );
+  late int _scale = _editing || widget.localScale == 0 ? 0 : -1;
+  bool _preferImageQuality = true;
+
+  @override
+  Widget build(BuildContext context) {
+    String label(String zh, String en) => subnetText(context, zh, en);
+    final localScale = widget.localScale;
+    return AlertDialog(
+      title: Text(label('虚拟屏设置', 'Virtual display settings')),
+      content: SizedBox(
+        width: 380,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(label('分辨率', 'Resolution')),
+              DropdownButton<Resolution>(
+                value: _mode,
+                isExpanded: true,
+                items: [
+                  for (final mode in _modes)
+                    DropdownMenuItem(
+                      value: mode,
+                      child: Text('${mode.width} × ${mode.height}'),
+                    ),
+                ],
+                onChanged: (mode) {
+                  if (mode != null) setState(() => _mode = mode);
+                },
+              ),
+              const SizedBox(height: 12),
+              Text(label('远端 Windows 缩放', 'Remote Windows scaling')),
+              DropdownButton<int>(
+                value: _scale,
+                isExpanded: true,
+                items: [
+                  if (localScale != 0)
+                    DropdownMenuItem(
+                      value: -1,
+                      child: Text(label('使用本机缩放（$localScale%）',
+                          'Match this device ($localScale%)')),
+                    ),
+                  DropdownMenuItem(
+                    value: 0,
+                    child: Text(label('保留远端缩放', 'Keep the remote scale')),
+                  ),
+                  for (final percent in [100, 125, 150, 175, 200, 225, 250,
+                    300, 350, 400, 450, 500])
+                    DropdownMenuItem(value: percent, child: Text('$percent%')),
+                ],
+                onChanged: (percent) {
+                  if (percent != null) setState(() => _scale = percent);
+                },
+              ),
+              const SizedBox(height: 12),
+              Text(label('画质', 'Image Quality')),
+              DropdownButton<bool>(
+                value: _preferImageQuality,
+                isExpanded: true,
+                items: [
+                  DropdownMenuItem(
+                    value: true,
+                    child: Text(label('画质优先', 'Good image quality')),
+                  ),
+                  DropdownMenuItem(
+                    value: false,
+                    child: Text(label('保留当前画质', 'Keep current quality')),
+                  ),
+                ],
+                onChanged: (value) {
+                  if (value != null) setState(() => _preferImageQuality = value);
+                },
+              ),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: Text(label('取消', 'Cancel')),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.of(context).pop((
+            resolution: _mode,
+            scalePercent: _scale == -1 ? localScale : _scale,
+            preferImageQuality: _preferImageQuality,
+          )),
+          child: Text(_editing
+              ? label('应用', 'Apply')
+              : label('打开虚拟屏', 'Open virtual display')),
+        ),
+      ],
+    );
+  }
+}
+
 class _ResolutionsMenuState extends State<_ResolutionsMenu> {
   String _groupValue = '';
-  Resolution? _localResolution;
+  LocalMonitorSettings? _localMonitor;
+  int _monitorQuery = 0;
 
   late final TextEditingController _customWidth =
-      TextEditingController(text: rect?.width.toInt().toString() ?? '');
+      TextEditingController(text: _currentResolution?.width.toString() ?? '');
   late final TextEditingController _customHeight =
-      TextEditingController(text: rect?.height.toInt().toString() ?? '');
+      TextEditingController(text: _currentResolution?.height.toString() ?? '');
 
   FFI get ffi => widget.ffi;
   PeerInfo get pi => widget.ffi.ffiModel.pi;
   FfiModel get ffiModel => widget.ffi.ffiModel;
-  Rect? get rect => scaledRect();
   List<Resolution> get resolutions => pi.resolutions;
-  bool get isWayland => bind.mainCurrentIsWayland();
+  Resolution? get _currentResolution =>
+      pi.resolutionOfDisplay(pi.currentDisplay);
 
-  @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _getLocalResolutionWayland();
-    });
-  }
-
-  Rect? scaledRect() {
-    final scale = pi.scaleOfDisplay(pi.currentDisplay);
-    final rect = ffiModel.rect;
-    if (rect == null) {
-      return null;
-    }
-    return Rect.fromLTWH(
-      rect.left,
-      rect.top,
-      rect.width / scale,
-      rect.height / scale,
-    );
+  bool _matchesCurrentResolution(int width, int height) {
+    final current = _currentResolution;
+    return current?.width == width && current?.height == height;
   }
 
   @override
   Widget build(BuildContext context) {
     final isVirtualDisplay = ffiModel.isVirtualDisplayResolution;
+    final canOpenVirtualDisplay =
+        context.watch<FfiModel>().canOpenVirtualDisplay;
     final visible = ffiModel.keyboard &&
-        (isVirtualDisplay || resolutions.length > 1) &&
+        (isVirtualDisplay || resolutions.length > 1 || canOpenVirtualDisplay) &&
         pi.currentDisplay != kAllDisplayValue;
     if (!visible) return Offstage();
     final showOriginalBtn =
         ffiModel.isOriginalResolutionSet && !ffiModel.isOriginalResolution;
-    final showFitLocalBtn = !_isRemoteResolutionFitLocal();
+    final selectedName = pi.tryGetDisplayIfNotAllDisplay()?.name ?? '';
+    final matchingVirtualDisplay =
+        canOpenVirtualDisplay && selectedName.isNotEmpty
+        ? matchingVirtualDisplaySettings(_localMonitor, pi, selectedName)
+        : null;
+    final fitLocal = _getBestFitResolution();
+    final needsLocalResize = fitLocal != null &&
+        !_matchesCurrentResolution(fitLocal.width, fitLocal.height);
+    final showFitLocalBtn = matchingVirtualDisplay != null || needsLocalResize;
     _setGroupValue();
     return _SubmenuButton(
       ffi: widget.ffi,
+      onOpen: () => unawaited(_refreshLocalResolution()),
       menuChildren: <Widget>[
             _OriginalResolutionMenuButton(context, showOriginalBtn),
-            _FitLocalResolutionMenuButton(context, showFitLocalBtn),
+            if (matchingVirtualDisplay != null)
+              MenuButton(
+                ffi: ffi,
+                onPressed: _canChangeVirtualDisplay()
+                    ? () => _openMatchingVirtualDisplay(
+                          displayName: selectedName,
+                        )
+                    : null,
+                child: Text(
+                  subnetText(
+                    context,
+                    '当前虚拟屏 · 匹配本机分辨率和缩放',
+                    'This virtual display · Match local resolution and scale',
+                  ),
+                ),
+              )
+            else if (fitLocal != null && needsLocalResize)
+              _FitLocalResolutionMenuButton(fitLocal),
+            if (canOpenVirtualDisplay)
+              ..._virtualDisplayModeButtons(
+                context,
+                localModeForNewVirtualDisplay(_localMonitor, pi),
+              ),
             _customResolutionMenuButton(context, isVirtualDisplay),
             _menuDivider(showOriginalBtn, showFitLocalBtn, isVirtualDisplay),
           ] +
           _supportedResolutionMenuButtons(),
       child: Text(translate("Resolution")),
     );
+  }
+
+  bool _canChangeVirtualDisplay() =>
+      !ffiModel.openingVirtualDisplay &&
+      PrivacyModeState.find(widget.id).isEmpty;
+
+  List<Widget> _virtualDisplayModeButtons(
+    BuildContext context,
+    Resolution? localMode,
+  ) {
+    final configured =
+        pi.configuredVirtualDisplayModes.where(_isVirtualDisplayMode);
+    final modes = virtualDisplayModes(localMode).where((mode) =>
+        configured.isEmpty ||
+        configured.any(
+            (other) => other.width == mode.width && other.height == mode.height));
+    final supportsScale = pi.supportsVirtualDisplayScale;
+    final canMatchScale =
+        supportsScale && (_localMonitor?.scalePercent ?? 0) > 0;
+    final enabled = _canChangeVirtualDisplay();
+    final selected = pi.tryGetDisplayIfNotAllDisplay();
+    return [
+      if (selected != null && pi.isAmyuniVirtualDisplay(selected.name))
+        MenuButton(
+          ffi: ffi,
+          onPressed: enabled
+              ? () => _showVirtualDisplaySettings(context, selected: selected)
+              : null,
+          child: Text(subnetText(
+              context, '调整当前虚拟屏', 'Configure this virtual display')),
+        ),
+      if (supportsScale)
+        MenuButton(
+          ffi: ffi,
+          onPressed: enabled ? () => _showVirtualDisplaySettings(context) : null,
+          child: Text(subnetText(context, '虚拟屏设置', 'Virtual display settings')),
+        ),
+      for (final mode in modes)
+        if (mode.width == localMode?.width && mode.height == localMode?.height)
+          MenuButton(
+            ffi: ffi,
+            onPressed: enabled ? _openMatchingVirtualDisplay : null,
+            child: Text(canMatchScale
+                ? subnetText(context, '虚拟屏 · 匹配本机分辨率和缩放',
+                    'Virtual display · Match local resolution and scale')
+                : '${translate('Virtual display')} · ${mode.width} × ${mode.height}'),
+          )
+        else
+          MenuButton(
+            ffi: ffi,
+            onPressed: enabled ? () => ffiModel.openVirtualDisplay(mode) : null,
+            child: Text(
+              '${translate('Virtual display')} · ${mode.width} × ${mode.height}',
+            ),
+          ),
+    ];
+  }
+
+  Future<void> _openMatchingVirtualDisplay({String displayName = ''}) async {
+    final session = ffi;
+    final privacyMode = PrivacyModeState.find(widget.id);
+    final monitor = await _queryLocalMonitor();
+    if (session.closed || privacyMode.isNotEmpty) return;
+    final model = session.ffiModel;
+    final settings = matchingVirtualDisplaySettings(
+      monitor,
+      model.pi,
+      displayName,
+    );
+    if (settings == null) return;
+    await model.openVirtualDisplay(
+      settings.mode,
+      scalePercent: settings.scalePercent,
+      displayName: displayName,
+    );
+  }
+
+  Future<void> _showVirtualDisplaySettings(BuildContext context,
+      {Display? selected}) async {
+    final session = ffi;
+    final displayName = selected?.name ?? '';
+    final currentMode = selected == null
+        ? null
+        : Resolution(selected.width, selected.height);
+    final peer = session.ffiModel.pi;
+    final supportedModes = selected == null
+        ? peer.configuredVirtualDisplayModes
+        : peer.resolutionsForDisplay(displayName);
+    final monitor = await _queryLocalMonitor();
+    if (!context.mounted || session.closed) return;
+    final result = await showDialog<
+        ({Resolution resolution, int scalePercent, bool preferImageQuality})>(
+      context: context,
+      builder: (_) => VirtualDisplaySettings(
+        localMode: monitor?.virtualMode,
+        localScale: monitor?.scalePercent ?? 0,
+        currentMode: currentMode,
+        supportedModes: supportedModes,
+      ),
+    );
+    if (result != null && !session.closed) {
+      await session.ffiModel.openVirtualDisplay(
+        result.resolution,
+        scalePercent: result.scalePercent,
+        preferImageQuality: result.preferImageQuality,
+        displayName: displayName,
+      );
+    }
   }
 
   _setGroupValue() {
@@ -2349,8 +2898,8 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
     if (lastGroupValue == _kCustomResolutionValue) {
       _groupValue = _kCustomResolutionValue;
     } else {
-      _groupValue =
-          '${(rect?.width ?? 0).toInt()}x${(rect?.height ?? 0).toInt()}';
+      final current = _currentResolution;
+      _groupValue = '${current?.width ?? 0}x${current?.height ?? 0}';
     }
   }
 
@@ -2362,45 +2911,76 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
     );
   }
 
-  Future<void> _getLocalResolutionWayland() async {
-    if (!isWayland) return _getLocalResolution();
-    try {
-      final window = await window_size.getWindowInfo();
-      final screen = window.screen;
-      if (screen != null) {
-        setState(() {
-          _localResolution = Resolution(
-            screen.frame.width.toInt(),
-            screen.frame.height.toInt(),
-          );
-        });
-      }
-    } catch (e) {
-      debugPrint('Failed to get local resolution on Wayland: $e');
+  Future<void> _refreshLocalResolution() async {
+    final query = ++_monitorQuery;
+    // The window may have moved since the previous menu opening.
+    if (_localMonitor != null) {
+      setState(() => _localMonitor = null);
+    }
+    final monitor = await _queryLocalMonitor();
+    if (mounted && query == _monitorQuery && monitor != null) {
+      setState(() => _localMonitor = monitor);
     }
   }
 
-  _getLocalResolution() {
-    _localResolution = null;
-    final String mainDisplay = bind.mainGetMainDisplay();
-    if (mainDisplay.isNotEmpty) {
+  Future<LocalMonitorSettings?> _queryLocalMonitor() async {
+    final screen = isWeb
+        ? null
+        : await widget.screenAdjustor._getCurrentScreen();
+    final wayland = isLinux && bind.mainCurrentIsWayland();
+    if (screen != null && wayland) {
+      var physicalLayout = false;
+      var modes = <Map<String, dynamic>>[];
       try {
-        final display = json.decode(mainDisplay);
-        if (display['w'] != null && display['h'] != null) {
-          _localResolution = Resolution(display['w'], display['h']);
-          if (isWeb) {
-            if (display['scaleFactor'] != null) {
-              _localResolution = Resolution(
-                (display['w'] / display['scaleFactor']).toInt(),
-                (display['h'] / display['scaleFactor']).toInt(),
-              );
-            }
-          }
+        final layout = await bind.mainGetCommon(
+          key: 'gnome-monitor-layout-mode',
+        );
+        physicalLayout = layout == 'physical';
+        final modesJson = await bind.mainGetCommon(
+          key: 'wayland-monitor-modes',
+        );
+        if (modesJson.isNotEmpty) {
+          modes = (jsonDecode(modesJson) as List)
+              .whereType<Map<String, dynamic>>()
+              .toList();
         }
       } catch (e) {
-        debugPrint('Failed to decode $mainDisplay, $e');
+        debugPrint('Failed to read the Wayland monitor modes: $e');
       }
+      return monitorSettingsForWaylandWindow(
+        screen,
+        modes,
+        physicalLayout: physicalLayout,
+      );
     }
+    final current = screen == null
+        ? null
+        : monitorSettingsForWindow(screen, x11: isLinux, macPixels: isMacOS);
+    if (current != null) return current;
+    final resolution = _getPrimaryResolution();
+    if (resolution == null) return null;
+    return LocalMonitorSettings(
+      resolution: resolution,
+      pixelResolution: wayland ? null : resolution,
+      scalePercent: 0,
+    );
+  }
+
+  Resolution? _getPrimaryResolution() {
+    try {
+      final mainDisplay = bind.mainGetMainDisplay();
+      if (mainDisplay.isEmpty) return null;
+      final display = json.decode(mainDisplay);
+      final width = display['w'] as num;
+      final height = display['h'] as num;
+      final scale = isWeb ? (display['scaleFactor'] as num? ?? 1) : 1;
+      if (width > 0 && height > 0 && scale > 0) {
+        return Resolution((width / scale).round(), (height / scale).round());
+      }
+    } catch (e) {
+      debugPrint('Failed to read the primary monitor resolution: $e');
+    }
+    return null;
   }
 
   // This widget has been unmounted, so the State no longer has a context
@@ -2425,42 +3005,37 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
       }
     }
 
-    if (w != null && h != null) {
-      if (w != rect?.width.toInt() || h != rect?.height.toInt()) {
-        await _changeResolution(w, h);
-      }
+    if (w != null && h != null && !_matchesCurrentResolution(w, h)) {
+      await _changeResolution(w, h);
     }
   }
 
-  _changeResolution(int w, int h) async {
-    if (pi.currentDisplay == kAllDisplayValue) {
+  Future<void> _changeResolution(int w, int h) async {
+    final session = ffi;
+    final peer = pi;
+    final display = peer.currentDisplay;
+    final displayName = peer.tryGetDisplayIfNotAllDisplay()?.name;
+    final adjustor = widget.screenAdjustor;
+    if (session.closed || displayName == null) {
       return;
     }
     await bind.sessionChangeResolution(
-      sessionId: ffi.sessionId,
-      display: pi.currentDisplay,
+      sessionId: session.sessionId,
+      display: display,
       width: w,
       height: h,
     );
-    Future.delayed(Duration(seconds: 3), () async {
-      final rect = ffiModel.rect;
-      if (rect == null) {
-        return;
-      }
-      if (w == rect.width.toInt() && h == rect.height.toInt()) {
-        if (!await widget.screenAdjustor.isWindowCanBeAdjusted()) {
-          return;
-        }
-        if (widget.screenAdjustor.isFullscreen) {
-          return;
-        }
-        if ((await widget.screenAdjustor.isWindowMaximized()) == false) {
-          // This delayed callback can outlive the menu State, so its context
-          // is unsafe.
-          widget.screenAdjustor.doAdjustWindow();
-        }
-      }
-    });
+
+    // This delayed callback can outlive the menu State.
+    Future.delayed(
+      const Duration(seconds: 3),
+      () => adjustor.adjustWindowAfterResolutionChange(
+        peer: peer,
+        display: display,
+        displayName: displayName,
+        requested: Resolution(w, h),
+      ),
+    );
   }
 
   Widget _OriginalResolutionMenuButton(
@@ -2486,21 +3061,33 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
     );
   }
 
-  Widget _FitLocalResolutionMenuButton(
-      BuildContext context, bool showFitLocalBtn) {
-    return Offstage(
-      offstage: !showFitLocalBtn,
-      child: MenuButton(
-        onPressed: () {
-          final resolution = _getBestFitResolution();
-          if (resolution != null) {
-            _changeResolution(resolution.width, resolution.height);
-          }
-        },
-        ffi: widget.ffi,
-        child: Text(
-            '${translate('resolution_fit_local_tip')} ${_localResolution?.width ?? 0}x${_localResolution?.height ?? 0}'),
-      ),
+  Widget _FitLocalResolutionMenuButton(Resolution mode) {
+    final session = ffi;
+    final peer = pi;
+    final displayIndex = peer.currentDisplay;
+    final displayName = peer.tryGetDisplayIfNotAllDisplay()?.name;
+    return MenuButton(
+      onPressed: () async {
+        if (displayName == null || session.closed) return;
+        await applyMatchingLocalResolution(
+          peer,
+          displayIndex,
+          displayName,
+          readMonitor: _queryLocalMonitor,
+          applyResolution: (resolution) async {
+            if (session.closed ||
+                !identical(ffi, session) ||
+                !identical(pi, peer) ||
+                _matchesCurrentResolution(resolution.width, resolution.height)) {
+              return;
+            }
+            await _changeResolution(resolution.width, resolution.height);
+          },
+        );
+      },
+      ffi: widget.ffi,
+      child: Text(
+          '${translate('resolution_fit_local_tip')} ${mode.width}x${mode.height}'),
     );
   }
 
@@ -2556,36 +3143,8 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
           child: Text('${e.width}x${e.height}')))
       .toList();
 
-  Resolution? _getBestFitResolution() {
-    if (_localResolution == null) {
-      return null;
-    }
-
-    if (ffiModel.isVirtualDisplayResolution) {
-      return _localResolution!;
-    }
-
-    for (final r in resolutions) {
-      if (r.width == _localResolution!.width &&
-          r.height == _localResolution!.height) {
-        return r;
-      }
-    }
-
-    return null;
-  }
-
-  bool _isRemoteResolutionFitLocal() {
-    if (_localResolution == null) {
-      return true;
-    }
-    final bestFitResolution = _getBestFitResolution();
-    if (bestFitResolution == null) {
-      return true;
-    }
-    return bestFitResolution.width == rect?.width.toInt() &&
-        bestFitResolution.height == rect?.height.toInt();
-  }
+  Resolution? _getBestFitResolution() =>
+      matchingLocalResolution(_localMonitor, pi);
 }
 
 class _KeyboardMenu extends StatelessWidget {
@@ -2763,7 +3322,8 @@ class _KeyboardMenu extends StatelessWidget {
         groupValue: inputSource,
         onChanged: enabled
             ? (v) async {
-                if (v != null) {
+                if (v != null && v != stateGlobal.getInputSource()) {
+                  ffi.inputModel.releaseFlutterKeys();
                   await stateGlobal.setInputSource(ffi.sessionId, v);
                   await ffi.ffiModel.checkDesktopKeyboardMode();
                   await ffi.inputModel.updateKeyboardMode();
@@ -3226,18 +3786,22 @@ class _SubmenuButton extends StatelessWidget {
   final List<Widget> menuChildren;
   final Widget? child;
   final FFI ffi;
+  final VoidCallback? onOpen;
   const _SubmenuButton({
     Key? key,
     required this.menuChildren,
     required this.child,
     required this.ffi,
+    this.onOpen,
   }) : super(key: key);
 
   @override
   Widget build(BuildContext context) {
     return SubmenuButton(
-      onOpen: () =>
-          _ToolbarInteractionScope.maybeOf(context)?.onMenuChanged(true),
+      onOpen: () {
+        _ToolbarInteractionScope.maybeOf(context)?.onMenuChanged(true);
+        onOpen?.call();
+      },
       onClose: () =>
           _ToolbarInteractionScope.maybeOf(context)?.onMenuChanged(false),
       key: key,

@@ -86,6 +86,8 @@ pub struct Session<T: InvokeUiSession> {
     // Indicate whether the session is reconnected.
     // Used to auto start file transfer after reconnection.
     pub reconnect_count: Arc<AtomicUsize>,
+    // Keep releases in the keyboard mode that sent the corresponding key-down.
+    pub(crate) flutter_key_modes: Arc<Mutex<HashMap<rdev::Key, KeyboardMode>>>,
 }
 
 #[derive(Clone)]
@@ -207,6 +209,14 @@ impl SessionPermissionConfig {
 }
 
 impl<T: InvokeUiSession> Session<T> {
+    pub(crate) fn try_send(&self, data: Data) -> bool {
+        self.sender
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|sender| sender.send(data).is_ok())
+    }
+
     pub fn lan_credential(&self) -> Option<LanSessionCredential> {
         self.lan_credential.lock().unwrap().clone()
     }
@@ -511,6 +521,35 @@ impl<T: InvokeUiSession> Session<T> {
         self.send(Data::Message(msg_out));
     }
 
+    #[cfg(feature = "flutter")]
+    pub fn open_virtual_display(
+        &self,
+        session_id: String,
+        request_id: String,
+        width: i32,
+        height: i32,
+        scale_percent: u32,
+        display_name: String,
+    ) {
+        let mut misc = Misc::new();
+        misc.set_virtual_display_mode_request(VirtualDisplayModeRequest {
+            session_id,
+            request_id,
+            scale_percent,
+            display_name,
+            resolution: Some(Resolution {
+                width,
+                height,
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        });
+        let mut msg = Message::new();
+        msg.set_misc(misc);
+        self.send(Data::Message(msg));
+    }
+
     #[cfg(not(feature = "flutter"))]
     pub fn refresh_video(&self, _display: i32) {
         self.send(Data::Message(LoginConfigHandler::refresh()));
@@ -542,17 +581,9 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn save_image_quality(&self, value: String) {
-        let msg = self.lc.write().unwrap().save_image_quality(value.clone());
+        let msg = self.lc.write().unwrap().save_image_quality(value);
         if let Some(msg) = msg {
             self.send(Data::Message(msg));
-        }
-        if value != "custom" {
-            let last_auto_fps = self.lc.read().unwrap().last_auto_fps;
-            if last_auto_fps.unwrap_or(usize::MAX) >= 60 {
-                // Non-custom quality keeps the LAN high-performance frame budget.
-                let msg = self.lc.write().unwrap().set_custom_fps(60, false);
-                self.send(Data::Message(msg));
-            }
         }
     }
 
@@ -561,7 +592,8 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn set_custom_fps(&self, custom_fps: i32) {
-        let msg = self.lc.write().unwrap().set_custom_fps(custom_fps, true);
+        let mut config = self.lc.write().unwrap();
+        let msg = config.set_custom_fps(custom_fps);
         self.send(Data::Message(msg));
     }
 
@@ -893,10 +925,15 @@ impl<T: InvokeUiSession> Session<T> {
         self.send(Data::Message(msg_out));
     }
 
-    pub fn switch_display(&self, display: i32) {
-        let (w, h) = match self.lc.read().unwrap().get_custom_resolution(display) {
-            Some((w, h)) => (w, h),
-            None => (0, 0),
+    pub fn switch_display(&self, display: i32, restore_resolution: bool) {
+        let (w, h) = if restore_resolution {
+            self.lc
+                .read()
+                .unwrap()
+                .get_custom_resolution(display)
+                .unwrap_or_default()
+        } else {
+            (0, 0)
         };
 
         let mut misc = Misc::new();
@@ -1336,6 +1373,7 @@ impl<T: InvokeUiSession> Session<T> {
         }
         let round = connection_round_state_lock.new_round();
         drop(connection_round_state_lock);
+        self.flutter_key_modes.lock().unwrap().clear();
 
         let cloned = self.clone();
 
@@ -1415,6 +1453,7 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn close(&self) {
+        self.flutter_key_modes.lock().unwrap().clear();
         self.send(Data::Close);
     }
 
@@ -1654,6 +1693,8 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn job_done(&self, id: i32, file_num: i32);
     fn clear_all_jobs(&self);
     fn new_message(&self, msg: String);
+    #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+    fn desktop_file_drop(&self, _items: String) {}
     fn update_transfer_list(&self);
     fn load_last_job(&self, cnt: i32, job_json: &str, auto_start: bool);
     fn update_folder_files(
@@ -1693,6 +1734,8 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn set_multiple_windows_session(&self, sessions: Vec<WindowsSession>);
     fn set_current_display(&self, disp_idx: i32);
     #[cfg(feature = "flutter")]
+    fn handle_virtual_display_mode_result(&self, _result: VirtualDisplayModeResult) {}
+    #[cfg(feature = "flutter")]
     fn is_multi_ui_session(&self) -> bool;
     fn update_record_status(&self, start: bool);
     fn update_empty_dirs(&self, _res: ReadEmptyDirsResponse) {}
@@ -1723,9 +1766,7 @@ impl<T: InvokeUiSession> Interface for Session<T> {
     }
 
     fn send(&self, data: Data) {
-        if let Some(sender) = self.sender.read().unwrap().as_ref() {
-            sender.send(data).ok();
-        }
+        self.try_send(data);
     }
 
     fn msgbox(&self, msgtype: &str, title: &str, text: &str, link: &str) {
@@ -1839,16 +1880,6 @@ impl<T: InvokeUiSession> Interface for Session<T> {
             );
         }
         self.on_connected(self.lc.read().unwrap().conn_type);
-        #[cfg(windows)]
-        {
-            let mut path = std::env::temp_dir();
-            path.push(self.get_id());
-            let path = path.with_extension(crate::get_app_name().to_lowercase());
-            std::fs::File::create(&path).ok();
-            if let Some(path) = path.to_str() {
-                crate::platform::windows::add_recent_document(&path);
-            }
-        }
         if !pi.windows_sessions.sessions.is_empty() {
             let selected = self
                 .lc
@@ -2129,4 +2160,37 @@ async fn start_one_port_forward<T: InvokeUiSession>(
         handler.on_error(&format!("Failed to listen on {}: {}", port, err));
     }
     log::info!("port forward (:{}) exit", port);
+}
+
+#[cfg(all(test, feature = "flutter"))]
+#[test]
+fn virtual_display_request_carries_the_selected_output() {
+    use hbb_common::protobuf::Message as _;
+
+    let session = Session::<crate::flutter::FlutterHandler>::default();
+    let (sender, mut receiver) = mpsc::unbounded_channel();
+    *session.sender.write().unwrap() = Some(sender);
+    let session_id = "11111111-1111-1111-1111-111111111111";
+    let request_id = "22222222-2222-2222-2222-222222222222";
+    for display in [r"\\.\DISPLAY2", ""] {
+        session.open_virtual_display(
+            session_id.to_owned(),
+            request_id.to_owned(),
+            3840,
+            2160,
+            200,
+            display.to_owned(),
+        );
+        let Data::Message(message) = receiver.try_recv().unwrap() else {
+            panic!("Expected a virtual display mode request");
+        };
+        let bytes = message.write_to_bytes().unwrap();
+        let message = Message::parse_from_bytes(&bytes).unwrap();
+        let request = message.misc().virtual_display_mode_request();
+        assert_eq!(request.display_name, display);
+        assert_eq!(request.session_id, session_id);
+        assert_eq!(request.request_id, request_id);
+        assert_eq!(request.scale_percent, 200);
+        assert_eq!((request.resolution.width, request.resolution.height), (3840, 2160));
+    }
 }

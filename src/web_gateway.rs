@@ -627,7 +627,12 @@ fn build_certificate_subject_alt_names(
             .filter(|address| !address.is_unspecified())
             .map(ToString::to_string),
     );
-    names.extend(interface_addresses.iter().map(ToString::to_string));
+    names.extend(
+        interface_addresses
+            .iter()
+            .filter(|address| crate::lan_server::listener_covers_address(listen_addresses, **address))
+            .map(ToString::to_string),
+    );
     names.sort();
     names.dedup();
     names
@@ -641,23 +646,7 @@ fn certificate_subject_alt_names() -> Vec<String> {
             Vec::new()
         }
     };
-    let mut interface_addresses = Vec::new();
-    for interface in default_net::get_interfaces() {
-        interface_addresses.extend(
-            interface
-                .ipv4
-                .into_iter()
-                .filter(|network| web_source_allowed(IpAddr::V4(network.addr)))
-                .map(|network| IpAddr::V4(network.addr)),
-        );
-        interface_addresses.extend(
-            interface
-                .ipv6
-                .into_iter()
-                .filter(|network| web_source_allowed(IpAddr::V6(network.addr)))
-                .map(|network| IpAddr::V6(network.addr)),
-        );
-    }
+    let interface_addresses = crate::lan::local_connectable_addresses();
     build_certificate_subject_alt_names(
         &Config::get_option("web-allowed-hosts"),
         &listen_addresses,
@@ -695,7 +684,7 @@ fn normalize_configured_host(value: &str) -> ResultType<String> {
         .ok_or_else(|| anyhow!("Invalid Web allowed host: {value}"))
 }
 
-fn configured_allowed_hosts(
+pub(crate) fn configured_allowed_hosts(
     configured: &str,
     base_hosts: Vec<String>,
 ) -> ResultType<HashSet<String>> {
@@ -984,16 +973,8 @@ fn configured_address_values(web_value: &str, lan_value: &str) -> ResultType<Vec
     } else {
         web_value
     };
-    let values: Vec<_> = selected
-        .split(',')
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(|value| {
-            value
-                .parse::<IpAddr>()
-                .map_err(|_| anyhow!("Invalid Web listen address: {value}"))
-        })
-        .collect::<Result<_, _>>()?;
+    let values = crate::lan_server::parse_listen_addresses(selected)
+        .map_err(|error| anyhow!("Web listening configuration failed. {error}"))?;
     if values.is_empty() {
         Ok(vec![IpAddr::V4(Ipv4Addr::UNSPECIFIED)])
     } else {
@@ -1016,7 +997,7 @@ fn configured_network_value(web_value: &str, lan_value: &str) -> String {
     }
 }
 
-fn web_source_allowed(ip: IpAddr) -> bool {
+pub(crate) fn web_source_allowed(ip: IpAddr) -> bool {
     let configured = configured_network_value(
         &Config::get_option("web-allowed-networks"),
         &Config::get_option("lan-allowed-networks"),
@@ -1523,9 +1504,8 @@ pub async fn bind(
     let mut listeners = Vec::new();
     for address in addresses {
         let socket_addr = SocketAddr::new(address, port);
-        let listener = std::net::TcpListener::bind(socket_addr)
+        let listener = crate::lan_server::bind_configured_listener(socket_addr, false)
             .with_context(|| format!("Failed to bind Web access on {socket_addr}"))?;
-        listener.set_nonblocking(true)?;
         listeners.push((socket_addr, listener));
     }
     let mut endpoint_hosts = allowed_hosts.iter().cloned().collect::<Vec<_>>();
@@ -1692,7 +1672,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            configured_address_values("", "192.168.1.20").unwrap(),
+            configured_address_values("", "::ffff:192.168.1.20,192.168.1.20").unwrap(),
             vec!["192.168.1.20".parse::<IpAddr>().unwrap()]
         );
         assert_eq!(
@@ -1731,6 +1711,17 @@ mod tests {
         assert!(configured_allowed_hosts("", names)
             .unwrap()
             .contains(&vpn_address.to_string()));
+    }
+
+    #[test]
+    fn wildcard_web_listener_names_only_addresses_in_its_family() {
+        let listeners = ["0.0.0.0".parse().unwrap()];
+        let local = ["192.168.1.24".parse().unwrap(), "fd00::24".parse().unwrap()];
+        assert!(!crate::lan_server::source_allowed_with(local[0], "100.99.0.0/16"));
+        let names = build_certificate_subject_alt_names("", &listeners, &local);
+        assert!(names.contains(&local[0].to_string()));
+        assert!(!names.contains(&local[1].to_string()));
+        assert!(!names.contains(&listeners[0].to_string()));
     }
 
     #[test]

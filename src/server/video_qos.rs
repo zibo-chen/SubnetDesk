@@ -35,7 +35,6 @@ const DELAY_THRESHOLD_150MS: u32 = 150; // 150ms is the threshold for good netwo
 #[derive(Default, Debug, Clone)]
 struct UserDelay {
     delay_history: VecDeque<u32>,
-    fps: Option<u32>,
     rtt_calculator: RttCalculator,
 }
 
@@ -73,7 +72,8 @@ impl UserDelay {
 // User session data structure
 #[derive(Default, Debug, Clone)]
 struct UserData {
-    auto_adjust_fps: Option<u32>, // reserve for compatibility
+    joined_at: Option<Instant>,
+    auto_adjust_fps: Option<u32>,
     custom_fps: Option<u32>,
     quality: Option<(i64, Quality)>, // (time, quality)
     delay: UserDelay,
@@ -88,46 +88,49 @@ struct DisplayData {
 
 // Main QoS controller structure
 pub struct VideoQoS {
-    fps: u32,
     ratio: f32,
     users: HashMap<i32, UserData>,
     displays: HashMap<String, DisplayData>,
     bitrate_store: u32,
     adjust_ratio_instant: Instant,
     abr_config: bool,
-    new_user_instant: Instant,
 }
 
 impl Default for VideoQoS {
     fn default() -> Self {
         VideoQoS {
-            fps: FPS,
             ratio: LAN_DEFAULT_BITRATE_RATIO,
             users: Default::default(),
             displays: Default::default(),
             bitrate_store: 0,
             adjust_ratio_instant: Instant::now(),
             abr_config: false,
-            new_user_instant: Instant::now(),
         }
     }
 }
 
 // Basic functionality
 impl VideoQoS {
-    // Calculate seconds per frame based on current FPS
-    pub fn spf(&self) -> Duration {
-        Duration::from_secs_f32(1. / (self.fps() as f32))
-    }
-
-    // Get current FPS within valid range
-    pub fn fps(&self) -> u32 {
-        let fps = self.fps;
-        if fps >= MIN_FPS && fps <= MAX_FPS {
-            fps
-        } else {
-            FPS
-        }
+    /// Return the requested encoder rate and actual capture rate for one stream.
+    pub fn frame_rates(&self, subscribers: impl Iterator<Item = i32>) -> (u32, u32) {
+        let now = Instant::now();
+        subscribers
+            .filter_map(|id| self.users.get(&id))
+            .map(|user| {
+                let requested = user.custom_fps.unwrap_or(FPS);
+                let mut effective = requested.min(user.auto_adjust_fps.unwrap_or(MAX_FPS));
+                if user
+                    .joined_at
+                    .is_some_and(|joined| now - joined < Duration::from_secs(1))
+                {
+                    effective = effective.min(INIT_FPS);
+                }
+                (requested, effective)
+            })
+            .reduce(|(a_requested, a_effective), (b_requested, b_effective)| {
+                (a_requested.min(b_requested), a_effective.min(b_effective))
+            })
+            .unwrap_or((FPS, FPS))
     }
 
     // Store bitrate for later use
@@ -169,11 +172,16 @@ impl VideoQoS {
 impl VideoQoS {
     // Initialize new user session
     pub fn on_connection_open(&mut self, id: i32) {
-        self.users.insert(id, UserData::default());
+        self.users.insert(
+            id,
+            UserData {
+                joined_at: Some(Instant::now()),
+                ..Default::default()
+            },
+        );
         // SubnetDesk only accepts LAN/VPN direct connections. Do not apply the
         // WAN-oriented bitrate ramp and delay-based quality reduction by default.
         self.abr_config = false;
-        self.new_user_instant = Instant::now();
     }
 
     // Clean up user session
@@ -189,7 +197,10 @@ impl VideoQoS {
             return;
         }
         if let Some(user) = self.users.get_mut(&id) {
-            user.custom_fps = Some(fps);
+            if user.custom_fps.replace(fps) != Some(fps) {
+                // The client measures decoder capacity again after an explicit rate change.
+                user.auto_adjust_fps = None;
+            }
         }
     }
 
@@ -231,13 +242,10 @@ impl VideoQoS {
     }
 
     pub fn user_network_delay(&mut self, id: i32, delay: u32) {
-        let highest_fps = self.highest_fps();
         if let Some(user) = self.users.get_mut(&id) {
             let delay = delay.max(10);
             user.delay.add_delay(delay);
-            user.delay.fps = Some(highest_fps);
         }
-        self.adjust_fps();
     }
 
     pub fn user_delay_response_elapsed(&mut self, id: i32, elapsed: u128) {
@@ -264,7 +272,6 @@ impl VideoQoS {
         if let Some(display) = self.displays.get_mut(video_service_name) {
             display.send_counter += send_counter;
         }
-        self.adjust_fps();
         let abr_enabled = self.in_vbr_state();
         if abr_enabled {
             if self.adjust_ratio_instant.elapsed().as_secs() >= ADJUST_RATIO_INTERVAL as u64 {
@@ -280,29 +287,6 @@ impl VideoQoS {
         } else {
             self.ratio = self.latest_quality().ratio();
         }
-    }
-
-    #[inline]
-    fn highest_fps(&self) -> u32 {
-        let user_fps = |u: &UserData| {
-            let mut fps = u.custom_fps.unwrap_or(FPS);
-            if let Some(auto_adjust_fps) = u.auto_adjust_fps {
-                if fps == 0 || auto_adjust_fps < fps {
-                    fps = auto_adjust_fps;
-                }
-            }
-            fps
-        };
-
-        let fps = self
-            .users
-            .iter()
-            .map(|(_, u)| user_fps(u))
-            .filter(|u| *u >= MIN_FPS)
-            .min()
-            .unwrap_or(FPS);
-
-        fps.clamp(MIN_FPS, MAX_FPS)
     }
 
     // Get latest quality settings from all users
@@ -412,28 +396,7 @@ impl VideoQoS {
         self.adjust_ratio_instant = Instant::now();
     }
 
-    // Adjust fps based on network delay and user response time
-    fn adjust_fps(&mut self) {
-        let highest_fps = self.highest_fps();
-        // Get minimum fps from all users
-        let mut fps = self
-            .users
-            .iter()
-            .map(|u| u.1.delay.fps.unwrap_or(INIT_FPS))
-            .min()
-            .unwrap_or(INIT_FPS);
-
-        // Keep startup bounded by the LAN profile, while respecting a lower
-        // explicit/decoder-provided frame limit from `highest_fps` below.
-        if self.new_user_instant.elapsed().as_secs() < 1 {
-            if fps > INIT_FPS {
-                fps = INIT_FPS;
-            }
-        }
-
-        // Ensure fps stays within valid range
-        self.fps = fps.clamp(MIN_FPS, highest_fps);
-    }
+    // Apply current client limits without waiting for a network-delay sample.
 }
 
 #[derive(Default, Debug, Clone)]
@@ -502,7 +465,7 @@ mod tests {
     fn lan_profile_starts_with_full_quality_and_sixty_fps() {
         let qos = VideoQoS::default();
 
-        assert_eq!(qos.fps(), 60);
+        assert_eq!(qos.frame_rates([].into_iter()), (60, 60));
         assert_eq!(qos.latest_quality().ratio(), 2.0);
     }
 
@@ -513,7 +476,7 @@ mod tests {
 
         qos.user_network_delay(1, 750);
 
-        assert_eq!(qos.fps(), 60);
+        assert_eq!(qos.frame_rates([1].into_iter()), (60, 60));
     }
 
     #[test]
@@ -524,6 +487,53 @@ mod tests {
 
         qos.user_network_delay(1, 10);
 
-        assert_eq!(qos.fps(), 30);
+        assert_eq!(qos.frame_rates([1].into_iter()), (30, 30));
+    }
+
+    #[test]
+    fn higher_target_uses_client_capacity_after_startup_without_a_delay_sample() {
+        let mut qos = VideoQoS::default();
+        qos.on_connection_open(1);
+        qos.user_custom_fps(1, 120);
+        assert_eq!(qos.frame_rates([1].into_iter()), (120, 60));
+
+        qos.users.get_mut(&1).unwrap().joined_at = Some(Instant::now() - Duration::from_secs(1));
+        assert_eq!(qos.frame_rates([1].into_iter()), (120, 120));
+
+        qos.user_auto_adjust_fps(1, 85);
+        assert_eq!(qos.frame_rates([1].into_iter()), (120, 85));
+        qos.user_custom_fps(1, 60);
+        qos.user_auto_adjust_fps(1, 120);
+        assert_eq!(qos.frame_rates([1].into_iter()), (60, 60));
+    }
+
+    #[test]
+    fn an_explicit_rate_change_discards_the_previous_decoder_limit() {
+        let mut qos = VideoQoS::default();
+        qos.on_connection_open(1);
+        qos.users.get_mut(&1).unwrap().joined_at = Some(Instant::now() - Duration::from_secs(1));
+        qos.user_custom_fps(1, 60);
+        qos.user_auto_adjust_fps(1, 50);
+
+        qos.user_custom_fps(1, 60);
+        assert_eq!(qos.frame_rates([1].into_iter()), (60, 50));
+        qos.user_custom_fps(1, 120);
+        assert_eq!(qos.frame_rates([1].into_iter()), (120, 120));
+        qos.user_auto_adjust_fps(1, 95);
+        assert_eq!(qos.frame_rates([1].into_iter()), (120, 95));
+    }
+
+    #[test]
+    fn a_new_viewer_limits_only_the_streams_they_watch() {
+        let mut qos = VideoQoS::default();
+        qos.on_connection_open(1);
+        qos.user_custom_fps(1, 120);
+        qos.users.get_mut(&1).unwrap().joined_at = Some(Instant::now() - Duration::from_secs(1));
+        qos.on_connection_open(2);
+        qos.user_custom_fps(2, 120);
+
+        assert_eq!(qos.frame_rates([1].into_iter()), (120, 120));
+        assert_eq!(qos.frame_rates([1, 2].into_iter()), (120, 60));
+        assert_eq!(qos.frame_rates([2].into_iter()), (120, 60));
     }
 }
