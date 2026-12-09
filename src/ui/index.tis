@@ -24,20 +24,13 @@ class App: Reactor.Component {
     function refresh() {
         try {
             this.info = readJson(handler.get_lan_server_info());
+            if(this.page == "lan") this.peers = readJson(handler.get_lan_peers());
+            else if(this.page == "recent") this.peers = readJson(handler.get_recent_sessions());
+            else if(this.page == "favorite") this.peers = readJson(handler.get_favorite_sessions());
+            else this.peers = [];
+            for(var peer in this.peers)
+                if(!peer.fingerprint && !peer.alias) peer.alias=handler.get_peer_option(peer.id,"alias");
             this.favorites = handler.get_fav();
-            var discovered = readJson(handler.get_lan_peers());
-            var recent = readJson(handler.get_recent_sessions());
-            var all = this.page == "lan" ? discovered : recent;
-            if (this.page == "favorite") {
-                for (var peer in discovered) {
-                    var found = false;
-                    for (var previous in recent) if (previous.id == peer.id) found = true;
-                    if (!found) recent.push(peer);
-                }
-                var favorites = this.favorites;
-                all = recent.filter(function(p) { return favorites.indexOf(p.id) >= 0; });
-            }
-            this.peers = all.map(function(peer) { peer.alias=handler.get_peer_option(peer.id,"alias") || peer.alias; return peer; });
             this.error = "";
         } catch(e) { this.error = e.toString(); }
         this.update();
@@ -83,16 +76,17 @@ class App: Reactor.Component {
     }
     function peerCard(peer) {
         var id=peer.id;
+        var address=peer.address || id;
         var favorite=this.favorites.indexOf(id)>=0;
         var status=peer.online === true ? "online" : peer.online === false ? "offline" : "unknown";
         return <article .peer-card key={id}>
             <div .platform-banner><div .platform-icon>{platformSvg(peer.platform,"#ffffff")}</div></div>
             <div .peer-meta><span class={"presence "+status}/> LAN<button .icon-button .favorite checked={favorite} title={translate("Favorites")} data-id={id} data-action="favorite">{lanIcon(favorite ? "star-filled" : "star",favorite ? "favorite" : "normal")}</button></div>
-            <h3>{peer.alias || peer.hostname || id}</h3>
+            <h3>{peer.alias || peer.hostname || address}</h3>
             <div .peer-detail>{lanIcon("person")}<span>{peer.username || "-"}</span></div>
             <div .peer-detail>{lanIcon("desktop")}<span>{peer.hostname || "-"}</span></div>
-            <div .peer-detail .peer-address>{lanIcon("network")}<span>{id}</span></div>
-            <div .peer-actions><button .connect data-id={id} data-action="connect"><span>{translate("Connect")}</span></button><button .icon-button data-id={id} data-action="more">{lanIcon("more")}</button></div>
+            <div .peer-detail .peer-address>{lanIcon("network")}<span>{address}</span></div>
+            <div .peer-actions><button .connect data-id={id} data-action="connect"><span>{translate("Connect")}</span></button><button .icon-button data-id={id} data-address={address} data-fingerprint={peer.fingerprint || id} data-action="more">{lanIcon("more")}</button></div>
         </article>;
     }
     function hostCard() {
@@ -138,8 +132,8 @@ class App: Reactor.Component {
     }
     function render() {
         var me=this, query=this.search.toLowerCase();
-        var peers=this.peers.filter(function(peer) { return !query || [peer.hostname || "",peer.alias || "",peer.username || "",peer.id].join(" ").toLowerCase().indexOf(query)>=0; });
-        peers.sort(function(a,b) { var x=(a.alias || a.hostname || a.id).toLowerCase(), y=(b.alias || b.hostname || b.id).toLowerCase(); return (x<y ? -1 : x>y ? 1 : 0)*(me.reverse ? -1 : 1); });
+        var peers=this.peers.filter(function(peer) { return !query || [peer.hostname || "",peer.alias || "",peer.username || "",peer.address || peer.id].join(" ").toLowerCase().indexOf(query)>=0; });
+        peers.sort(function(a,b) { var x=(a.alias || a.hostname || a.address || a.id).toLowerCase(), y=(b.alias || b.hostname || b.address || b.id).toLowerCase(); return (x<y ? -1 : x>y ? 1 : 0)*(me.reverse ? -1 : 1); });
         return <div .lan-app>
             <aside .sidebar><div .brand><img src={handler.get_icon()}/><div><strong>SubnetDesk</strong><small>LAN · {translate(pageTitles[this.page])}</small></div></div>
                 <nav>{["lan","recent","favorite","settings"].map(function(page) { return <button class={"nav-item "+(me.page==page ? "selected" : "")} data-page={page}>{lanIcon(navIcons[page],me.page==page ? "accent" : "normal")}<span>{translate(pageTitles[page])}</span></button>; })}</nav>
@@ -203,16 +197,22 @@ class App: Reactor.Component {
         var id=button.attributes["data-id"], action=button.attributes["data-action"];
         if(action=="connect") this.connect(id);
         else if(action=="favorite") {
-            var favorites=this.favorites.filter(function(value) { return value!=id; });
-            if(favorites.length==this.favorites.length) favorites.push(id);
-            handler.store_fav(favorites); this.refresh();
+            var error=handler.set_lan_favorite(id,this.favorites.indexOf(id)<0);
+            if(error) { this.error=error; this.update(); }
+            else this.refresh();
         } else if(action=="more") {
             var me=this;
-            this.openDialog("Connect",<div .peer-menu><p>{id}</p><button .primary data-id={id} data-action="files">{lanIcon("folder")}{translate("File Transfer")}</button><button .text-button data-id={id} data-action="alias">{translate("Rename")}</button><button .text-button data-id={id} data-action="forget">{translate("Forget password")}</button><button .text-button data-id={id} data-action="remove">{translate("Remove")}</button></div>,function(values) { me.connect(id); return ""; });
+            var address=button.attributes["data-address"] || id;
+            var fingerprint=button.attributes["data-fingerprint"] || id;
+            this.openDialog("Connect",<div .peer-menu><p>{address}</p><button .primary data-id={id} data-action="files">{lanIcon("folder")}{translate("File Transfer")}</button><button .text-button data-id={id} data-action="alias">{translate("Rename")}</button><button .text-button data-id={id} data-action="forget">{translate("Forget password")}</button><button .text-button data-id={fingerprint} data-action="remove">{translate("Remove")}</button></div>,function(values) { me.connect(id); return ""; });
         } else if(action=="files") { this.dialog=null; this.connect(id,"--file-transfer"); this.update(); }
-        else if(action=="remove") { handler.remove_peer(id); this.dialog=null; this.refresh(); }
+        else if(action=="remove") {
+            var error=handler.remove_peer(id);
+            if(error) { this.$(#dialog-error).text=error; return; }
+            this.dialog=null; this.refresh();
+        }
         else if(action=="forget") { handler.forget_password(id); this.dialog=null; this.refresh(); }
-        else if(action=="alias") this.openDialog("Rename",<div>{field("alias","Name",handler.get_peer_option(id,"alias"))}</div>,function(values) { handler.set_peer_option(id,"alias",values.alias || ""); return ""; });
+        else if(action=="alias") this.openDialog("Rename",<div>{field("alias","Name",handler.get_peer_option(id,"alias"))}</div>,function(values) { return handler.set_lan_peer_alias(id,(values.alias || "").trim()); });
     }
 }
 function updateLanTheme() { self.attributes["class"]=handler.get_local_option("theme")=="dark" ? "darktheme" : ""; }

@@ -44,6 +44,7 @@ pub enum GrabState {
     Ready,
     Run,
     Wait,
+    Release,
     Exit,
 }
 

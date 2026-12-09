@@ -18,24 +18,57 @@ You can dismiss this warning after the host policy has been configured.
 
 ## Wayland session
 
-Wayland support remains limited for unattended control. Screen capture and input
-injection depend on the compositor and may require an interactive permission
-prompt after every login.
+On a Wayland desktop that supports RemoteDesktop portal version 2, authorize
+screen sharing and input control once and allow the compositor to remember the
+choice. When incoming access is configured, SubnetDesk attempts to restore the
+grant at startup. Enable start on login to have SubnetDesk do this after sign-in.
 
-For a Linux machine that must remain remotely accessible without a local user,
-select an X11 session from the display manager and then sign in again. You can
-continue using Wayland when interactive approval and the compositor's supported
-feature set are acceptable.
+The compositor may ask for permission again if it cannot restore the session,
+for example after the grant is revoked or the selected display changes. Desktop
+environments without persistent portal grants still require interactive approval.
+
+Use **Clear Wayland screen selection** in Settings to forget the saved selection
+and end the active screen-sharing session. Incoming control requires a new local
+authorization after clearing it.
 
 ## Wayland login screen
 
-A Wayland login screen cannot be controlled before the desktop session starts.
-This also prevents reconnecting to the login screen after logout.
-
-Configure the display manager to use X11 for its greeter. The exact setting is
-distribution-specific; consult the display manager documentation before editing
-system configuration, then restart the display manager or reboot the host.
+The standard package starts the host in the signed-in desktop session. It
+cannot accept incoming connections before sign-in or after logout.
 
 SubnetDesk reports the login-screen warning separately from the current desktop
 session because the greeter and the signed-in desktop can use different display
 servers.
+
+## Experimental DRM capture service
+
+Install the experimental `subnetdesk-unattended-wayland-*-x86_64.deb` for this
+workflow. Local Debian builds select the same package with `--drm`. The package
+installs `subnetdesk-wayland-drm.service`, which administrators can enable with
+`sudo systemctl enable --now subnetdesk-wayland-drm.service`. The service provides
+a local capture source to SubnetDesk on the active seat. The separate greeter
+host below handles incoming connections before sign-in.
+
+To make a Wayland greeter reachable before sign-in, configure a dedicated
+greeter host. The host needs a DRM display and `/dev/uinput`. Substitute the
+account used by the display manager for `Debian-gdm` in this example. Use a
+separate LAN password for the greeter.
+
+```bash
+greeter=Debian-gdm
+profile="/var/lib/subnetdesk-wayland-greeter-$greeter"
+sudo install -d -m 0700 -o "$greeter" "$profile"
+sudo -v
+read -rs -p 'Greeter LAN password: ' greeter_password
+printf '\n'
+printf '%s\n' "$greeter_password" |
+  sudo -n -u "$greeter" env SUBNETDESK_DATA_DIR="$profile" \
+  /usr/bin/subnetdesk --configure-wayland-greeter login
+unset greeter_password
+sudo systemctl enable --now "subnetdesk-wayland-greeter@$greeter.service"
+```
+
+Connect to the host address on port 21119 as `login`. The greeter host handles
+screen, keyboard and pointer only. It stops accepting connections when the
+greeter stops owning seat0, so the signed-in desktop uses its own host and
+credentials. Restart the greeter unit after changing its credentials.

@@ -55,8 +55,7 @@ class RustdeskImpl {
     throw UnimplementedError("stopGlobalEventStream");
   }
 
-  Future<void> hostStopSystemKeyPropagate(
-      {required bool stopped, dynamic hint}) {
+  void hostStopSystemKeyPropagate({required bool stopped, dynamic hint}) {
     throw UnimplementedError("hostStopSystemKeyPropagate");
   }
 
@@ -409,6 +408,7 @@ class RustdeskImpl {
       {required bool isDesktop,
       required UuidValue sessionId,
       required Int32List value,
+      bool? restoreResolution,
       dynamic hint}) {
     return Future(() => js.context.callMethod('setByName', [
           'switch_display',
@@ -452,6 +452,10 @@ class RustdeskImpl {
   void sessionEnterOrLeave(
       {required UuidValue sessionId, required bool enter, dynamic hint}) {
     js.context.callMethod('setByName', ['enter_or_leave', enter]);
+  }
+
+  void sessionReleaseInput({required UuidValue sessionId, dynamic hint}) {
+    sessionEnterOrLeave(sessionId: sessionId, enter: false);
   }
 
   Future<void> sessionInputKey(
@@ -852,22 +856,49 @@ class RustdeskImpl {
       required bool autoDownload,
       dynamic hint}) async {}
 
-  Future<List<String>> mainGetFav({dynamic hint}) {
-    List<String> favs = [];
+  List<String> _readFavorites() {
+    final value = js.context.callMethod('getByName', ['fav']);
+    if (value == null || value == '') return [];
+    return (jsonDecode(value) as List<dynamic>).map((e) => e.toString()).toList();
+  }
+
+  Future<List<String>> mainGetFav({dynamic hint}) async {
     try {
-      favs = (jsonDecode(js.context.callMethod('getByName', ['fav']))
-              as List<dynamic>)
-          .map((e) => e.toString())
-          .toList();
+      return _readFavorites();
     } catch (e) {
       debugPrint('Failed to load favs: $e');
+      return [];
     }
-    return Future.value(favs);
   }
 
   Future<void> mainStoreFav({required List<String> favs, dynamic hint}) {
     return Future(
         () => js.context.callMethod('setByName', ['fav', jsonEncode(favs)]));
+  }
+
+  Future<bool> mainToggleLanFavorite({required String id, dynamic hint}) async =>
+      _updateFavorite(id, null);
+
+  Future<bool> mainSetLanFavorite({
+    required String id,
+    required bool favorite,
+    dynamic hint,
+  }) async =>
+      _updateFavorite(id, favorite);
+
+  bool _updateFavorite(String id, bool? favorite) {
+    final favorites = _readFavorites();
+    final present = favorites.contains(id);
+    final selected = favorite ?? !present;
+    if (present != selected) {
+      if (selected) {
+        favorites.add(id);
+      } else {
+        favorites.removeWhere((saved) => saved == id);
+      }
+      js.context.callMethod('setByName', ['fav', jsonEncode(favorites)]);
+    }
+    return selected;
   }
 
   String mainGetPeerSync({required String id, dynamic hint}) {
@@ -994,6 +1025,34 @@ class RustdeskImpl {
   String mainGetLocalOption({required String key, dynamic hint}) {
     return js.context.callMethod('getByName', ['option:local', key]);
   }
+
+  @override
+  String mainGetLanProxy({dynamic hint}) => '{}';
+
+  Future<String> mainGetDesktopFileDropTargets({dynamic hint}) async => '[]';
+
+  Future<String> mainOfferDesktopFiles({
+    required int connId,
+    required List<String> paths,
+    dynamic hint,
+  }) async => 'Desktop drag and drop is unavailable';
+
+  @override
+  Future<String> mainSaveLanProxy({
+    required String endpoint,
+    required String username,
+    required String password,
+    dynamic hint,
+  }) async => 'SOCKS5 proxy settings are only available in the native client';
+
+  Future<String> mainSaveEasyTierProxy({
+    required String executable,
+    required String peer,
+    required String network,
+    required String ipv4,
+    required String secret,
+    dynamic hint,
+  }) async => 'EasyTier core is available for desktop only';
 
   // Do not return the real environment variables.
   // Use the global variable as the environment variable in web.
@@ -1357,6 +1416,25 @@ class RustdeskImpl {
         () => js.context.callMethod('setByName', ['send_mouse', msg]));
   }
 
+  void sessionSendMouseAt({
+    required UuidValue sessionId,
+    int? x,
+    int? y,
+    required String msg,
+    dynamic hint,
+  }) {
+    final event = json.decode(msg) as Map<String, dynamic>;
+    if (x != null && y != null) {
+      js.context.callMethod('setByName', [
+        'send_mouse',
+        json.encode({...event, 'type': '', 'x': '$x', 'y': '$y'}..remove('buttons')),
+      ]);
+    }
+    if (x == null || y == null || (event['type'] as String?)?.isNotEmpty == true) {
+      js.context.callMethod('setByName', ['send_mouse', msg]);
+    }
+  }
+
   Future<void> sessionRestartRemoteDevice(
       {required UuidValue sessionId, dynamic hint}) {
     return Future(() => js.context.callMethod('setByName', ['restart']));
@@ -1399,6 +1477,18 @@ class RustdeskImpl {
           'toggle_virtual_display',
           jsonEncode({'index': index, 'on': on})
         ]));
+  }
+
+  Future<void> sessionOpenVirtualDisplay(
+      {required UuidValue sessionId,
+      required String requestId,
+      required int width,
+      required int height,
+      required int scalePercent,
+      required String displayName,
+      dynamic hint}) async {
+    throw UnsupportedError(
+        'Virtual display resolution requires a desktop session');
   }
 
   Future<void> mainSetHomeDir({required String home, dynamic hint}) {

@@ -127,6 +127,7 @@ class _SavedDevicesBrowserState extends State<_SavedDevicesBrowser> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.source != widget.source) {
       _search.clear();
+      _status = 'all';
       resetSelection();
     }
     _selected.retainAll(widget.favorites.map((d) => d.id).toSet());
@@ -560,7 +561,10 @@ class _SavedDevicesBrowserState extends State<_SavedDevicesBrowser> {
                                         showCheckmark: false,
                                         selected: widget.source == entry.$1,
                                         onSelected: (_) {
-                                          setState(resetSelection);
+                                          setState(() {
+                                            _group = null;
+                                            resetSelection();
+                                          });
                                           widget.onSource(entry.$1);
                                         },
                                       ),

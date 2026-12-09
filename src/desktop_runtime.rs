@@ -25,6 +25,7 @@ static AUTOSTART_ERROR: Mutex<String> = Mutex::new(String::new());
 pub fn is_host() -> bool {
     HOST.load(Ordering::Acquire)
 }
+
 pub fn is_stopping() -> bool {
     STOPPING.load(Ordering::Acquire)
 }

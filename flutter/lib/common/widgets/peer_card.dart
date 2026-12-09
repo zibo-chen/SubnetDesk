@@ -17,6 +17,7 @@ import '../../desktop/widgets/material_mod_popup_menu.dart' as mod_menu;
 import '../../desktop/widgets/popup_menu.dart';
 import 'peer_status_badge.dart';
 import 'responsive_layout.dart';
+import 'subnet_ui.dart';
 
 typedef PopupMenuEntryBuilder =
     Future<List<mod_menu.PopupMenuEntry<String>>> Function(BuildContext);
@@ -65,31 +66,32 @@ class _PeerCardState extends State<_PeerCard>
   @override
   void didUpdateWidget(covariant _PeerCard oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.peer.id != widget.peer.id || oldWidget.tab != widget.tab) {
+    if (_favoriteDeviceId(oldWidget.peer) != _favoriteDeviceId(widget.peer) ||
+        oldWidget.tab != widget.tab) {
       _loadFavorite();
     }
   }
 
   Future<void> _loadFavorite() async {
+    final id = _favoriteDeviceId(widget.peer);
     final favorites = await bind.mainGetFav();
-    if (mounted) {
-      setState(() => _favorite = favorites.contains(widget.peer.id));
+    if (mounted && _favoriteDeviceId(widget.peer) == id) {
+      setState(() => _favorite = favorites.contains(id));
     }
   }
 
-  Future<void> _toggleFavorite() async {
-    final favorites = (await bind.mainGetFav()).toList();
-    if (favorites.contains(widget.peer.id)) {
-      favorites.remove(widget.peer.id);
-      favoriteGroupModel.removePeer(widget.peer.id);
-    } else {
-      favorites.add(widget.peer.id);
-    }
-    await bind.mainStoreFav(favs: favorites);
-    if (widget.tab == PeerTabIndex.fav) {
+  Future<void> _setFavorite(bool favorite) async {
+    final id = _favoriteDeviceId(widget.peer);
+    try {
+      final selected = await bind.mainSetLanFavorite(id: id, favorite: favorite);
+      if (!selected) favoriteGroupModel.removePeer(id);
       await bind.mainLoadFavPeers();
+      if (mounted && _favoriteDeviceId(widget.peer) == id) {
+        setState(() => _favorite = selected);
+      }
+    } catch (error) {
+      _showFavoriteError(error);
     }
-    await _loadFavorite();
   }
 
   String _primaryLabel(Peer peer) {
@@ -346,6 +348,7 @@ class _PeerCardState extends State<_PeerCard>
     final border = isDark ? Colors.white12 : const Color(0xFFE1E5EC);
     final muted = isDark ? Colors.white60 : const Color(0xFF737B8C);
     final offline = peer.online == false;
+    final favorite = _favorite;
     final deviceColor = offline ? const Color(0xFF77808E) : const Color(0xFF1677FF);
     final child = Card(
       color: surface,
@@ -414,19 +417,19 @@ class _PeerCardState extends State<_PeerCard>
                       Flexible(child: getOnline(8, peer)),
                       const Spacer(),
                       IconButton(
-                        tooltip: _favorite
+                        tooltip: favorite
                             ? translate('Remove from Favorites')
                             : translate('Add to Favorites'),
                         visualDensity: VisualDensity.compact,
                         constraints: const BoxConstraints(),
                         padding: EdgeInsets.zero,
-                        onPressed: _toggleFavorite,
+                        onPressed: () => _setFavorite(!favorite),
                         icon: Icon(
-                          _favorite
+                          favorite
                               ? Icons.star_rounded
                               : Icons.star_border_rounded,
                           size: 20,
-                          color: _favorite ? Colors.amber : muted,
+                          color: favorite ? Colors.amber : muted,
                         ),
                       ),
                     ],
@@ -951,11 +954,16 @@ abstract class BasePeerCard extends StatelessWidget {
         renameDialog(
           oldName: oldName,
           onSubmit: (String newName) async {
-            if (newName != oldName) {
+            if (newName == oldName) return;
+            try {
               await bind.mainSetPeerAlias(id: id, alias: newName);
-              showToast(translate('Successful'));
-              _update();
+            } catch (error) {
+              debugPrint('Renaming device failed: $error');
+              showToast(translate('Failed'));
+              return;
             }
+            showToast(translate('Successful'));
+            _update();
           },
         );
       },
@@ -985,15 +993,18 @@ abstract class BasePeerCard extends StatelessWidget {
         onSubmit() async {
           switch (tab) {
             case PeerTabIndex.recent:
-              await bind.mainRemovePeer(id: id);
+              try {
+                await bind.mainRemovePeer(id: _favoriteDeviceId(peer));
+              } catch (error) {
+                debugPrint('Removing recent device failed: $error');
+                showToast(translate('Failed'));
+                return;
+              }
               bind.mainLoadRecentPeers();
               break;
             case PeerTabIndex.fav:
-              final favs = (await bind.mainGetFav()).toList();
-              if (favs.remove(id)) {
-                await bind.mainStoreFav(favs: favs);
-                favoriteGroupModel.removePeer(id);
-                bind.mainLoadFavPeers();
+              if (!await _changeCardFavorite(false)) {
+                return;
               }
               break;
             case PeerTabIndex.lan:
@@ -1015,7 +1026,7 @@ abstract class BasePeerCard extends StatelessWidget {
   }
 
   @protected
-  MenuEntryBase<String> _addFavAction(String id) {
+  MenuEntryBase<String> _addFavAction() {
     return MenuEntryButton<String>(
       childBuilder: (TextStyle? style) => Row(
         children: [
@@ -1031,15 +1042,10 @@ abstract class BasePeerCard extends StatelessWidget {
           ),
         ],
       ),
-      proc: () {
-        () async {
-          final favs = (await bind.mainGetFav()).toList();
-          if (!favs.contains(id)) {
-            favs.add(id);
-            await bind.mainStoreFav(favs: favs);
-          }
+      proc: () async {
+        if (await _changeCardFavorite(true)) {
           showToast(translate('Successful'));
-        }();
+        }
       },
       padding: menuPadding,
       dismissOnClicked: true,
@@ -1047,10 +1053,7 @@ abstract class BasePeerCard extends StatelessWidget {
   }
 
   @protected
-  MenuEntryBase<String> _rmFavAction(
-    String id,
-    Future<void> Function() reloadFunc,
-  ) {
+  MenuEntryBase<String> _rmFavAction() {
     return MenuEntryButton<String>(
       childBuilder: (TextStyle? style) => Row(
         children: [
@@ -1063,16 +1066,10 @@ abstract class BasePeerCard extends StatelessWidget {
           ),
         ],
       ),
-      proc: () {
-        () async {
-          final favs = (await bind.mainGetFav()).toList();
-          if (favs.remove(id)) {
-            await bind.mainStoreFav(favs: favs);
-            favoriteGroupModel.removePeer(id);
-            await reloadFunc();
-          }
+      proc: () async {
+        if (await _changeCardFavorite(false)) {
           showToast(translate('Successful'));
-        }();
+        }
       },
       padding: menuPadding,
       dismissOnClicked: true,
@@ -1083,8 +1080,44 @@ abstract class BasePeerCard extends StatelessWidget {
   Future<String> _getAlias(String id) async =>
       await bind.mainGetPeerOption(id: id, key: 'alias');
 
+  Future<bool> _changeCardFavorite(bool favorite) async {
+    final id = _favoriteDeviceId(peer);
+    try {
+      await bind.mainSetLanFavorite(id: id, favorite: favorite);
+      if (!favorite) favoriteGroupModel.removePeer(id);
+      await bind.mainLoadFavPeers();
+      return true;
+    } catch (error) {
+      _showFavoriteError(error);
+      return false;
+    }
+  }
+
   @protected
   void _update();
+}
+
+String _favoriteDeviceId(Peer peer) =>
+    !isWeb && isDeviceFingerprint(peer.fingerprint)
+        ? peer.fingerprint.toLowerCase()
+        : peer.id;
+
+void _showFavoriteError(Object error) {
+  debugPrint('Updating favorite failed: $error');
+  final unverified = error.toString().contains('unverified_device');
+  final message = unverified
+      ? 'Connect and verify the device fingerprint first'
+      : 'Could not save favorites. Try again.';
+  final context = Get.context;
+  showToast(
+    context == null
+        ? message
+        : subnetText(
+            context,
+            unverified ? '请先连接并确认设备指纹' : '无法保存收藏，请重试',
+            message,
+          ),
+  );
 }
 
 class RecentPeerCard extends BasePeerCard {
@@ -1128,10 +1161,10 @@ class RecentPeerCard extends BasePeerCard {
     if (isMobile || isDesktop || isWebDesktop) {
       menuItems.add(_renameAction(peer.id));
     }
-    if (!favs.contains(peer.id)) {
-      menuItems.add(_addFavAction(peer.id));
+    if (!favs.contains(_favoriteDeviceId(peer))) {
+      menuItems.add(_addFavAction());
     } else {
-      menuItems.add(_rmFavAction(peer.id, () async {}));
+      menuItems.add(_rmFavAction());
     }
 
     menuItems.add(MenuEntryDivider());
@@ -1186,9 +1219,7 @@ class FavoritePeerCard extends BasePeerCard {
     favoriteGroupModel.load();
     menuItems.add(_favoriteGroupAction(peer.id));
     menuItems.add(
-      _rmFavAction(peer.id, () async {
-        await bind.mainLoadFavPeers();
-      }),
+      _rmFavAction(),
     );
 
     menuItems.add(MenuEntryDivider());
@@ -1287,10 +1318,10 @@ class DiscoveredPeerCard extends BasePeerCard {
       menuItems.add(_createShortCutAction(peer.id));
     }
 
-    if (!favs.contains(peer.id)) {
-      menuItems.add(_addFavAction(peer.id));
+    if (!favs.contains(_favoriteDeviceId(peer))) {
+      menuItems.add(_addFavAction());
     } else {
-      menuItems.add(_rmFavAction(peer.id, () async {}));
+      menuItems.add(_rmFavAction());
     }
 
     menuItems.add(MenuEntryDivider());

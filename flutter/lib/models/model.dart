@@ -54,6 +54,17 @@ final _constSessionId = Uuid().v4obj();
 // Empirical restart reconnect cadence: keep the last frame briefly and retry quickly.
 const _restartReconnectSilentDelaySecs = 5;
 
+@visibleForTesting
+int? virtualDisplayQualityOverride(String? mode, int? currentCustomQuality) {
+  final minimum = kDefaultQuality.toInt();
+  if (mode == null ||
+      (mode == kRemoteImageQualityCustom &&
+          (currentCustomQuality ?? minimum) >= minimum)) {
+    return null;
+  }
+  return minimum;
+}
+
 class CachedPeerData {
   Map<String, dynamic> updatePrivacyMode = {};
   Map<String, dynamic> peerInfo = {};
@@ -105,16 +116,45 @@ class CachedPeerData {
   }
 }
 
+typedef _MonitorSelection = ({int index, String? name});
+
 class FfiModel with ChangeNotifier {
   CachedPeerData cachedPeerData = CachedPeerData();
   PeerInfo _pi = PeerInfo();
-  int? lastUserDisplay;
-  int? pendingMonitorRestore;
+  _MonitorSelection? _lastUserMonitor;
+  _MonitorSelection? _pendingMonitorRestore;
+  String? _monitorBeforeDisplayLoss;
   Timer? _pendingRestoreTimer;
+
+  int? get lastUserDisplay => _lastUserMonitor?.index;
+  set lastUserDisplay(int? index) {
+    if (index == null) {
+      _lastUserMonitor = null;
+      return;
+    }
+    final name = index >= 0 && index < _pi.displays.length
+        ? _pi.displays[index].name
+        : null;
+    _lastUserMonitor = (
+      index: index,
+      name: _uniqueMonitorIndex(name) == index ? name : null,
+    );
+  }
+
+  int? get pendingMonitorRestore => _pendingMonitorRestore?.index;
+  ({
+    String id,
+    Resolution resolution,
+    int scalePercent,
+    bool preferImageQuality,
+    String displayName,
+    Object selectedDisplay,
+  })? _virtualDisplayRequest;
+  Timer? _virtualDisplayTimeout;
   Rect? _rect;
 
   var _inputBlocked = false;
-  final _permissions = <String, bool>{};
+  final _permissions = <String, bool>{}.obs;
   bool? _secure;
   bool? _direct;
   bool _touchMode = false;
@@ -123,7 +163,7 @@ class FfiModel with ChangeNotifier {
   Timer? _restartReconnectDelayTimer;
   var _reconnects = 1;
   DateTime? _offlineReconnectStartTime;
-  bool _viewOnly = false;
+  final _viewOnly = false.obs;
   bool _showMyCursor = false;
   WeakReference<FFI> parent;
   late final SessionID sessionId;
@@ -131,10 +171,13 @@ class FfiModel with ChangeNotifier {
   RxBool waitForImageDialogShow = true.obs;
   Timer? waitForImageTimer;
   RxBool waitForFirstImage = true.obs;
+  final desktopFileDrops = <String>[].obs;
   bool isRefreshing = false;
   bool _hasConnectionResponse = false;
+  final _connectionInterrupted = false.obs;
 
   bool get hasConnectionResponse => _hasConnectionResponse;
+  bool get connectionInterrupted => _connectionInterrupted.value;
 
   Timer? timerScreenshot;
 
@@ -285,7 +328,7 @@ class FfiModel with ChangeNotifier {
 
   bool get isPeerLinux => _pi.platform == kPeerPlatformLinux;
 
-  bool get viewOnly => _viewOnly;
+  bool get viewOnly => _viewOnly.value;
   bool get showMyCursor => _showMyCursor;
 
   set inputBlocked(v) {
@@ -366,16 +409,159 @@ class FfiModel with ChangeNotifier {
 
   bool get keyboard => _permissions['keyboard'] != false;
 
+  bool get canOpenVirtualDisplay =>
+      isDesktop && keyboard && !viewOnly && _pi.supportsVirtualDisplayMode;
+
+  bool get openingVirtualDisplay => _virtualDisplayRequest != null;
+
+  Object get _selectedDisplayIdentity {
+    final name = _pi.tryGetDisplayIfNotAllDisplay()?.name;
+    return name != null && name.isNotEmpty ? name : _pi.currentDisplay;
+  }
+
+  Future<void> openVirtualDisplay(Resolution resolution,
+      {int scalePercent = 0,
+      bool preferImageQuality = false,
+      String displayName = '',
+      RustdeskImpl? bridge}) async {
+    if (!canOpenVirtualDisplay || openingVirtualDisplay) return;
+    if (displayName.isNotEmpty && !_pi.isAmyuniVirtualDisplay(displayName)) {
+      showToast(translate('No Displays'));
+      return;
+    }
+    final request = (
+      id: Uuid().v4(),
+      resolution: resolution,
+      scalePercent: scalePercent,
+      preferImageQuality: preferImageQuality,
+      displayName: displayName,
+      selectedDisplay: _selectedDisplayIdentity,
+    );
+    _virtualDisplayRequest = request;
+    _virtualDisplayTimeout = Timer(const Duration(seconds: 20), () {
+      _clearVirtualDisplayRequest();
+      showToast(translate('Timeout'));
+      notifyListeners();
+    });
+    notifyListeners();
+    try {
+      await (bridge ?? bind).sessionOpenVirtualDisplay(
+        sessionId: sessionId,
+        requestId: request.id,
+        width: resolution.width,
+        height: resolution.height,
+        scalePercent: scalePercent,
+        displayName: displayName,
+      );
+    } catch (e) {
+      if (_virtualDisplayRequest?.id != request.id) return;
+      _clearVirtualDisplayRequest();
+      showToast('${translate('Virtual display')} · $e');
+      notifyListeners();
+    }
+  }
+
+  void _clearVirtualDisplayRequest() {
+    _virtualDisplayTimeout?.cancel();
+    _virtualDisplayTimeout = null;
+    _virtualDisplayRequest = null;
+  }
+
+  Future<void> _handleVirtualDisplayResult(Map<String, dynamic> evt) async {
+    final request = _virtualDisplayRequest;
+    final ffi = parent.target;
+    if (request == null ||
+        evt['request_id'] != request.id ||
+        ffi == null ||
+        ffi.closed) {
+      return;
+    }
+    _clearVirtualDisplayRequest();
+    final error = evt['error'] as String? ?? '';
+    final name = evt['display_name'] as String? ?? '';
+    final index = _pi.displays.indexWhere((display) =>
+        name.isNotEmpty &&
+        (request.displayName.isEmpty || name == request.displayName) &&
+        display.name == name &&
+        display.width == request.resolution.width &&
+        display.height == request.resolution.height);
+    if (error.isNotEmpty) {
+      showToast(error);
+    } else if (index >= 0) {
+      // Opening or editing a virtual display can finish after the user switches monitors.
+      final shouldSelectDisplay =
+          _selectedDisplayIdentity == request.selectedDisplay &&
+          (request.displayName.isEmpty ||
+              _pi.tryGetDisplayIfNotAllDisplay()?.name == request.displayName);
+      if (shouldSelectDisplay) {
+        openMonitorInTheSameTab(index, ffi, _pi, restoreResolution: false);
+      }
+      final scaleError = evt['scale_error'] as String? ?? '';
+      final appliedScale =
+          int.tryParse(evt['applied_scale_percent'] as String? ?? '') ?? 0;
+      if (scaleError.isNotEmpty) {
+        showToast(scaleError);
+      } else if (appliedScale > 0 && appliedScale != request.scalePercent) {
+        showToast('${translate('Virtual display')} · $appliedScale%');
+      }
+      if (request.preferImageQuality && shouldSelectDisplay) {
+        await applyVirtualDisplayImageQuality(name);
+      }
+    } else {
+      showToast(translate('No Displays'));
+    }
+    notifyListeners();
+  }
+
+  @visibleForTesting
+  Future<void> applyVirtualDisplayImageQuality(String displayName,
+      {RustdeskImpl? bridge}) async {
+    final ffi = parent.target;
+    if (ffi == null || ffi.closed) return;
+    final peer = _pi;
+    final targetName = displayName.isEmpty
+        ? peer.tryGetDisplayIfNotAllDisplay()?.name
+        : displayName;
+    if (targetName == null || targetName.isEmpty) return;
+    bool stillSelected() =>
+        !ffi.closed &&
+        identical(_pi, peer) &&
+        peer.tryGetDisplayIfNotAllDisplay()?.name == targetName;
+
+    if (!stillSelected()) return;
+    final sessionBridge = bridge ?? bind;
+    try {
+      final mode =
+          await sessionBridge.sessionGetImageQuality(sessionId: ffi.sessionId);
+      if (!stillSelected()) return;
+      final current = mode == kRemoteImageQualityCustom
+          ? await sessionBridge.sessionGetCustomImageQuality(
+              sessionId: ffi.sessionId)
+          : null;
+      final quality = virtualDisplayQualityOverride(mode, current?.firstOrNull);
+      if (quality != null && stillSelected()) {
+        await sessionBridge.sessionSetCustomImageQuality(
+          sessionId: ffi.sessionId,
+          value: quality,
+        );
+      }
+    } catch (e) {
+      if (stillSelected()) showToast('${translate('Image Quality')} · $e');
+    }
+  }
+
   clear() {
     _pi = PeerInfo();
     _hasConnectionResponse = false;
+    _connectionInterrupted.value = false;
     lastUserDisplay = null;
-    _cancelPendingMonitorRestore();
+    _monitorBeforeDisplayLoss = null;
+    cancelPendingMonitorRestore();
+    _clearVirtualDisplayRequest();
     _secure = null;
     _direct = null;
     _inputBlocked = false;
-    _timer?.cancel();
-    _timer = null;
+    _cancelAutoReconnect();
     resetRestartReconnectState();
     clearPermissions();
     waitForImageTimer?.cancel();
@@ -493,6 +679,8 @@ class FfiModel with ChangeNotifier {
       } else if (name == 'switch_display') {
         // switch display is kept for backward compatibility
         handleSwitchDisplay(evt, sessionId, peerId);
+      } else if (name == 'virtual_display_mode_result') {
+        await _handleVirtualDisplayResult(evt);
       } else if (name == 'cursor_data') {
         updateLastCursorId(evt);
         await handleCursorData(evt);
@@ -577,6 +765,14 @@ class FfiModel with ChangeNotifier {
         parent.target?.serverModel.updateVoiceCallState(evt);
       } else if (name == 'fingerprint') {
         FingerprintState.find(peerId).value = evt['fingerprint'] ?? '';
+      } else if (name == 'desktop_file_drop') {
+        final offer = evt['items'];
+        if (desktopType == DesktopType.remote &&
+            offer is String &&
+            desktopFileDrops.length < 8 &&
+            !desktopFileDrops.contains(offer)) {
+          desktopFileDrops.add(offer);
+        }
       } else if (name == 'plugin_manager') {
         pluginManager.handleEvent(evt);
       } else if (name == 'plugin_event') {
@@ -729,6 +925,10 @@ class FfiModel with ChangeNotifier {
       parent.target?.inputModel.updateKeyboardMode();
     } else if (k == 'input_source') {
       stateGlobal.getInputSource(force: true);
+      final inputModel = parent.target?.inputModel;
+      if (inputModel != null && !inputModel.isFlutterInputSource) {
+        inputModel.releaseFlutterKeys();
+      }
     }
   }
 
@@ -850,6 +1050,7 @@ class FfiModel with ChangeNotifier {
     String peerId,
   ) {
     final display = int.parse(evt['display']);
+    if (display < 0 || display >= _pi.displays.length) return;
 
     if (_pi.currentDisplay != kAllDisplayValue) {
       if (bind.peerGetSessionsCount(
@@ -868,7 +1069,7 @@ class FfiModel with ChangeNotifier {
       // It is only used to update the display info.
     }
 
-    var newDisplay = Display();
+    var newDisplay = Display()..name = _pi.displays[display].name;
     newDisplay.x = double.tryParse(evt['x']) ?? newDisplay.x;
     newDisplay.y = double.tryParse(evt['y']) ?? newDisplay.y;
     newDisplay.width = int.tryParse(evt['width']) ?? newDisplay.width;
@@ -898,7 +1099,7 @@ class FfiModel with ChangeNotifier {
     }
 
     if (!_pi.isSupportMultiUiSession || _pi.currentDisplay == display) {
-      handleResolutions(peerId, evt['resolutions']);
+      handleResolutions(evt['resolutions'], display);
     }
     notifyListeners();
   }
@@ -941,6 +1142,10 @@ class FfiModel with ChangeNotifier {
     final title = evt['title'];
     final text = evt['text'];
     final link = evt['link'];
+
+    if (title == 'Connection Error' || type == 'restarting') {
+      _connectionInterrupted.value = true;
+    }
 
     // Disable relative mouse mode on any error-type message to ensure cursor is released.
     // This includes connection errors, session-ending messages, elevation errors, etc.
@@ -992,7 +1197,7 @@ class FfiModel with ChangeNotifier {
       // frame briefly, then shows the Connecting overlay.
       if (_restartReconnectDelayTimer == null) {
         parent.target?.inputModel.setRelativeMouseMode(false);
-        _cancelPendingMonitorRestore();
+        cancelPendingMonitorRestore();
         bind.sessionReconnect(sessionId: sessionId);
         clearPermissions();
         // Retry once more after the silent window so restart reconnect attempts
@@ -1132,8 +1337,7 @@ class FfiModel with ChangeNotifier {
       if (noteAllowed && hasRetry) {
         final ffi = parent.target!;
         onSubmit = () async {
-          _timer?.cancel();
-          _timer = null;
+          _cancelAutoReconnect();
           await showConnEndAuditDialogCloseCanceled(
             ffi: ffi,
             type: type,
@@ -1156,7 +1360,7 @@ class FfiModel with ChangeNotifier {
         onSubmit: onSubmit,
       );
     }
-    _timer?.cancel();
+    _cancelAutoReconnect();
     if (hasRetry) {
       _timer = Timer(Duration(seconds: _reconnects), () {
         reconnect(dialogManager, sessionId, false);
@@ -1168,10 +1372,14 @@ class FfiModel with ChangeNotifier {
     }
   }
 
-  void _cancelPendingMonitorRestore() {
-    _pendingRestoreTimer?.cancel();
-    _pendingRestoreTimer = null;
-    pendingMonitorRestore = null;
+  void _cancelAutoReconnect() {
+    _timer?.cancel();
+    _timer = null;
+  }
+
+  void cancelPendingMonitorRestore() {
+    cancelPendingRestoreTimer();
+    _pendingMonitorRestore = null;
   }
 
   void cancelPendingRestoreTimer() {
@@ -1179,14 +1387,88 @@ class FfiModel with ChangeNotifier {
     _pendingRestoreTimer = null;
   }
 
+  bool _isMonitorAvailable(int display) =>
+      _pi.displays.isNotEmpty &&
+      (display == kAllDisplayValue ||
+          (display >= 0 && display < _pi.displays.length));
+
+  int? _resolveMonitorSelection(_MonitorSelection monitor) {
+    final name = monitor.name;
+    if (name != null) return _uniqueMonitorIndex(name);
+    return _isMonitorAvailable(monitor.index) ? monitor.index : null;
+  }
+
+  @visibleForTesting
+  void queueMonitorRestore(int? display, {int? currentDisplay}) {
+    cancelPendingMonitorRestore();
+    if (display == null) return;
+    final recovery = _canWaitForDisplayRecovery;
+    final name = recovery && lastUserDisplay == display
+        ? _lastUserMonitor?.name
+        : null;
+    if (name == null && display == currentDisplay) return;
+    final monitor = (index: display, name: name);
+    final resolved = _resolveMonitorSelection(monitor);
+    if (resolved != null && resolved == currentDisplay) {
+      lastUserDisplay = resolved;
+      return;
+    }
+    if (resolved != null ||
+        (recovery && (display == kAllDisplayValue || display >= 0))) {
+      _pendingMonitorRestore = monitor;
+      _scheduleMonitorRestore();
+    }
+  }
+
+  void _scheduleMonitorRestore() {
+    cancelPendingRestoreTimer();
+    final monitor = _pendingMonitorRestore;
+    if (monitor != null && _resolveMonitorSelection(monitor) != null) {
+      // Fallback for tabs that never receive a first-image event.
+      _pendingRestoreTimer = Timer(
+        const Duration(milliseconds: 1500),
+        restorePendingMonitor,
+      );
+    }
+  }
+
+  void restorePendingMonitor() {
+    final monitor = _pendingMonitorRestore;
+    if (monitor == null) return;
+    final display = _resolveMonitorSelection(monitor);
+    if (display == null && _canWaitForDisplayRecovery) return;
+    cancelPendingMonitorRestore();
+    if (display != null) {
+      if (monitor == _lastUserMonitor) lastUserDisplay = display;
+      restoreMonitor(display);
+    }
+  }
+
+  @visibleForTesting
+  void restoreMonitor(int display) {
+    final ffi = parent.target;
+    if (ffi == null || ffi.closed) return;
+    openMonitorInTheSameTab(
+      display,
+      ffi,
+      _pi,
+      recordSelection: false,
+      updateCursorPos: false,
+    );
+  }
+
   void reconnect(
     OverlayDialogManager dialogManager,
     SessionID sessionId,
     bool _manual,
   ) {
+    _cancelAutoReconnect();
+    _connectionInterrupted.value = true;
     // Disable relative mouse mode before reconnecting to ensure cursor is released.
     parent.target?.inputModel.setRelativeMouseMode(false);
-    _cancelPendingMonitorRestore();
+    cancelPendingMonitorRestore();
+    _clearVirtualDisplayRequest();
+    desktopFileDrops.clear();
     bind.sessionReconnect(sessionId: sessionId);
     clearPermissions();
     dialogManager.dismissAll();
@@ -1236,6 +1518,52 @@ class FfiModel with ChangeNotifier {
       onCancel: closeConnection,
       tag: '$sessionId-waiting-for-image',
     );
+  }
+
+  @visibleForTesting
+  void showMonitorDetached(SessionID sessionId) {
+    msgBox(
+      sessionId,
+      'custom-nook-nocancel-hasclose-info',
+      'Prompt',
+      'display_is_plugged_out_msg',
+      '',
+      parent.target!.dialogManager,
+    );
+  }
+
+  bool get _canWaitForDisplayRecovery =>
+      _pi.supportsDisplayRecovery &&
+      parent.target?.connType == ConnType.defaultConn;
+
+  @visibleForTesting
+  bool acceptsDisplayFrame(int display) {
+    if (!_canWaitForDisplayRecovery) return true;
+    if (_pi.displays.isEmpty) return false;
+    if (!_pi.isSupportMultiUiSession) return true;
+    // Frames queued for a previous display can arrive after RDP restores the
+    // display list. Only the current selection can complete image recovery.
+    return display >= 0 &&
+        display < _pi.displays.length &&
+        (_pi.currentDisplay == kAllDisplayValue ||
+            _pi.currentDisplay == display);
+  }
+
+  void _waitForDisplayRecovery(SessionID sessionId) {
+    waitForFirstImage.value = true;
+    waitForImageTimer?.cancel();
+    waitForImageDialogShow.value = true;
+    showDisplayRecovery(parent.target!.dialogManager, sessionId);
+  }
+
+  @visibleForTesting
+  Future<void> requestDisplayRecoveryFrame(SessionID sessionId) async {
+    // A reused texture only reports its render type once. Re-arm it before
+    // requesting a frame, even if the returning display has the same size.
+    await bind.sessionOnWaitingForImageDialogShow(sessionId: sessionId);
+    if (waitForFirstImage.isTrue && _pi.displays.isNotEmpty) {
+      await sessionRefreshVideo(sessionId, _pi);
+    }
   }
 
   void showPrivacyFailedDialog(
@@ -1350,17 +1678,35 @@ class FfiModel with ChangeNotifier {
       //
     }
 
+    if (connType == ConnType.defaultConn || connType == ConnType.viewCamera) {
+      // A display update can arrive as soon as peer preferences are awaited.
+      applyLoginDisplays(evt['displays'], sessionId, isCache: isCache);
+      // After reconnecting, restore the last selected monitor once the canvas is ready.
+      // Switching earlier can offset the view if the monitor sizes differ.
+      final last = lastUserDisplay;
+      queueMonitorRestore(
+        !isCache &&
+                last != null &&
+                bind.sessionGetUseAllMyDisplaysForTheRemoteSession(
+                      sessionId: sessionId,
+                    ) !=
+                    'Y'
+            ? last
+            : null,
+        currentDisplay: currentDisplay,
+      );
+      Map<String, dynamic> features = json.decode(evt['features']);
+      _pi.features.privacyMode = features['privacy_mode'] == true;
+      if (!isCache) {
+        handleResolutions(evt['resolutions'], currentDisplay);
+      }
+    }
     if (isPeerAndroid) {
       _touchMode = true;
     } else {
-      // `kOptionTouchMode` is originally peer option, but it is moved to local option later.
-      // We check local option first, if not set, then check peer option.
-      // Because if local option is not empty:
-      // 1. User has set the touch mode explicitly.
-      // 2. The advanced option (custom client) is set.
-      //    Then we choose to use the local option.
+      // A local preference takes precedence over the legacy session option.
       final optLocal = bind.mainGetLocalOption(key: kOptionTouchMode);
-      if (optLocal != '') {
+      if (optLocal.isNotEmpty) {
         _touchMode = optLocal == 'Y';
       } else {
         final optSession = await bind.sessionGetOption(
@@ -1376,58 +1722,12 @@ class FfiModel with ChangeNotifier {
     if (connType == ConnType.fileTransfer) {
       parent.target?.fileModel.onReady();
     } else if (connType == ConnType.terminal) {
-      // Call onReady on all registered terminal models
       final models = parent.target?._terminalModels.values ?? [];
       for (final model in models) {
         model.onReady();
       }
     } else if (connType == ConnType.defaultConn ||
         connType == ConnType.viewCamera) {
-      List<Display> newDisplays = [];
-      List<dynamic> displays = json.decode(evt['displays']);
-      for (int i = 0; i < displays.length; ++i) {
-        newDisplays.add(evtToDisplay(displays[i]));
-      }
-      _pi.displays.value = newDisplays;
-      _pi.displaysCount.value = _pi.displays.length;
-      if (_pi.currentDisplay < _pi.displays.length) {
-        // now replaced to _updateCurDisplay
-        updateCurDisplay(sessionId);
-      }
-      // After reconnecting, restore the last selected monitor once the canvas is ready.
-      // Switching earlier can offset the view if the monitor sizes differ.
-      final last = lastUserDisplay;
-      pendingMonitorRestore = (!isCache &&
-              last != null &&
-              last != currentDisplay &&
-              bind.sessionGetUseAllMyDisplaysForTheRemoteSession(
-                    sessionId: sessionId,
-                  ) !=
-                  'Y' &&
-              ((last == kAllDisplayValue && _pi.displays.isNotEmpty) ||
-                  (last >= 0 && last < _pi.displays.length)))
-          ? last
-          : null;
-      // Fallback if the first image event never reaches this tab (multi-UI).
-      _pendingRestoreTimer?.cancel();
-      if (pendingMonitorRestore != null) {
-        _pendingRestoreTimer = Timer(
-          const Duration(milliseconds: 1500),
-          () => parent.target?._applyPendingMonitorRestore(),
-        );
-      }
-      if (displays.isNotEmpty) {
-        _reconnects = 1;
-        _offlineReconnectStartTime = null;
-        resetRestartReconnectState();
-        waitForFirstImage.value = true;
-        isRefreshing = false;
-      }
-      Map<String, dynamic> features = json.decode(evt['features']);
-      _pi.features.privacyMode = features['privacy_mode'] == true;
-      if (!isCache) {
-        handleResolutions(peerId, evt["resolutions"]);
-      }
       parent.target?.elevationModel.onPeerInfo(_pi);
     }
     if (connType == ConnType.defaultConn) {
@@ -1565,7 +1865,7 @@ class FfiModel with ChangeNotifier {
     }
   }
 
-  handleResolutions(String id, dynamic resolutions) {
+  void handleResolutions(dynamic resolutions, int display) {
     try {
       final resolutionsObj = json.decode(resolutions as String);
       late List<dynamic> dynamicArray;
@@ -1593,6 +1893,9 @@ class FfiModel with ChangeNotifier {
         }
       });
       _pi.resolutions = arr;
+      _pi._resolutionDisplayName = display >= 0 && display < _pi.displays.length
+          ? _pi.displays[display].name
+          : null;
     } catch (e) {
       debugPrint("Failed to parse resolutions:$e");
     }
@@ -1600,6 +1903,7 @@ class FfiModel with ChangeNotifier {
 
   Display evtToDisplay(Map<String, dynamic> evt) {
     var d = Display();
+    d.name = evt['name'] as String? ?? '';
     d.x = evt['x']?.toDouble() ?? d.x;
     d.y = evt['y']?.toDouble() ?? d.y;
     d.width = evt['width'] ?? d.width;
@@ -1638,74 +1942,154 @@ class FfiModel with ChangeNotifier {
     await parent.target?.cursorModel.updateCursorData(evt);
   }
 
+  void _replaceDisplays(String data) {
+    final displays = json.decode(data) as List<dynamic>;
+    _pi.displays.value = [for (final display in displays) evtToDisplay(display)];
+    _pi.displaysCount.value = _pi.displays.length;
+  }
+
+  @visibleForTesting
+  void requestAllDisplays(SessionID sessionId, int count) {
+    bind.sessionSwitchDisplay(
+      isDesktop: isDesktop,
+      sessionId: sessionId,
+      value: Int32List.fromList(List.generate(count, (index) => index)),
+      restoreResolution: false,
+    );
+  }
+
+  @visibleForTesting
+  void requestSyncedMonitor(SessionID sessionId, int display) {
+    bind.sessionSwitchDisplay(
+      isDesktop: isDesktop,
+      sessionId: sessionId,
+      value: Int32List.fromList([display]),
+      restoreResolution: false,
+    );
+  }
+
+  int? _uniqueMonitorIndex(String? name) {
+    if (name == null || name.isEmpty) return null;
+    final index = _pi.displays.indexWhere((monitor) => monitor.name == name);
+    return index >= 0 &&
+            index == _pi.displays.lastIndexWhere((monitor) => monitor.name == name)
+        ? index
+        : null;
+  }
+
+  @visibleForTesting
+  void applyLoginDisplays(String data, SessionID sessionId,
+      {required bool isCache}) {
+    _replaceDisplays(data);
+    if (!isCache) {
+      _monitorBeforeDisplayLoss = null;
+      // Authentication can succeed while the peer has no available displays.
+      _cancelAutoReconnect();
+      _reconnects = 1;
+      _offlineReconnectStartTime = null;
+      resetRestartReconnectState();
+    }
+    if (_pi.displays.isEmpty) {
+      if (!isCache && _canWaitForDisplayRecovery) {
+        _waitForDisplayRecovery(sessionId);
+      }
+    } else {
+      if (_pi.currentDisplay < _pi.displays.length) {
+        updateCurDisplay(sessionId);
+      }
+      waitForFirstImage.value = true;
+      isRefreshing = false;
+    }
+    // The old session can still have a cached preview during reconnect.
+    if (!isCache) _connectionInterrupted.value = false;
+  }
+
   /// Handle the peer info synchronization event based on [evt].
-  handleSyncPeerInfo(
+  Future<void> handleSyncPeerInfo(
     Map<String, dynamic> evt,
     SessionID sessionId,
     String peerId,
   ) async {
+    var displaysRecovered = false;
     if (evt['displays'] != null) {
-      cachedPeerData.peerInfo['displays'] = evt['displays'];
-      List<dynamic> displays = json.decode(evt['displays']);
-      List<Display> newDisplays = [];
-      for (int i = 0; i < displays.length; ++i) {
-        newDisplays.add(evtToDisplay(displays[i]));
+      final previousDisplayCount = _pi.displays.length;
+      final previousDisplay = _pi.currentDisplay;
+      final windowsRecovery = _canWaitForDisplayRecovery;
+      String? selectedMonitor;
+      if (windowsRecovery && _pi.isSupportMultiUiSession) {
+        final name = _pi.tryGetDisplayIfNotAllDisplay()?.name;
+        selectedMonitor = _monitorBeforeDisplayLoss ??
+            (_uniqueMonitorIndex(name) == previousDisplay ? name : null);
       }
-      _pi.displays.value = newDisplays;
-      _pi.displaysCount.value = _pi.displays.length;
+      final displayToRestore = _pendingMonitorRestore;
+      final waitingForMonitor =
+          displayToRestore != null &&
+          _resolveMonitorSelection(displayToRestore) == null;
+      cachedPeerData.peerInfo['displays'] = evt['displays'];
+      _replaceDisplays(evt['displays']);
+      if (windowsRecovery) {
+        _pi.primaryDisplay =
+            _pi.displays.indexWhere((monitor) => monitor.x == 0 && monitor.y == 0);
+      }
+      _monitorBeforeDisplayLoss = _pi.displays.isEmpty ? selectedMonitor : null;
+      displaysRecovered = previousDisplayCount == 0 &&
+          _pi.displays.isNotEmpty &&
+          windowsRecovery;
+      if (waitingForMonitor) {
+        _scheduleMonitorRestore();
+      }
 
-      if (_pi.displays.isEmpty &&
-          _pi.supportsDisplayRecovery &&
-          parent.target?.connType == ConnType.defaultConn) {
-        waitForFirstImage.value = true;
-        waitForImageTimer?.cancel();
-        waitForImageDialogShow.value = true;
-        showDisplayRecovery(parent.target!.dialogManager, sessionId);
+      if (_pi.displays.isEmpty && windowsRecovery) {
+        _waitForDisplayRecovery(sessionId);
       } else if (_pi.currentDisplay == kAllDisplayValue) {
-        updateCurDisplay(sessionId);
-        // to-do: What if the displays are changed?
-      } else {
-        if (_pi.currentDisplay >= 0 &&
-            _pi.currentDisplay < _pi.displays.length) {
-          updateCurDisplay(sessionId);
-        } else {
-          if (_pi.displays.isNotEmpty) {
-            // Notify to switch display
-            msgBox(
-              sessionId,
-              'custom-nook-nocancel-hasclose-info',
-              'Prompt',
-              'display_is_plugged_out_msg',
-              '',
-              parent.target!.dialogManager,
-            );
-            final isPeerPrimaryDisplayValid =
-                pi.primaryDisplay == kInvalidDisplayIndex ||
-                    pi.primaryDisplay >= pi.displays.length;
-            final newDisplay =
-                isPeerPrimaryDisplayValid ? 0 : pi.primaryDisplay;
-            bind.sessionSwitchDisplay(
-              isDesktop: isDesktop,
-              sessionId: sessionId,
-              value: Int32List.fromList([newDisplay]),
-            );
-
-            if (_pi.isSupportMultiUiSession) {
-              // If the peer supports multi-ui-session, no switch display message will be send back.
-              // We need to update the display manually.
-              switchToNewDisplay(newDisplay, sessionId, peerId);
-            }
-          } else {
-            msgBox(
-              sessionId,
-              'nocancel-error',
-              'Prompt',
-              'No Displays',
-              '',
-              parent.target!.dialogManager,
-            );
-          }
+        if (_pi.isSupportMultiUiSession &&
+            _pi.displays.isNotEmpty &&
+            _pi.displays.length != previousDisplayCount) {
+          requestAllDisplays(sessionId, _pi.displays.length);
         }
+        updateCurDisplay(sessionId);
+      } else if (_pi.displays.isNotEmpty) {
+        // Windows can reuse an index after a monitor is detached. Keep the
+        // subscription and input geometry tied to the selected output's name.
+        final sameMonitor = _uniqueMonitorIndex(selectedMonitor);
+        final removed = selectedMonitor != null &&
+            _pi.displays.every((monitor) =>
+                monitor.name.isNotEmpty && monitor.name != selectedMonitor);
+        final oldIndexValid =
+            previousDisplay >= 0 && previousDisplay < _pi.displays.length;
+        final selectedByUser =
+            lastUserDisplay == previousDisplay &&
+            (_lastUserMonitor?.name == null ||
+                _lastUserMonitor?.name == selectedMonitor);
+        if (sameMonitor != null && sameMonitor != previousDisplay) {
+          if (selectedByUser) lastUserDisplay = sameMonitor;
+          requestSyncedMonitor(sessionId, sameMonitor);
+          switchToNewDisplay(sameMonitor, sessionId, peerId);
+        } else if (removed || !oldIndexValid) {
+          showMonitorDetached(sessionId);
+          if (removed && selectedByUser) {
+            lastUserDisplay = null;
+          }
+          final primary = _pi.primaryDisplay;
+          final fallback = primary >= 0 && primary < _pi.displays.length
+              ? primary
+              : 0;
+          requestSyncedMonitor(sessionId, fallback);
+          if (_pi.isSupportMultiUiSession) {
+            switchToNewDisplay(fallback, sessionId, peerId);
+          }
+        } else {
+          updateCurDisplay(sessionId);
+        }
+      } else {
+        msgBox(
+          sessionId,
+          'nocancel-error',
+          'Prompt',
+          'No Displays',
+          '',
+          parent.target!.dialogManager,
+        );
       }
     }
     parent.target!.canvasModel.tryUpdateScrollStyle(
@@ -1713,6 +2097,9 @@ class FfiModel with ChangeNotifier {
       null,
     );
     notifyListeners();
+    if (displaysRecovered && waitForFirstImage.isTrue) {
+      await requestDisplayRecoveryFrame(sessionId);
+    }
   }
 
   handlePlatformAdditions(
@@ -1728,6 +2115,7 @@ class FfiModel with ChangeNotifier {
     if (updateData.isEmpty) {
       _pi.platformAdditions.remove(kPlatformAdditionsRustDeskVirtualDisplays);
       _pi.platformAdditions.remove(kPlatformAdditionsAmyuniVirtualDisplays);
+      _pi.platformAdditions.remove(kPlatformAdditionsAmyuniVirtualDisplayNames);
     } else {
       try {
         final updateJson = json.decode(updateData) as Map<String, dynamic>;
@@ -1744,6 +2132,9 @@ class FfiModel with ChangeNotifier {
         if (!updateJson.containsKey(kPlatformAdditionsAmyuniVirtualDisplays)) {
           _pi.platformAdditions.remove(kPlatformAdditionsAmyuniVirtualDisplays);
         }
+        if (!updateJson.containsKey(kPlatformAdditionsAmyuniVirtualDisplayNames)) {
+          _pi.platformAdditions.remove(kPlatformAdditionsAmyuniVirtualDisplayNames);
+        }
       } catch (e) {
         debugPrint('Failed to decode platformAdditions $e');
       }
@@ -1752,6 +2143,7 @@ class FfiModel with ChangeNotifier {
     cachedPeerData.peerInfo['platform_additions'] = json.encode(
       _pi.platformAdditions,
     );
+    notifyListeners();
   }
 
   handleFollowCurrentDisplay(
@@ -1850,8 +2242,8 @@ class FfiModel with ChangeNotifier {
     } catch (e) {
       //
     }
-    if (_viewOnly != value) {
-      _viewOnly = value;
+    if (_viewOnly.value != value) {
+      _viewOnly.value = value;
       notifyListeners();
     }
   }
@@ -2247,6 +2639,9 @@ class CanvasModel with ChangeNotifier {
   double _scale = 1.0;
   double _devicePixelRatio = 1.0;
   Size _size = Size.zero;
+  Size? _measuredSize;
+  double? _measuredDevicePixelRatio;
+  int _viewStyleRevision = 0;
   // the tabbar over the image
   // double tabBarHeight = 0.0;
   // the window border's width
@@ -2376,63 +2771,70 @@ class CanvasModel with ChangeNotifier {
 
   updateSize() => _size = getSize();
 
-  /// [knownSize], when given, is the real available size as measured by a
-  /// `LayoutBuilder` wrapping the canvas (see `_ViewStyleUpdater` in
-  /// remote_page.dart) -- a size Flutter's own layout system guarantees is
-  /// correct for whatever is actually allocated to the canvas. [getSize]'s
-  /// own MediaQuery + topToEdge/leftToEdge arithmetic is a separate,
-  /// independent estimate of the same thing; using the measured size
-  /// directly here avoids relying on that estimate matching it. (Confirmed
-  /// via a temporary debug log, since removed, that the two never actually
-  /// disagreed on the one hardware combination this was suspected on --
-  /// this is a real correctness improvement regardless, just not the cause
-  /// of that particular bug.)
-  updateViewStyle({refreshMousePos = true, notify = true, Size? knownSize}) async {
-    final style = await bind.sessionGetViewStyle(sessionId: sessionId);
-    if (style == null) {
+  @protected
+  Future<String?> loadViewStyle() =>
+      bind.sessionGetViewStyle(sessionId: sessionId);
+
+  @protected
+  Future<double> loadCustomScale() => getSessionCustomScale(sessionId);
+
+  /// Keep the measurements from `ViewStyleUpdater` for updates initiated by
+  /// remote display changes, which do not supply local window metrics.
+  Future<void> updateViewStyle({
+    refreshMousePos = true,
+    notify = true,
+    Size? knownSize,
+    double? knownDevicePixelRatio,
+  }) async {
+    _measuredSize = knownSize ?? _measuredSize;
+    _measuredDevicePixelRatio =
+        knownDevicePixelRatio ?? _measuredDevicePixelRatio;
+    final revision = ++_viewStyleRevision;
+    final style = await loadViewStyle();
+    if (style == null || revision != _viewStyleRevision) {
       return;
     }
-    if (knownSize != null) {
-      _size = knownSize;
-    } else {
-      updateSize();
+
+    double? customScale;
+    if (style == kRemoteViewStyleCustom) {
+      try {
+        customScale = await loadCustomScale();
+      } catch (e, stack) {
+        debugPrint('Error in getSessionCustomScale: $e');
+        debugPrintStack(stackTrace: stack);
+        customScale = 1.0;
+      }
+      if (revision != _viewStyleRevision) {
+        return;
+      }
     }
+
+    final viewportSize = _measuredSize ?? getSize();
     final displayWidth = getDisplayWidth();
     final displayHeight = getDisplayHeight();
+    final pixelRatio = _measuredDevicePixelRatio ??
+        ui.PlatformDispatcher.instance.implicitView?.devicePixelRatio ??
+        1.0;
     final viewStyle = ViewStyle(
       style: style,
-      width: size.width,
-      height: size.height,
+      width: viewportSize.width,
+      height: viewportSize.height,
       displayWidth: displayWidth,
       displayHeight: displayHeight,
     );
-    // If only the Custom scale percent changed, proceed to update even if
-    // the basic ViewStyle fields are equal.
-    // In Custom scale mode, the scale percent can change independently of the other
-    // ViewStyle fields and is not captured by the equality check. Therefore, we must
-    // allow updates to proceed when style == kRemoteViewStyleCustom, even if the
-    // rest of the ViewStyle fields are unchanged.
-    if (_lastViewStyle == viewStyle && style != kRemoteViewStyleCustom) {
+    _size = viewportSize;
+    // The monitor DPI and custom scale are independent of the view dimensions.
+    if (_lastViewStyle == viewStyle &&
+        _devicePixelRatio == pixelRatio &&
+        style != kRemoteViewStyleCustom) {
       return;
     }
     if (_lastViewStyle.style != viewStyle.style) {
       _resetScroll();
     }
     _lastViewStyle = viewStyle;
-    _scale = viewStyle.scale;
-
-    // Apply custom scale percent when in Custom mode
-    if (style == kRemoteViewStyleCustom) {
-      try {
-        _scale = await getSessionCustomScale(sessionId);
-      } catch (e, stack) {
-        debugPrint('Error in getSessionCustomScale: $e');
-        debugPrintStack(stackTrace: stack);
-        _scale = 1.0;
-      }
-    }
-
-    _devicePixelRatio = ui.window.devicePixelRatio;
+    _scale = customScale ?? viewStyle.scale;
+    _devicePixelRatio = pixelRatio;
     if (kIgnoreDpi) {
       if (style == kRemoteViewStyleOriginal) {
         _scale = 1.0 / _devicePixelRatio;
@@ -2782,6 +3184,7 @@ class CanvasModel with ChangeNotifier {
   }
 
   clear() {
+    _viewStyleRevision++;
     _x = 0;
     _y = 0;
     _scale = 1.0;
@@ -2907,7 +3310,7 @@ class CursorData {
     if (scale != 1.0) {
       // Update data if scale changed.
       final tgtWidth = (width * scale).toInt();
-      final tgtHeight = (width * scale).toInt();
+      final tgtHeight = (height * scale).toInt();
       if (tgtWidth < kMinCursorSize || tgtHeight < kMinCursorSize) {
         double sw = kMinCursorSize.toDouble() / width;
         double sh = kMinCursorSize.toDouble() / height;
@@ -3380,37 +3783,20 @@ class CursorModel with ChangeNotifier {
     notifyListeners();
   }
 
-  bool _isInCurrentWindow(double x, double y) {
-    final w = _windowRect!.width / devicePixelRatio;
-    final h = _windowRect!.width / devicePixelRatio;
-    return x >= 0 && y >= 0 && x <= w && y <= h;
-  }
-
   _handleTouchMode(Offset delta, Offset localPosition) async {
-    bool isMoved = false;
-    if (_remoteWindowCoords.isNotEmpty &&
-        _windowRect != null &&
-        !_isInCurrentWindow(localPosition.dx, localPosition.dy)) {
-      final coords = InputModel.findRemoteCoords(
-        localPosition.dx,
-        localPosition.dy,
-        _remoteWindowCoords,
-        devicePixelRatio,
-      );
-      if (coords != null) {
-        double x2 =
-            (localPosition.dx - coords.relativeOffset.dx / devicePixelRatio) /
-                coords.canvas.scale;
-        double y2 =
-            (localPosition.dy - coords.relativeOffset.dy / devicePixelRatio) /
-                coords.canvas.scale;
-        x2 += coords.cursor.offset.dx;
-        y2 += coords.cursor.offset.dy;
-        await parent.target?.inputModel.moveMouse(x2, y2);
-        isMoved = true;
-      }
-    }
-    if (!isMoved) {
+    final target = InputModel.findOtherRemoteWindow(
+      localPosition,
+      _windowRect,
+      _remoteWindowCoords,
+      devicePixelRatio,
+      physicalFrames: isWindows,
+    );
+    if (target != null) {
+      final coords = target.window;
+      final position =
+          target.position / coords.canvas.scale + coords.cursor.offset;
+      await parent.target?.inputModel.moveMouse(position.dx, position.dy);
+    } else {
       final rect = parent.target?.ffiModel.rect;
       if (rect == null) {
         // unreachable
@@ -3981,6 +4367,7 @@ class FFI {
 
     if (isWeb) {
       platformFFI.setRgbaCallback((int display, Uint8List data) {
+        if (!ffiModel.acceptsDisplayFrame(display)) return;
         onEvent2UIRgba();
         imageModel.onRgba(display, data);
       });
@@ -4052,7 +4439,7 @@ class FFI {
             return;
           }
           final rgba = platformFFI.getRgba(sessionId, display, sz);
-          if (rgba != null) {
+          if (rgba != null && ffiModel.acceptsDisplayFrame(display)) {
             onEvent2UIRgba();
             await imageModel.onRgba(display, rgba);
           } else {
@@ -4068,6 +4455,7 @@ class FFI {
             debugPrint('the gpuTexture is not supported.');
             return;
           }
+          if (!ffiModel.acceptsDisplayFrame(display)) return;
           textureModel.setTextureType(display: display, gpuTexture: gpuTexture);
           onEvent2UIRgba();
         }
@@ -4096,26 +4484,8 @@ class FFI {
           cb(id);
         }
       } finally {
-        _applyPendingMonitorRestore();
+        ffiModel.restorePendingMonitor();
       }
-    }
-  }
-
-  void _applyPendingMonitorRestore() {
-    final restore = ffiModel.pendingMonitorRestore;
-    ffiModel._cancelPendingMonitorRestore();
-    if (restore == null || closed) return;
-    // The display list may have changed since the restore was queued.
-    final displays = ffiModel.pi.displays;
-    if ((restore == kAllDisplayValue && displays.isNotEmpty) ||
-        (restore >= 0 && restore < displays.length)) {
-      openMonitorInTheSameTab(
-        restore,
-        this,
-        ffiModel.pi,
-        recordSelection: false,
-        updateCursorPos: false,
-      );
     }
   }
 
@@ -4204,6 +4574,7 @@ const kInvalidResolutionValue = -1;
 const kVirtualDisplayResolutionValue = 0;
 
 class Display {
+  String name = '';
   double x = 0;
   double y = 0;
   int width = 0;
@@ -4271,12 +4642,18 @@ class PeerInfo with ChangeNotifier {
   String platform = '';
   bool sasEnabled = false;
   bool isSupportMultiUiSession = false;
-  int currentDisplay = 0;
+  final _currentDisplay = 0.obs;
+  int get currentDisplay => _currentDisplay.value;
+  set currentDisplay(int display) => _currentDisplay.value = display;
   int primaryDisplay = kInvalidDisplayIndex;
   RxList<Display> displays = <Display>[].obs;
   Features features = Features();
   List<Resolution> resolutions = [];
+  String? _resolutionDisplayName;
   Map<String, dynamic> platformAdditions = {};
+
+  List<Resolution> resolutionsForDisplay(String name) =>
+      name.isNotEmpty && name == _resolutionDisplayName ? resolutions : const [];
 
   bool get supportsDisplayRecovery =>
       platform == 'Windows' &&
@@ -4306,6 +4683,33 @@ class PeerInfo with ChangeNotifier {
       platformAdditions[kPlatformAdditionsIddImpl] == 'rustdesk_idd';
   bool get isAmyuniIdd =>
       platformAdditions[kPlatformAdditionsIddImpl] == 'amyuni_idd';
+  bool get supportsVirtualDisplayMode =>
+      platform == kPeerPlatformWindows &&
+      (isInstalled || supportsVirtualDisplayScale) &&
+      platformAdditions['virtual_display_mode_request'] == true;
+  bool get supportsVirtualDisplayScale =>
+      platform == kPeerPlatformWindows &&
+      platformAdditions['virtual_display_scale_request'] == true;
+
+  List<Resolution> get configuredVirtualDisplayModes {
+    final modes = platformAdditions[kPlatformAdditionsAmyuniConfiguredModes];
+    if (!isAmyuniIdd || !supportsVirtualDisplayMode || modes is! List) {
+      return const [];
+    }
+    return [
+      for (final mode in modes)
+        if (mode case [final int width, final int height])
+          Resolution(width, height),
+    ];
+  }
+
+  bool isAmyuniVirtualDisplay(String name) {
+    final names = platformAdditions[kPlatformAdditionsAmyuniVirtualDisplayNames];
+    return name.isNotEmpty &&
+        supportsVirtualDisplayScale &&
+        names is List &&
+        names.contains(name);
+  }
 
   Display? tryGetDisplay({int? display}) {
     if (displays.isEmpty) {
@@ -4355,6 +4759,16 @@ class PeerInfo with ChangeNotifier {
       return displays[display].scale;
     }
     return 1.0;
+  }
+
+  /// The remote display size in the same units as [resolutions].
+  Resolution? resolutionOfDisplay(int display) {
+    final info = tryGetDisplayIfNotAllDisplay(display: display);
+    if (info == null) return null;
+    return Resolution(
+      (info.width / info.scale).round(),
+      (info.height / info.scale).round(),
+    );
   }
 
   Rect? getDisplayRect(int display) {

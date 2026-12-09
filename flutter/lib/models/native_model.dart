@@ -34,12 +34,9 @@ typedef HandleEvent = Future<void> Function(Map<String, dynamic> evt);
 DynamicLibrary _openLinuxCoreLib() {
   final bundled =
       '${File(Platform.resolvedExecutable).parent.path}/lib/librustdesk.so';
-  try {
-    if (File(bundled).existsSync()) {
-      return DynamicLibrary.open(bundled);
-    }
-  } catch (e) {
-    debugPrint("Failed to load '$bundled': $e");
+  if (FileSystemEntity.typeSync(bundled, followLinks: false) !=
+      FileSystemEntityType.notFound) {
+    return DynamicLibrary.open(bundled);
   }
   return DynamicLibrary.open('librustdesk.so');
 }

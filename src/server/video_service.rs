@@ -30,14 +30,7 @@ use crate::{
     privacy_mode::{is_current_privacy_mode_impl, PRIVACY_MODE_IMPL_WIN_MAG},
     ui_interface::is_installed,
 };
-use hbb_common::{
-    anyhow::anyhow,
-    config,
-    tokio::sync::{
-        mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
-        Mutex as TokioMutex,
-    },
-};
+use hbb_common::{anyhow::anyhow, config};
 #[cfg(feature = "hwcodec")]
 use scrap::hwcodec::{HwRamEncoder, HwRamEncoderConfig};
 #[cfg(feature = "vram")]
@@ -57,24 +50,84 @@ use std::{
     collections::HashSet,
     io::ErrorKind::WouldBlock,
     ops::{Deref, DerefMut},
+    sync::mpsc,
     time::{self, Duration, Instant},
 };
 
+#[cfg(any(windows, test))]
+pub(super) const CAPTURE_FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[cfg(any(windows, test))]
+fn dxgi_first_frame_timed_out(started: Option<Instant>, now: Instant) -> bool {
+    started.is_some_and(|started| now.duration_since(started) >= CAPTURE_FIRST_FRAME_TIMEOUT)
+}
+
+#[cfg(test)]
+#[test]
+fn dxgi_first_frame_timeout_is_independent_of_capture_rate() {
+    let start = Instant::now();
+    for fps in [30, 60, 120] {
+        for frame in 0..(3 * fps) {
+            let now = start + Duration::from_nanos(frame * 1_000_000_000 / fps);
+            assert!(!dxgi_first_frame_timed_out(Some(start), now));
+        }
+    }
+    let deadline = start + CAPTURE_FIRST_FRAME_TIMEOUT;
+    assert!(dxgi_first_frame_timed_out(Some(start), deadline));
+    assert!(!dxgi_first_frame_timed_out(None, deadline));
+}
+
+fn next_capture_deadline(previous: Instant, period: Duration, finished: Instant) -> Instant {
+    let deadline = previous + period;
+    // Keep the cadence through short overruns. After missing a whole slot,
+    // start a new cadence so the loop does not send a burst to catch up.
+    if finished >= deadline + period {
+        finished
+    } else {
+        deadline
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn capture_pacing_absorbs_jitter_but_resets_after_a_missed_frame() {
+    let start = Instant::now();
+    let period = Duration::from_nanos(1_000_000_000 / 120);
+    let mut deadline = start;
+    let mut now = start;
+    for frame in 0..120 {
+        let processing = Duration::from_millis(if frame % 2 == 0 { 9 } else { 7 });
+        let finished = now + processing;
+        deadline = next_capture_deadline(deadline, period, finished);
+        now = deadline.max(finished);
+    }
+    assert_eq!(now, start + period * 120);
+
+    let stalled = now + Duration::from_millis(40);
+    let deadline = next_capture_deadline(deadline, period, stalled);
+    assert_eq!(deadline, stalled);
+    assert_eq!(
+        next_capture_deadline(deadline, period, stalled + Duration::from_millis(7)),
+        stalled + period,
+    );
+}
+
 pub const OPTION_REFRESH: &'static str = "refresh";
 
-type FrameFetchedNotifierSender = UnboundedSender<(i32, Option<Instant>)>;
-type FrameFetchedNotifierReceiver = Arc<TokioMutex<UnboundedReceiver<(i32, Option<Instant>)>>>;
+type VideoSourceKey = (VideoSource, usize);
+type FrameFetched = (i32, Option<Instant>);
 
 lazy_static::lazy_static! {
-    static ref FRAME_FETCHED_NOTIFIERS: Mutex<HashMap<usize, (FrameFetchedNotifierSender, FrameFetchedNotifierReceiver)>> = Mutex::new(HashMap::default());
+    static ref FRAME_FETCHED_NOTIFIERS: Mutex<HashMap<VideoSourceKey, mpsc::Sender<FrameFetched>>> = Default::default();
 
-    // display_idx -> set of conn id.
+    // Video source and display index -> connections awaiting the current frame.
     // Used to record which connections need to be notified when
     // 1. A new frame is received from a web client.
     //   Because web client does not send the display index in message `VideoReceived`.
     // 2. The client is closing.
-    static ref DISPLAY_CONN_IDS: Arc<Mutex<HashMap<usize, HashSet<i32>>>> = Default::default();
-    pub static ref VIDEO_QOS: Arc<Mutex<VideoQoS>> = Default::default();
+    static ref DISPLAY_CONN_IDS: Mutex<HashMap<VideoSourceKey, HashSet<i32>>> = Default::default();
+    static ref MONITOR_QOS: Mutex<VideoQoS> = Default::default();
+    static ref CAMERA_QOS: Mutex<VideoQoS> = Default::default();
     pub static ref IS_UAC_RUNNING: Arc<Mutex<bool>> = Default::default();
     pub static ref IS_FOREGROUND_WINDOW_ELEVATED: Arc<Mutex<bool>> = Default::default();
     static ref SCREENSHOTS: Mutex<HashMap<(VideoSource, usize), Screenshot>> = Default::default();
@@ -87,21 +140,30 @@ struct Screenshot {
 }
 
 #[inline]
-pub fn notify_video_frame_fetched(display_idx: usize, conn_id: i32, frame_tm: Option<Instant>) {
-    if let Some(notifier) = FRAME_FETCHED_NOTIFIERS.lock().unwrap().get(&display_idx) {
-        notifier.0.send((conn_id, frame_tm)).ok();
+pub fn notify_video_frame_fetched(
+    source: VideoSource,
+    display_idx: usize,
+    conn_id: i32,
+    frame_tm: Option<Instant>,
+) {
+    if let Some(notifier) = FRAME_FETCHED_NOTIFIERS
+        .lock()
+        .unwrap()
+        .get(&(source, display_idx))
+    {
+        notifier.send((conn_id, frame_tm)).ok();
     }
 }
 
 #[inline]
 pub fn notify_video_frame_fetched_by_conn_id(conn_id: i32, frame_tm: Option<Instant>) {
-    let vec_display_idx: Vec<usize> = {
+    let sources: Vec<VideoSourceKey> = {
         let display_conn_ids = DISPLAY_CONN_IDS.lock().unwrap();
         display_conn_ids
             .iter()
-            .filter_map(|(display_idx, conn_ids)| {
+            .filter_map(|(source, conn_ids)| {
                 if conn_ids.contains(&conn_id) {
-                    Some(*display_idx)
+                    Some(*source)
                 } else {
                     None
                 }
@@ -109,87 +171,152 @@ pub fn notify_video_frame_fetched_by_conn_id(conn_id: i32, frame_tm: Option<Inst
             .collect()
     };
     let notifiers = FRAME_FETCHED_NOTIFIERS.lock().unwrap();
-    for display_idx in vec_display_idx {
-        if let Some(notifier) = notifiers.get(&display_idx) {
-            notifier.0.send((conn_id, frame_tm)).ok();
+    for source in sources {
+        if let Some(notifier) = notifiers.get(&source) {
+            notifier.send((conn_id, frame_tm)).ok();
         }
     }
 }
 
 struct VideoFrameController {
-    display_idx: usize,
+    source: VideoSourceKey,
+    receiver: mpsc::Receiver<FrameFetched>,
     cur: Instant,
     send_conn_ids: HashSet<i32>,
 }
 
 impl VideoFrameController {
-    fn new(display_idx: usize) -> Self {
+    fn new(source: VideoSource, display_idx: usize) -> Self {
+        let source = (source, display_idx);
+        let (sender, receiver) = mpsc::channel();
+        FRAME_FETCHED_NOTIFIERS
+            .lock()
+            .unwrap()
+            .insert(source, sender);
         Self {
-            display_idx,
+            source,
+            receiver,
             cur: Instant::now(),
             send_conn_ids: HashSet::new(),
         }
     }
 
-    fn reset(&mut self) {
+    fn reset(&mut self, captured_at: Instant) {
+        self.cur = captured_at;
         self.send_conn_ids.clear();
     }
 
-    fn set_send(&mut self, tm: Instant, conn_ids: HashSet<i32>) {
-        if !conn_ids.is_empty() {
-            self.cur = tm;
-            self.send_conn_ids = conn_ids;
-            DISPLAY_CONN_IDS
-                .lock()
-                .unwrap()
-                .insert(self.display_idx, self.send_conn_ids.clone());
+    fn send_frame(&mut self, enqueue: impl FnOnce() -> HashSet<i32>) {
+        // A web client can acknowledge the frame as soon as it is enqueued.
+        // Publish the recipients before acknowledgements can read the routing table.
+        let mut awaiting = DISPLAY_CONN_IDS.lock().unwrap();
+        self.send_conn_ids = enqueue();
+        if !self.send_conn_ids.is_empty() {
+            awaiting.insert(self.source, self.send_conn_ids.clone());
         }
     }
 
-    #[tokio::main(flavor = "current_thread")]
-    async fn try_wait_next(&mut self, fetched_conn_ids: &mut HashSet<i32>, timeout_millis: u64) {
-        if self.send_conn_ids.is_empty() {
+    fn try_wait_next(&self, fetched_conn_ids: &mut HashSet<i32>, timeout: Duration) {
+        if fetched_conn_ids.len() >= self.send_conn_ids.len() {
             return;
         }
-
-        let timeout_dur = Duration::from_millis(timeout_millis as u64);
-        let receiver = {
-            match FRAME_FETCHED_NOTIFIERS
-                .lock()
-                .unwrap()
-                .get(&self.display_idx)
-            {
-                Some(notifier) => notifier.1.clone(),
-                None => {
-                    return;
-                }
-            }
-        };
-        let mut receiver_guard = receiver.lock().await;
-        match tokio::time::timeout(timeout_dur, receiver_guard.recv()).await {
-            Err(_) => {
-                // break if timeout
-                // log::error!("blocking wait frame receiving timeout {}", timeout_millis);
-            }
-            Ok(Some((id, instant))) => {
-                if let Some(tm) = instant {
-                    log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
-                }
+        let started = Instant::now();
+        while started.elapsed() < timeout {
+            let Ok((id, stamp)) = self
+                .receiver
+                .recv_timeout(timeout.saturating_sub(started.elapsed()))
+            else {
+                break;
+            };
+            if self.send_conn_ids.contains(&id) && stamp.map_or(true, |stamp| stamp >= self.cur) {
                 fetched_conn_ids.insert(id);
-            }
-            Ok(None) => {
-                // this branch would never be reached
-            }
-        }
-        while !receiver_guard.is_empty() {
-            if let Some((id, instant)) = receiver_guard.recv().await {
-                if let Some(tm) = instant {
-                    log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
+                if fetched_conn_ids.len() == self.send_conn_ids.len() {
+                    break;
                 }
-                fetched_conn_ids.insert(id);
             }
         }
     }
+}
+
+impl Drop for VideoFrameController {
+    fn drop(&mut self) {
+        FRAME_FETCHED_NOTIFIERS.lock().unwrap().remove(&self.source);
+        DISPLAY_CONN_IDS.lock().unwrap().remove(&self.source);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn frame_fetches_are_matched_to_the_source_connection_and_current_frame() {
+    let display = usize::MAX;
+    let mut monitor = VideoFrameController::new(VideoSource::Monitor, display);
+    let mut camera = VideoFrameController::new(VideoSource::Camera, display);
+    let start = Instant::now();
+    monitor.reset(start);
+    camera.reset(start);
+    monitor.send_frame(|| HashSet::from([1, 2]));
+    camera.send_frame(|| HashSet::from([3]));
+
+    notify_video_frame_fetched(
+        VideoSource::Monitor,
+        display,
+        1,
+        Some(start - Duration::from_millis(1)),
+    );
+    notify_video_frame_fetched(VideoSource::Monitor, display, 3, Some(start));
+    notify_video_frame_fetched(VideoSource::Monitor, display, 2, Some(start));
+    notify_video_frame_fetched(VideoSource::Camera, display, 3, Some(start));
+
+    let mut fetched = HashSet::new();
+    monitor.try_wait_next(&mut fetched, Duration::from_millis(20));
+    assert_eq!(fetched, HashSet::from([2]));
+
+    notify_video_frame_fetched_by_conn_id(1, None);
+    monitor.try_wait_next(&mut fetched, Duration::from_millis(20));
+    assert_eq!(fetched, HashSet::from([1, 2]));
+
+    fetched.clear();
+    camera.try_wait_next(&mut fetched, Duration::from_millis(20));
+    assert_eq!(fetched, HashSet::from([3]));
+}
+
+#[cfg(test)]
+#[test]
+fn immediate_video_ack_waits_for_recipient_registration() {
+    let conn_id = i32::MAX;
+    let mut controller = VideoFrameController::new(VideoSource::Monitor, usize::MAX - 1);
+    let service = GenericService::new("frame acknowledgement test".to_owned(), false);
+    let (video_tx, mut video_rx) = hbb_common::tokio::sync::mpsc::unbounded_channel();
+    service.on_subscribe(ConnInner::new(conn_id, None, Some(video_tx)));
+    let (ack_ready_tx, ack_ready_rx) = mpsc::channel();
+
+    let ack = std::thread::spawn(move || {
+        let (_, msg) = video_rx.blocking_recv().unwrap();
+        assert!(msg.has_video_frame());
+        let locked = matches!(
+            DISPLAY_CONN_IDS.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        );
+        ack_ready_tx.send(locked).unwrap();
+        notify_video_frame_fetched_by_conn_id(conn_id, Some(Instant::now()));
+    });
+    controller.reset(Instant::now());
+    let mut msg = Message::new();
+    msg.set_video_frame(VideoFrame::new());
+    let mut registration_locked = false;
+    // Keep the enqueue operation open until the acknowledgement is ready.
+    // The worker acknowledges outside the enqueue operation to mirror the client.
+    controller.send_frame(|| {
+        let recipients = service.send_video_frame(msg);
+        registration_locked = ack_ready_rx.recv_timeout(Duration::from_secs(1)) == Ok(true);
+        recipients
+    });
+
+    let mut fetched = HashSet::new();
+    controller.try_wait_next(&mut fetched, Duration::from_secs(1));
+    ack.join().unwrap();
+    assert!(registration_locked);
+    assert_eq!(fetched, HashSet::from([conn_id]));
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -199,6 +326,13 @@ pub enum VideoSource {
 }
 
 impl VideoSource {
+    pub(super) fn qos(self) -> &'static Mutex<VideoQoS> {
+        match self {
+            Self::Monitor => &MONITOR_QOS,
+            Self::Camera => &CAMERA_QOS,
+        }
+    }
+
     pub fn service_name_prefix(&self) -> &'static str {
         match self {
             VideoSource::Monitor => "monitor",
@@ -213,6 +347,80 @@ impl VideoSource {
     pub fn is_camera(&self) -> bool {
         matches!(self, VideoSource::Camera)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn an_independent_camera_session_does_not_throttle_the_desktop() {
+    const ISOLATED: &str = "SUBNETDESK_TEST_SEPARATE_CAMERA_FPS";
+    if std::env::var_os(ISOLATED).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "server::video_service::an_independent_camera_session_does_not_throttle_the_desktop",
+            ])
+            .env(ISOLATED, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+
+    let desktop = VideoSource::Monitor.qos();
+    let camera = VideoSource::Camera.qos();
+    desktop.lock().unwrap().on_connection_open(1);
+    desktop.lock().unwrap().user_custom_fps(1, 120);
+    camera.lock().unwrap().on_connection_open(2);
+    camera.lock().unwrap().user_custom_fps(2, 30);
+    camera.lock().unwrap().user_auto_adjust_fps(2, 15);
+
+    assert_eq!(desktop.lock().unwrap().frame_rates([1].into_iter()).0, 120);
+    assert_eq!(camera.lock().unwrap().frame_rates([2].into_iter()), (30, 15));
+
+    camera.lock().unwrap().on_connection_close(2);
+    assert_eq!(desktop.lock().unwrap().frame_rates([1].into_iter()).0, 120);
+
+    desktop.lock().unwrap().on_connection_open(3);
+    desktop.lock().unwrap().user_custom_fps(3, 60);
+    assert_eq!(desktop.lock().unwrap().frame_rates([1, 3].into_iter()).0, 60);
+}
+
+fn display_frame_rates(service: &GenericService, qos: &VideoQoS) -> (u32, u32) {
+    service.with_subscriber_ids(|ids| qos.frame_rates(ids))
+}
+
+#[test]
+fn only_viewers_of_the_same_monitor_share_the_frame_rate_limit() {
+    let first = GenericService::new("first monitor".to_owned(), true);
+    let second = GenericService::new("second monitor".to_owned(), true);
+    let fast = ConnInner::new(1, None, None);
+    let slow = ConnInner::new(2, None, None);
+    let mut qos = VideoQoS::default();
+    qos.on_connection_open(fast.id());
+    qos.on_connection_open(slow.id());
+    qos.user_custom_fps(fast.id(), 120);
+    qos.user_custom_fps(slow.id(), 30);
+    qos.user_auto_adjust_fps(slow.id(), 15);
+    first.on_subscribe(fast.clone());
+    second.on_subscribe(slow.clone());
+    assert_eq!(display_frame_rates(&first, &qos).0, 120);
+    assert_eq!(display_frame_rates(&second, &qos), (30, 15));
+    first.snapshot(|_| Ok(())).unwrap();
+    second.snapshot(|_| Ok(())).unwrap();
+
+    second.on_subscribe(fast.clone());
+    first.on_unsubscribe(fast.id());
+    assert_eq!(display_frame_rates(&second, &qos), (30, 15));
+
+    first.on_subscribe(slow.clone());
+    second.on_unsubscribe(slow.id());
+    assert_eq!(display_frame_rates(&first, &qos), (30, 15));
+    assert_eq!(display_frame_rates(&second, &qos).0, 120);
 }
 
 #[derive(Clone)]
@@ -241,14 +449,6 @@ pub fn get_service_name(source: VideoSource, idx: usize) -> String {
 }
 
 pub fn new(source: VideoSource, idx: usize) -> GenericService {
-    let _ = FRAME_FETCHED_NOTIFIERS
-        .lock()
-        .unwrap()
-        .entry(idx)
-        .or_insert_with(|| {
-            let (tx, rx) = unbounded_channel();
-            (tx, Arc::new(TokioMutex::new(rx)))
-        });
     let vs = VideoService {
         sp: GenericService::new(get_service_name(source, idx), true),
         idx,
@@ -262,7 +462,6 @@ pub fn new(source: VideoSource, idx: usize) -> GenericService {
 fn create_capturer(
     privacy_mode_id: i32,
     display: Display,
-    _current: usize,
     _portable_service_running: bool,
 ) -> ResultType<Box<dyn TraitCapturer>> {
     #[cfg(not(windows))]
@@ -294,7 +493,6 @@ fn create_capturer(
             {
                 log::debug!("Create capturer dxgi|gdi");
                 return crate::portable_service::client::create_capturer(
-                    _current,
                     display,
                     _portable_service_running,
                 );
@@ -328,7 +526,7 @@ pub fn test_create_capturer(
                     )
                 } else {
                     let display = displays.remove(display_idx);
-                    match create_capturer(privacy_mode_id, display, display_idx, false) {
+                    match create_capturer(privacy_mode_id, display, false) {
                         Ok(_) => return "".to_owned(),
                         Err(e) => e,
                     }
@@ -369,6 +567,8 @@ pub(super) struct CapturerInfo {
     pub height: usize,
     pub ndisplay: usize,
     pub current: usize,
+    #[cfg(windows)]
+    pub display_generation: u64,
     pub privacy_mode_id: i32,
     pub _capturer_privacy_mode_id: i32,
     pub capturer: Box<dyn TraitCapturer>,
@@ -399,6 +599,9 @@ fn get_capturer_monitor(
         }
     }
 
+    // Sample before enumeration to detect a topology change during capture setup.
+    #[cfg(windows)]
+    let display_generation = display_service::capture_generation();
     let mut displays = Display::all()?;
     let ndisplay = displays.len();
     if ndisplay <= current {
@@ -464,18 +667,15 @@ fn get_capturer_monitor(
             log::info!("In privacy mode, the peer side cannot watch the screen");
         }
     }
-    let capturer = create_capturer(
-        capturer_privacy_mode_id,
-        display,
-        current,
-        portable_service_running,
-    )?;
+    let capturer = create_capturer(capturer_privacy_mode_id, display, portable_service_running)?;
     Ok(CapturerInfo {
         origin,
         width,
         height,
         ndisplay,
         current,
+        #[cfg(windows)]
+        display_generation,
         privacy_mode_id,
         _capturer_privacy_mode_id: capturer_privacy_mode_id,
         capturer,
@@ -517,6 +717,8 @@ fn get_capturer_camera(current: usize) -> ResultType<CapturerInfo> {
         height,
         ndisplay: ncamera,
         current,
+        #[cfg(windows)]
+        display_generation: 0,
         privacy_mode_id,
         _capturer_privacy_mode_id: privacy_mode_id,
         capturer,
@@ -534,7 +736,7 @@ fn get_capturer(
 }
 
 fn run(vs: VideoService) -> ResultType<()> {
-    let mut _raii = Raii::new(vs.idx, vs.sp.name());
+    let mut _raii = Raii::new(vs.source, vs.sp.name());
     // Wayland only support one video capturer for now. It is ok to call ensure_inited() here.
     //
     // ensure_inited() is needed because clear() may be called.
@@ -567,13 +769,9 @@ fn run(vs: VideoService) -> ResultType<()> {
     let display_idx = vs.idx;
     let sp = vs.sp;
     let mut c = get_capturer(vs.source, display_idx, last_portable_service_running)?;
-    #[cfg(windows)]
-    if !scrap::codec::enable_directx_capture() && !c.is_gdi() {
-        log::info!("disable dxgi with option, fall back to gdi");
-        c.set_gdi();
-    }
-    let mut video_qos = VIDEO_QOS.lock().unwrap();
-    let mut spf = video_qos.spf();
+    let mut video_qos = vs.source.qos().lock().unwrap();
+    let (requested_fps, effective_fps) = display_frame_rates(&sp, &video_qos);
+    let mut spf = Duration::from_secs_f32(1. / effective_fps as f32);
     let mut quality = video_qos.ratio();
     let record_incoming = config::option2bool(
         "allow-auto-record-incoming",
@@ -585,6 +783,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         &c,
         sp.name(),
         quality,
+        requested_fps,
         client_record,
         record_incoming,
         last_portable_service_running,
@@ -605,6 +804,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                 &c,
                 sp.name(),
                 quality,
+                requested_fps,
                 client_record,
                 record_incoming,
                 last_portable_service_running,
@@ -622,23 +822,24 @@ fn run(vs: VideoService) -> ResultType<()> {
             bail!(e);
         }
     }
-    VIDEO_QOS.lock().unwrap().store_bitrate(encoder.bitrate());
-    VIDEO_QOS
-        .lock()
-        .unwrap()
-        .set_support_changing_quality(&sp.name(), encoder.support_changing_quality());
+    {
+        let mut qos = vs.source.qos().lock().unwrap();
+        allow_err!(encoder.set_frame_rate(effective_fps));
+        qos.store_bitrate(encoder.bitrate());
+        qos.set_support_changing_quality(&sp.name(), encoder.support_changing_quality());
+    }
     log::info!("initial quality: {quality:?}");
 
     if sp.is_option_true(OPTION_REFRESH) {
         sp.set_option_bool(OPTION_REFRESH, false);
     }
 
-    let mut frame_controller = VideoFrameController::new(display_idx);
+    let mut frame_controller = VideoFrameController::new(vs.source, display_idx);
 
     let start = time::Instant::now();
     let mut last_check_displays = time::Instant::now();
     #[cfg(windows)]
-    let mut try_gdi = 1;
+    let mut waiting_for_dxgi = (!c.is_gdi()).then_some(start);
     #[cfg(windows)]
     log::info!("gdi: {}", c.is_gdi());
     #[cfg(windows)]
@@ -655,6 +856,8 @@ fn run(vs: VideoService) -> ResultType<()> {
     let capture_width = c.width;
     let capture_height = c.height;
     let (mut second_instant, mut send_counter) = (Instant::now(), 0);
+    let mut next_frame_at = Instant::now();
+    let mut frame_period = spf;
 
     while sp.ok() {
         #[cfg(windows)]
@@ -663,10 +866,12 @@ fn run(vs: VideoService) -> ResultType<()> {
             &mut encoder,
             &mut quality,
             &mut spf,
+            requested_fps,
             client_record,
             &mut send_counter,
             &mut second_instant,
-            &sp.name(),
+            &sp,
+            vs.source,
         )?;
         if sp.is_option_true(OPTION_REFRESH) {
             if vs.source.is_monitor() {
@@ -710,6 +915,21 @@ fn run(vs: VideoService) -> ResultType<()> {
             }
         }
         let now = time::Instant::now();
+        #[cfg(windows)]
+        if dxgi_first_frame_timed_out(waiting_for_dxgi, now) {
+            // A high capture rate issues more polls in the same startup window.
+            if c.set_gdi() {
+                waiting_for_dxgi = None;
+                log::info!("DXGI first frame timed out, falling back to GDI");
+            } else {
+                waiting_for_dxgi = Some(now);
+                log::warn!("GDI fallback is unavailable, waiting for DXGI");
+            }
+        }
+        if frame_period != spf {
+            frame_period = spf;
+            next_frame_at = now;
+        }
         if vs.source.is_monitor() && last_check_displays.elapsed().as_millis() > 1000 {
             last_check_displays = now;
             // This check may be redundant, but it is better to be safe.
@@ -717,14 +937,15 @@ fn run(vs: VideoService) -> ResultType<()> {
             try_broadcast_display_changed(&sp, display_idx, &c, false)?;
         }
 
-        frame_controller.reset();
+        frame_controller.reset(now);
 
         let time = now - start;
         let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
         let res = match c.frame(spf) {
             Ok(frame) => {
                 repeat_encode_counter = 0;
-                if frame.valid() {
+                let valid = frame.valid();
+                if valid {
                     let screenshot_key = (vs.source, display_idx);
                     let screenshot = SCREENSHOTS.lock().unwrap().remove(&screenshot_key);
                     if let Some(mut screenshot) = screenshot {
@@ -773,8 +994,8 @@ fn run(vs: VideoService) -> ResultType<()> {
                     }
 
                     let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
-                    let send_conn_ids = handle_one_frame(
-                        display_idx,
+                    handle_one_frame(
+                        &mut frame_controller,
                         &sp,
                         frame,
                         ms,
@@ -785,16 +1006,14 @@ fn run(vs: VideoService) -> ResultType<()> {
                         capture_width,
                         capture_height,
                     )?;
-                    frame_controller.set_send(now, send_conn_ids);
                     send_counter += 1;
                 }
                 #[cfg(windows)]
-                {
+                if valid && waiting_for_dxgi.take().is_some() {
                     #[cfg(feature = "vram")]
-                    if try_gdi == 1 && !c.is_gdi() {
+                    if !c.is_gdi() {
                         VRamEncoder::set_fallback_gdi(sp.name(), false);
                     }
-                    try_gdi = 0;
                 }
                 Ok(())
             }
@@ -803,15 +1022,6 @@ fn run(vs: VideoService) -> ResultType<()> {
 
         match res {
             Err(ref e) if e.kind() == WouldBlock => {
-                #[cfg(windows)]
-                if try_gdi > 0 && !c.is_gdi() {
-                    if try_gdi > 3 {
-                        c.set_gdi();
-                        try_gdi = 0;
-                        log::info!("No image, fall back to gdi");
-                    }
-                    try_gdi += 1;
-                }
                 #[cfg(target_os = "linux")]
                 {
                     would_block_count += 1;
@@ -832,8 +1042,8 @@ fn run(vs: VideoService) -> ResultType<()> {
                     // yun.len() > 0 means the frame is not texture.
                     if repeat_encode_counter < repeat_encode_max {
                         repeat_encode_counter += 1;
-                        let send_conn_ids = handle_one_frame(
-                            display_idx,
+                        handle_one_frame(
+                            &mut frame_controller,
                             &sp,
                             EncodeInput::YUV(&yuv),
                             ms,
@@ -844,7 +1054,6 @@ fn run(vs: VideoService) -> ResultType<()> {
                             capture_width,
                             capture_height,
                         )?;
-                        frame_controller.set_send(now, send_conn_ids);
                         send_counter += 1;
                     }
                 }
@@ -857,8 +1066,8 @@ fn run(vs: VideoService) -> ResultType<()> {
                 }
 
                 #[cfg(windows)]
-                if !c.is_gdi() {
-                    c.set_gdi();
+                if !c.is_gdi() && c.set_gdi() {
+                    waiting_for_dxgi = None;
                     log::info!("dxgi error, fall back to gdi: {:?}", err);
                     continue;
                 }
@@ -879,19 +1088,19 @@ fn run(vs: VideoService) -> ResultType<()> {
             if vs.source.is_monitor() {
                 check_privacy_mode_changed(&sp, display_idx, &c)?;
             }
-            frame_controller.try_wait_next(&mut fetched_conn_ids, 300);
+            frame_controller.try_wait_next(&mut fetched_conn_ids, Duration::from_millis(300));
             // break if all connections have received current frame
             if fetched_conn_ids.len() >= frame_controller.send_conn_ids.len() {
                 break;
             }
         }
-        DISPLAY_CONN_IDS.lock().unwrap().remove(&display_idx);
+        DISPLAY_CONN_IDS.lock().unwrap().remove(&(vs.source, display_idx));
 
-        let elapsed = now.elapsed();
-        // may need to enable frame(timeout)
-        log::trace!("{:?} {:?}", time::Instant::now(), elapsed);
-        if elapsed < spf {
-            std::thread::sleep(spf - elapsed);
+        let finished = Instant::now();
+        log::trace!("{:?} {:?}", finished, finished - now);
+        next_frame_at = next_capture_deadline(next_frame_at, frame_period, finished);
+        if let Some(wait) = next_frame_at.checked_duration_since(finished) {
+            std::thread::sleep(wait);
         }
     }
 
@@ -899,18 +1108,18 @@ fn run(vs: VideoService) -> ResultType<()> {
 }
 
 struct Raii {
-    display_idx: usize,
     name: String,
+    source: VideoSource,
     try_vram: bool,
 }
 
 impl Raii {
-    fn new(display_idx: usize, name: String) -> Self {
+    fn new(source: VideoSource, name: String) -> Self {
         log::info!("new video service: {}", name);
-        VIDEO_QOS.lock().unwrap().new_display(name.clone());
+        source.qos().lock().unwrap().new_display(name.clone());
         Raii {
-            display_idx,
             name,
+            source,
             try_vram: true,
         }
     }
@@ -925,8 +1134,7 @@ impl Drop for Raii {
         }
         #[cfg(feature = "vram")]
         Encoder::update(scrap::codec::EncodingUpdate::Check);
-        VIDEO_QOS.lock().unwrap().remove_display(&self.name);
-        DISPLAY_CONN_IDS.lock().unwrap().remove(&self.display_idx);
+        self.source.qos().lock().unwrap().remove_display(&self.name);
     }
 }
 
@@ -934,6 +1142,7 @@ fn setup_encoder(
     c: &CapturerInfo,
     name: String,
     quality: f32,
+    fps: u32,
     client_record: bool,
     record_incoming: bool,
     last_portable_service_running: bool,
@@ -950,6 +1159,7 @@ fn setup_encoder(
         &c,
         name.to_string(),
         quality,
+        fps,
         client_record || record_incoming,
         last_portable_service_running,
         source,
@@ -966,6 +1176,7 @@ fn get_encoder_config(
     c: &CapturerInfo,
     _name: String,
     quality: f32,
+    _fps: u32,
     record: bool,
     _portable_service: bool,
     _source: VideoSource,
@@ -989,6 +1200,7 @@ fn get_encoder_config(
                     width: c.width,
                     height: c.height,
                     quality,
+                    fps: _fps,
                     feature,
                     keyframe_interval,
                 });
@@ -1001,6 +1213,7 @@ fn get_encoder_config(
                     width: c.width,
                     height: c.height,
                     quality,
+                    fps: _fps,
                     keyframe_interval,
                 });
             }
@@ -1126,7 +1339,7 @@ fn check_privacy_mode_changed(
 
 #[inline]
 fn handle_one_frame(
-    display: usize,
+    frame_controller: &mut VideoFrameController,
     sp: &GenericService,
     frame: EncodeInput,
     ms: i64,
@@ -1136,7 +1349,7 @@ fn handle_one_frame(
     first_frame: &mut bool,
     width: usize,
     height: usize,
-) -> ResultType<HashSet<i32>> {
+) -> ResultType<()> {
     sp.snapshot(|sps| {
         // so that new sub and old sub share the same encoder after switch
         if sps.has_subscribes() {
@@ -1146,13 +1359,12 @@ fn handle_one_frame(
         Ok(())
     })?;
 
-    let mut send_conn_ids: HashSet<i32> = Default::default();
     let first = *first_frame;
     *first_frame = false;
     match encoder.encode_to_message(frame, ms) {
         Ok(mut vf) => {
             *encode_fail_counter = 0;
-            vf.display = display as _;
+            vf.display = frame_controller.source.1 as _;
             let mut msg = Message::new();
             msg.set_video_frame(vf);
             recorder
@@ -1160,7 +1372,7 @@ fn handle_one_frame(
                 .unwrap()
                 .as_mut()
                 .map(|r| r.write_message(&msg, width, height));
-            send_conn_ids = sp.send_video_frame(msg);
+            frame_controller.send_frame(|| sp.send_video_frame(msg));
         }
         Err(e) => {
             *encode_fail_counter += 1;
@@ -1193,7 +1405,7 @@ fn handle_one_frame(
             }
         }
     }
-    Ok(send_conn_ids)
+    Ok(())
 }
 
 #[inline]
@@ -1251,6 +1463,11 @@ fn try_broadcast_display_changed(
             })?;
             bail!("SWITCH");
         }
+    }
+    #[cfg(windows)]
+    if cap.display_generation != display_service::capture_generation() {
+        log::info!("Recreating capture after a display or Windows session change: {display_idx}");
+        bail!("SWITCH");
     }
     Ok(())
 }
@@ -1310,13 +1527,28 @@ fn check_qos(
     encoder: &mut Encoder,
     ratio: &mut f32,
     spf: &mut Duration,
+    requested_fps: u32,
     client_record: bool,
     send_counter: &mut usize,
     second_instant: &mut Instant,
-    name: &str,
+    service: &GenericService,
+    source: VideoSource,
 ) -> ResultType<()> {
-    let mut video_qos = VIDEO_QOS.lock().unwrap();
-    *spf = video_qos.spf();
+    let mut video_qos = source.qos().lock().unwrap();
+    let (fps, effective_fps) = display_frame_rates(service, &video_qos);
+    let new_period = Duration::from_secs_f32(1. / effective_fps as f32);
+    if encoder.is_hardware() && requested_fps != fps {
+        log::info!("switch to set hardware encoder to {fps} FPS");
+        bail!("SWITCH");
+    }
+    if *spf != new_period {
+        match encoder.set_frame_rate(effective_fps) {
+            Ok(true) => video_qos.store_bitrate(encoder.bitrate()),
+            Ok(false) => {}
+            Err(err) => log::error!("Failed to update encoder frame rate: {err}"),
+        }
+        *spf = new_period;
+    }
     if *ratio != video_qos.ratio() {
         *ratio = video_qos.ratio();
         if encoder.support_changing_quality() {
@@ -1336,7 +1568,7 @@ fn check_qos(
     }
     if second_instant.elapsed() > Duration::from_secs(1) {
         *second_instant = Instant::now();
-        video_qos.update_display_data(&name, *send_counter);
+        video_qos.update_display_data(&service.name(), *send_counter);
         *send_counter = 0;
     }
     drop(video_qos);

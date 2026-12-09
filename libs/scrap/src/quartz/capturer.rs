@@ -39,7 +39,11 @@ impl Capturer {
                 return;
             }
             if status == FrameComplete {
-                handler(unsafe { Frame::new(surface) });
+                if let Some(frame) = unsafe { Frame::new(surface) } {
+                    handler(frame);
+                } else {
+                    hbb_common::log::debug!("Could not lock or read the Quartz frame surface");
+                }
             }
         })
         .copy();

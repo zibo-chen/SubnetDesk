@@ -13,7 +13,7 @@ lazy_static! {
 pub struct Capturer {
     display: Display,
     rgba: Vec<u8>,
-    saved_raw_data: Vec<u8>, // for faster compare and copy
+    incoming_rgba: Vec<u8>,
 }
 
 impl Capturer {
@@ -21,7 +21,7 @@ impl Capturer {
         Ok(Capturer {
             display,
             rgba: Vec::new(),
-            saved_raw_data: Vec::new(),
+            incoming_rgba: Vec::new(),
         })
     }
 
@@ -35,16 +35,18 @@ impl Capturer {
 }
 
 impl crate::TraitCapturer for Capturer {
-    fn frame<'a>(&'a mut self, _timeout: Duration) -> io::Result<Frame<'a>> {
-        if get_video_raw(&mut self.rgba, &mut self.saved_raw_data).is_some() {
-            Ok(Frame::PixelBuffer(PixelBuffer::new(
-                &self.rgba,
-                self.width(),
-                self.height(),
-            )))
-        } else {
+    fn frame<'a>(&'a mut self, timeout: Duration) -> io::Result<Frame<'a>> {
+        if get_video_raw(&mut self.incoming_rgba, timeout).is_none()
+            || self.incoming_rgba == self.rgba
+        {
             return Err(io::ErrorKind::WouldBlock.into());
         }
+        std::mem::swap(&mut self.rgba, &mut self.incoming_rgba);
+        Ok(Frame::PixelBuffer(PixelBuffer::new(
+            &self.rgba,
+            self.width(),
+            self.height(),
+        )))
     }
 }
 

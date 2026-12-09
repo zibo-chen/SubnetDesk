@@ -262,11 +262,11 @@ impl<T: InvokeUiCM> ConnectionManager<T> {
             in_voice_call: false,
             incoming_voice_call: false,
         };
-        CLIENTS
-            .write()
-            .unwrap()
-            .retain(|_, c| !(c.disconnected && c.peer_id == client.peer_id));
-        CLIENTS.write().unwrap().insert(id, client.clone());
+        {
+            let mut clients = CLIENTS.write().unwrap();
+            clients.retain(|_, c| !(c.disconnected && c.peer_id == client.peer_id));
+            clients.insert(id, client.clone());
+        }
         self.ui_handler.add_connection(&client);
     }
 
@@ -282,35 +282,18 @@ impl<T: InvokeUiCM> ConnectionManager<T> {
     }
 
     fn remove_connection(&self, id: i32, close: bool) {
-        if close {
-            CLIENTS.write().unwrap().remove(&id);
-        } else {
-            CLIENTS
-                .write()
-                .unwrap()
-                .get_mut(&id)
-                .map(|c| c.disconnected = true);
+        {
+            let mut clients = CLIENTS.write().unwrap();
+            if close {
+                clients.remove(&id);
+            } else if let Some(client) = clients.get_mut(&id) {
+                client.disconnected = true;
+            }
         }
 
         #[cfg(target_os = "windows")]
         {
             crate::clipboard::try_empty_clipboard_files(ClipboardSide::Host, id);
-        }
-
-        #[cfg(any(target_os = "android"))]
-        if CLIENTS
-            .read()
-            .unwrap()
-            .iter()
-            .filter(|(_k, v)| !v.is_file_transfer && !v.is_terminal)
-            .next()
-            .is_none()
-        {
-            if let Err(e) =
-                scrap::android::call_main_service_set_by_name("stop_capture", None, None)
-            {
-                log::debug!("stop_capture err:{}", e);
-            }
         }
 
         self.ui_handler.remove_connection(id, close);
@@ -897,17 +880,25 @@ async fn handle_fs(
             path,
             id,
             file_num,
-            mut files,
+            files,
+            file_sizes,
             overwrite_detection,
             total_size,
             conn_id,
         } => {
-            // Convert files to FileEntry
+            let check_sizes = file_sizes.is_some();
+            let sizes = file_sizes.unwrap_or_else(|| vec![0; files.len()]);
+            if sizes.len() != files.len() {
+                send_raw(fs::new_error(id, "Invalid transfer file sizes", file_num), tx);
+                return;
+            }
             let file_entries: Vec<FileEntry> = files
-                .drain(..)
-                .map(|f| FileEntry {
-                    name: f.0,
-                    modified_time: f.1,
+                .into_iter()
+                .zip(sizes)
+                .map(|((name, modified_time), size)| FileEntry {
+                    name,
+                    modified_time,
+                    size,
                     ..Default::default()
                 })
                 .collect();
@@ -924,8 +915,8 @@ async fn handle_fs(
                 false,
                 overwrite_detection,
             );
-            if let Err(e) = job.set_files(file_entries) {
-                log::warn!("Reject unsafe transfer file list for {}: {}", path, e);
+            if let Err(e) = job.set_files_with_size_check(file_entries, check_sizes) {
+                log::warn!("Could not prepare to receive files at {}: {}", path, e);
                 send_raw(fs::new_error(id, e, file_num), tx);
                 return;
             }
@@ -934,7 +925,7 @@ async fn handle_fs(
             write_jobs.push(job);
         }
         ipc::FS::CancelWrite { id } => {
-            if let Some(job) = fs::remove_job(id, write_jobs) {
+            if let Some(mut job) = fs::remove_job(id, write_jobs) {
                 job.remove_download_file();
                 if let Some(tx) = tx_log {
                     if let Err(e) = tx.send(serialize_transfer_job(&job, false, true, "")) {
@@ -944,16 +935,26 @@ async fn handle_fs(
             }
         }
         ipc::FS::WriteDone { id, file_num } => {
-            if let Some(job) = fs::remove_job(id, write_jobs) {
-                job.modify_time();
-                send_raw(fs::new_done(id, file_num), tx);
-                tx_log.map(|tx| tx.send(serialize_transfer_job(&job, true, false, "")));
+            if let Some(mut job) = fs::remove_job(id, write_jobs) {
+                let error = job.finish_write().await.err().map(|err| err.to_string());
+                let response = match error.as_deref() {
+                    Some(error) => fs::new_error(id, error, file_num),
+                    None => fs::new_done(id, file_num),
+                };
+                send_raw(response, tx);
+                if let Some(tx) = tx_log {
+                    let _ = tx.send(serialize_transfer_job(
+                        &job,
+                        error.is_none(),
+                        false,
+                        error.as_deref().unwrap_or_default(),
+                    ));
+                }
             }
         }
         ipc::FS::WriteError { id, file_num, err } => {
             if let Some(job) = fs::remove_job(id, write_jobs) {
-                tx_log.map(|tx| tx.send(serialize_transfer_job(&job, false, false, &err)));
-                send_raw(fs::new_error(job.id(), err, file_num), tx);
+                report_write_failure(job, file_num, err, tx, tx_log);
             }
         }
         ipc::FS::WriteBlock {
@@ -963,7 +964,7 @@ async fn handle_fs(
             compressed,
         } => {
             if let Some(job) = fs::get_job(id, write_jobs) {
-                if let Err(err) = job
+                match job
                     .write(FileTransferBlock {
                         id,
                         file_num,
@@ -973,7 +974,13 @@ async fn handle_fs(
                     })
                     .await
                 {
-                    send_raw(fs::new_error(id, err, file_num), &tx);
+                    Ok(true) => send_raw(fs::new_file_committed(id, file_num), tx),
+                    Ok(false) => {}
+                    Err(err) => {
+                        if let Some(job) = fs::remove_job(id, write_jobs) {
+                            report_write_failure(job, file_num, err.to_string(), tx, tx_log);
+                        }
+                    }
                 }
             }
         }
@@ -984,6 +991,7 @@ async fn handle_fs(
             last_modified,
             is_upload,
             is_resume,
+            supports_large_resume_offset,
         } => {
             if let Some(job) = fs::get_job(id, write_jobs) {
                 let mut req = FileTransferSendConfirmRequest {
@@ -997,6 +1005,7 @@ async fn handle_fs(
                     file_num,
                     last_modified,
                     file_size,
+                    supports_large_resume_offset,
                     ..Default::default()
                 };
                 if let Some(file) = job.files().get(file_num as usize) {
@@ -1038,8 +1047,16 @@ async fn handle_fs(
         }
         ipc::FS::SendConfirm(bytes) => {
             if let Ok(r) = FileTransferSendConfirmRequest::parse_from_bytes(&bytes) {
-                if let Some(job) = fs::get_job(r.id, write_jobs) {
-                    job.confirm(&r).await;
+                let Some(job) = fs::get_job(r.id, write_jobs) else {
+                    return;
+                };
+                if !job.confirm(&r).await {
+                    let Some(error) = job.transfer_error().map(str::to_owned) else {
+                        return;
+                    };
+                    if let Some(job) = fs::remove_job(r.id, write_jobs) {
+                        report_write_failure(job, r.file_num, error, tx, tx_log);
+                    }
                 }
             }
         }
@@ -1084,6 +1101,7 @@ async fn handle_fs(
             file_num: _,
             skip,
             offset_blk,
+            resume_offset_bytes,
             conn_id: _,
         } => {
             if let Some(job) = fs::get_job(id, read_jobs) {
@@ -1097,6 +1115,7 @@ async fn handle_fs(
                             offset_blk,
                         ))
                     },
+                    resume_offset_bytes,
                     ..Default::default()
                 };
                 job.confirm(&req).await;
@@ -1116,6 +1135,20 @@ async fn handle_fs(
         }
         _ => {}
     }
+}
+
+#[cfg(not(target_os = "ios"))]
+fn report_write_failure(
+    job: fs::TransferJob,
+    file_num: i32,
+    error: String,
+    tx: &UnboundedSender<Data>,
+    tx_log: Option<&UnboundedSender<String>>,
+) {
+    if let Some(tx) = tx_log {
+        let _ = tx.send(serialize_transfer_job(&job, false, false, &error));
+    }
+    send_raw(fs::new_error(job.id(), error, file_num), tx);
 }
 
 /// Start a read job in CM for file transfer from server to client (Windows only).
@@ -1617,6 +1650,296 @@ mod tests {
     use base::message_proto::{FileDirectory, Message};
     use hbb_common::tokio::{runtime::Runtime, sync::mpsc::unbounded_channel};
     use std::fs;
+
+    #[tokio::test]
+    async fn upload_completion_validates_file_sizes_from_ipc() {
+        use base::message_proto::file_response;
+
+        let directory = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&directory).unwrap();
+        let cleanup = directory.clone();
+        let _cleanup = crate::common::SimpleCallOnReturn {
+            b: true,
+            f: Box::new(move || {
+                let _ = fs::remove_dir_all(&cleanup);
+            }),
+        };
+        for (id, file_size, fails) in [(1, Some(10), true), (2, Some(4), false), (3, None, false)] {
+            let name = format!("file-{id}.txt");
+            let destination = directory.join(&name);
+            fs::write(&destination, b"original").unwrap();
+            let mut request = serde_json::json!({
+                "t": "NewWrite",
+                "c": {
+                    "path": directory.to_str().unwrap(),
+                    "id": id,
+                    "file_num": 0,
+                    "files": [[name, 0]],
+                    "overwrite_detection": false,
+                    "total_size": file_size.unwrap_or(4),
+                    "conn_id": 2,
+                }
+            });
+            if let Some(size) = file_size {
+                request["c"]["file_sizes"] = serde_json::json!([size]);
+            }
+            let mut write_jobs = Vec::new();
+            let mut read_jobs = Vec::new();
+            let (tx, mut rx) = unbounded_channel();
+            for message in [
+                serde_json::from_value(request).unwrap(),
+                ipc::FS::WriteBlock {
+                    id,
+                    file_num: 0,
+                    data: b"part".to_vec().into(),
+                    compressed: false,
+                },
+                ipc::FS::WriteBlock {
+                    id,
+                    file_num: 0,
+                    data: Default::default(),
+                    compressed: false,
+                },
+            ] {
+                super::handle_fs(message, &mut write_jobs, &mut read_jobs, &tx, None, 2).await;
+            }
+            let Data::RawMessage(bytes) = rx.try_recv().unwrap() else {
+                panic!("expected a transfer response");
+            };
+            let mut response = Message::parse_from_bytes(&bytes).unwrap();
+            match response.take_file_response().union {
+                Some(file_response::Union::Error(error)) if fails => {
+                    assert!(error.error.contains("expected 10 bytes, received 4"));
+                    assert_eq!(fs::read(&destination).unwrap(), b"original");
+                    assert_eq!(
+                        fs::read(directory.join(format!("{name}.download"))).unwrap(),
+                        b"part"
+                    );
+                }
+                Some(file_response::Union::FileCommitted(committed)) if !fails => {
+                    assert_eq!((committed.id, committed.file_num), (id, 0));
+                    assert_eq!(fs::read(&destination).unwrap(), b"part");
+                }
+                response => panic!("unexpected transfer response {response:?}"),
+            }
+            super::handle_fs(
+                ipc::FS::WriteDone { id, file_num: 1 },
+                &mut write_jobs,
+                &mut read_jobs,
+                &tx,
+                None,
+                2,
+            )
+            .await;
+            if fails {
+                assert!(rx.try_recv().is_err());
+            } else {
+                let Data::RawMessage(bytes) = rx.try_recv().unwrap() else {
+                    panic!("expected final transfer result");
+                };
+                let response = Message::parse_from_bytes(&bytes).unwrap();
+                assert_eq!(response.file_response().done().file_num, 1);
+            }
+            assert!(write_jobs.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_upload_resume_releases_the_destination_for_retry() {
+        let directory = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&directory).unwrap();
+        let cleanup = directory.clone();
+        let _cleanup = crate::common::SimpleCallOnReturn {
+            b: true,
+            f: Box::new(move || {
+                let _ = fs::remove_dir_all(&cleanup);
+            }),
+        };
+        let destination = directory.join("resume.txt");
+        let staging = directory.join("resume.txt.download");
+        fs::write(&destination, b"original").unwrap();
+        fs::write(&staging, b"abcd").unwrap();
+        fs::write(
+            directory.join("resume.txt.digest"),
+            b"{\"size\":6,\"modified\":1}",
+        )
+        .unwrap();
+
+        let start_upload = |id| ipc::FS::NewWrite {
+            path: directory.to_string_lossy().into_owned(),
+            id,
+            file_num: 0,
+            files: vec![("resume.txt".to_owned(), 1)],
+            file_sizes: Some(vec![6]),
+            overwrite_detection: true,
+            total_size: 6,
+            conn_id: 2,
+        };
+        let check_digest = |id| ipc::FS::CheckDigest {
+            id,
+            file_num: 0,
+            file_size: 6,
+            last_modified: 1,
+            is_upload: true,
+            is_resume: true,
+            supports_large_resume_offset: false,
+        };
+        let confirm_offset = |id, offset| {
+            let mut confirm = FileTransferSendConfirmRequest {
+                id,
+                ..Default::default()
+            };
+            confirm.set_offset_blk(offset);
+            ipc::FS::SendConfirm(confirm.write_to_bytes().unwrap())
+        };
+        let mut writes = Vec::new();
+        let mut reads = Vec::new();
+        let (tx, mut rx) = unbounded_channel();
+        let (log_tx, mut logs) = unbounded_channel();
+        for message in [start_upload(1), check_digest(1)] {
+            handle_fs(message, &mut writes, &mut reads, &tx, Some(&log_tx), 2).await;
+        }
+        let read_offset = |rx: &mut mpsc::UnboundedReceiver<Data>| {
+            let Data::RawMessage(bytes) = rx.try_recv().unwrap() else {
+                panic!("expected a transfer digest");
+            };
+            let response = Message::parse_from_bytes(&bytes).unwrap();
+            assert!(response.file_response().has_digest());
+            response.file_response().digest().transferred_size
+        };
+        assert_eq!(read_offset(&mut rx), 4);
+        fs::write(&staging, b"ab").unwrap();
+        handle_fs(
+            confirm_offset(1, 4),
+            &mut writes,
+            &mut reads,
+            &tx,
+            Some(&log_tx),
+            2,
+        )
+        .await;
+        let Data::RawMessage(bytes) = rx.try_recv().unwrap() else {
+            panic!("expected a transfer response");
+        };
+        let error = Message::parse_from_bytes(&bytes)
+            .unwrap()
+            .take_file_response()
+            .take_error();
+        assert_eq!(error.id, 1);
+        assert!(error.error.contains("offset 4"));
+        assert!(writes.is_empty());
+        let log: serde_json::Value = serde_json::from_str(&logs.try_recv().unwrap()).unwrap();
+        assert_eq!(log["done"], false);
+        assert_eq!(fs::read(&destination).unwrap(), b"original");
+        assert_eq!(fs::read(&staging).unwrap(), b"ab");
+        handle_fs(
+            ipc::FS::WriteDone { id: 1, file_num: 0 },
+            &mut writes,
+            &mut reads,
+            &tx,
+            Some(&log_tx),
+            2,
+        )
+        .await;
+        assert!(rx.try_recv().is_err());
+
+        for message in [start_upload(2), check_digest(2)] {
+            handle_fs(message, &mut writes, &mut reads, &tx, Some(&log_tx), 2).await;
+        }
+        assert_eq!(read_offset(&mut rx), 2);
+        for message in [
+            confirm_offset(2, 2),
+            ipc::FS::WriteBlock {
+                id: 2,
+                file_num: 0,
+                data: b"cdef".to_vec().into(),
+                compressed: false,
+            },
+            ipc::FS::WriteDone { id: 2, file_num: 0 },
+        ] {
+            handle_fs(message, &mut writes, &mut reads, &tx, Some(&log_tx), 2).await;
+        }
+        let Data::RawMessage(bytes) = rx.try_recv().unwrap() else {
+            panic!("expected a transfer response");
+        };
+        assert_eq!(
+            Message::parse_from_bytes(&bytes)
+                .unwrap()
+                .file_response()
+                .done()
+                .id,
+            2
+        );
+        assert!(writes.is_empty());
+        assert_eq!(fs::read(destination).unwrap(), b"abcdef");
+    }
+
+    #[tokio::test]
+    async fn failed_destination_replacement_sends_transfer_error() {
+        use base::message_proto::{file_response, FileEntry, FileTransferBlock};
+
+        let directory = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&directory).unwrap();
+        let cleanup = directory.clone();
+        let _cleanup = crate::common::SimpleCallOnReturn {
+            b: true,
+            f: Box::new(move || {
+                let _ = fs::remove_dir_all(&cleanup);
+            }),
+        };
+        let destination = directory.join("file.txt");
+        fs::create_dir(&destination).unwrap();
+
+        let mut job = base::fs::TransferJob::new_write(
+            1,
+            base::fs::JobType::Generic,
+            String::new(),
+            base::fs::DataSource::FilePath(directory.clone()),
+            0,
+            false,
+            false,
+            true,
+        )
+        .with_files(vec![FileEntry {
+            name: "file.txt".into(),
+            size: b"received bytes".len() as u64,
+            ..Default::default()
+        }])
+        .unwrap();
+        job.write(FileTransferBlock {
+            id: 1,
+            data: b"received bytes".to_vec().into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let (tx, mut rx) = unbounded_channel();
+        let (log_tx, mut logs) = unbounded_channel();
+        super::handle_fs(
+            ipc::FS::WriteDone { id: 1, file_num: 0 },
+            &mut vec![job],
+            &mut Vec::new(),
+            &tx,
+            Some(&log_tx),
+            2,
+        )
+        .await;
+        let Data::RawMessage(bytes) = rx.try_recv().unwrap() else {
+            panic!("expected a transfer response");
+        };
+        let mut message = Message::parse_from_bytes(&bytes).unwrap();
+        let Some(file_response::Union::Error(error)) = message.take_file_response().union else {
+            panic!("expected an error when replacing the destination directory");
+        };
+        assert_eq!(error.id, 1);
+        assert!(error.error.contains("file.txt"));
+        let entry: serde_json::Value = serde_json::from_str(&logs.try_recv().unwrap()).unwrap();
+        assert_eq!(entry["done"], false);
+        assert!(destination.is_dir());
+        assert_eq!(fs::read(directory.join("file.txt.download")).unwrap(), b"received bytes");
+        assert!(directory.join("file.txt.digest").is_file());
+    }
 
     #[test]
     #[cfg(not(any(target_os = "ios")))]

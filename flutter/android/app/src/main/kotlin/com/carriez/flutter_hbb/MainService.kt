@@ -49,6 +49,9 @@ import kotlin.math.min
 const val DEFAULT_NOTIFY_TITLE = "SubnetDesk"
 const val DEFAULT_NOTIFY_TEXT = "Service is running"
 const val DEFAULT_NOTIFY_ID = 1
+private const val SCREEN_SHARING_ENDED_NOTIFY_TAG = "screen-sharing-ended"
+private const val VOICE_CALL_REQUEST_NOTIFY_TAG = "voice-call-request"
+internal const val ACT_STOP_SCREEN_SHARING = "com.zibochen.subnetdesk.STOP_SCREEN_SHARING"
 const val NOTIFY_ID_OFFSET = 100
 
 const val MIME_TYPE = MediaFormat.MIMETYPE_VIDEO_VP9
@@ -121,22 +124,40 @@ class MainService : Service() {
                     val peerId = jsonObject["peer_id"] as String
                     val authorized = jsonObject["authorized"] as Boolean
                     val isFileTransfer = jsonObject["is_file_transfer"] as Boolean
-                    val type = if (isFileTransfer) {
-                        translate("Transfer file")
-                    } else {
-                        translate("Share screen")
-                    }
-                    if (authorized) {
-                        if (!isFileTransfer && !isStart) {
-                            startCapture()
+                    val isViewCamera = jsonObject.optBoolean("is_view_camera")
+                    val isTerminal = jsonObject.optBoolean("is_terminal")
+                    val isPortForward = jsonObject.optString("port_forward").isNotEmpty()
+                    val sharesScreen = !(isFileTransfer || isViewCamera || isTerminal || isPortForward)
+                    val type = translate(when {
+                        isFileTransfer -> "Transfer file"
+                        isViewCamera -> "View camera"
+                        isTerminal -> "Terminal"
+                        isPortForward -> "TCP tunneling"
+                        else -> "Share screen"
+                    })
+                    synchronized(screenSharingPeers) {
+                        if (stoppingSharing) return
+                        connectionNotificationIds.add(id)
+                        if (authorized) {
+                            if (sharesScreen) {
+                                if (!isStart && !startCapture()) {
+                                    cancelNotification(id)
+                                    FFI.closeConnection(id)
+                                    return
+                                }
+                                screenSharingPeers[id] = "$username - $peerId"
+                            }
+                            onClientAuthorizedNotification(id, type, username, peerId, sharesScreen)
+                        } else {
+                            loginRequestNotification(id, type, username, peerId)
                         }
-                        onClientAuthorizedNotification(id, type, username, peerId)
-                    } else {
-                        loginRequestNotification(id, type, username, peerId)
                     }
                 } catch (e: JSONException) {
                     e.printStackTrace()
                 }
+            }
+            "remove_connection" -> {
+                arg1.toIntOrNull()?.let(::onClientDisconnected)
             }
             "update_voice_call_state" -> {
                 try {
@@ -146,19 +167,16 @@ class MainService : Service() {
                     val peerId = jsonObject["peer_id"] as String
                     val inVoiceCall = jsonObject["in_voice_call"] as Boolean
                     val incomingVoiceCall = jsonObject["incoming_voice_call"] as Boolean
-                    if (!inVoiceCall) {
-                        if (incomingVoiceCall) {
-                            voiceCallRequestNotification(id, "Voice Call Request", username, peerId)
+                    synchronized(screenSharingPeers) {
+                        if (stoppingSharing) return
+                        if (inVoiceCall || !incomingVoiceCall) {
+                            cancelVoiceCallNotification(id)
                         } else {
-                            if (!audioRecordHandle.switchOutVoiceCall(mediaProjection)) {
-                                Log.e(logTag, "switchOutVoiceCall fail")
-                                MainActivity.flutterMethodChannel?.invokeMethod("msgbox", mapOf(
-                                    "type" to "custom-nook-nocancel-hasclose-error",
-                                    "title" to "Voice call",
-                                    "text" to "Failed to switch out voice call."))
-                            }
+                            connectionNotificationIds.add(id)
+                            voiceCallRequestNotification(id, "Voice Call Request", username, peerId)
                         }
-                    } else {
+                    }
+                    if (inVoiceCall) {
                         if (!audioRecordHandle.switchToVoiceCall(mediaProjection)) {
                             Log.e(logTag, "switchToVoiceCall fail")
                             MainActivity.flutterMethodChannel?.invokeMethod("msgbox", mapOf(
@@ -166,14 +184,16 @@ class MainService : Service() {
                                 "title" to "Voice call",
                                 "text" to "Failed to switch to voice call."))
                         }
+                    } else if (!incomingVoiceCall && !audioRecordHandle.switchOutVoiceCall(mediaProjection)) {
+                        Log.e(logTag, "switchOutVoiceCall fail")
+                        MainActivity.flutterMethodChannel?.invokeMethod("msgbox", mapOf(
+                            "type" to "custom-nook-nocancel-hasclose-error",
+                            "title" to "Voice call",
+                            "text" to "Failed to switch out voice call."))
                     }
                 } catch (e: JSONException) {
                     e.printStackTrace()
                 }
-            }
-            "stop_capture" -> {
-                Log.d(logTag, "from rust:stop_capture")
-                stopCapture()
             }
             "half_scale" -> {
                 val halfScale = arg1.toBoolean()
@@ -196,7 +216,7 @@ class MainService : Service() {
 
     companion object {
         private var _isReady = false // media permission ready status
-        private var _isStart = false // screen capture start status
+        @Volatile private var _isStart = false // screen capture start status
         private var _isAudioStart = false // audio capture start status
         val isReady: Boolean
             get() = _isReady
@@ -227,19 +247,22 @@ class MainService : Service() {
     // notification
     private lateinit var notificationManager: NotificationManager
     private lateinit var notificationChannel: String
-    private lateinit var notificationBuilder: NotificationCompat.Builder
+    private val screenSharingPeers = mutableMapOf<Int, String>()
+    private val connectionNotificationIds = mutableSetOf<Int>()
+    private var stoppingSharing = false
 
     override fun onCreate() {
         super.onCreate()
         Log.d(logTag,"MainService onCreate, sdk int:${Build.VERSION.SDK_INT} reuseVirtualDisplay:$reuseVirtualDisplay")
-        FFI.init(this)
         HandlerThread("Service", Process.THREAD_PRIORITY_BACKGROUND).apply {
             start()
             serviceLooper = looper
             serviceHandler = Handler(looper)
         }
-        updateScreenInfo(resources.configuration.orientation)
         initNotification()
+        // Native callbacks can reach this service as soon as it is registered.
+        FFI.init(this)
+        updateScreenInfo(resources.configuration.orientation)
 
         // keep the config dir same with flutter
         val prefs = applicationContext.getSharedPreferences(KEY_SHARED_PREFERENCES, FlutterActivity.MODE_PRIVATE)
@@ -248,7 +271,7 @@ class MainService : Service() {
     }
 
     override fun onDestroy() {
-        releaseMediaProjection()
+        stopSharingSession()
         checkMediaPermission()
         stopService(Intent(this, FloatingWindowService::class.java))
         serviceLooper?.quitSafely()
@@ -327,6 +350,10 @@ class MainService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         Log.d("whichService", "this service: ${Thread.currentThread()}")
         super.onStartCommand(intent, flags, startId)
+        if (intent?.action == ACT_STOP_SCREEN_SHARING) {
+            stopSharingFromAndroid()
+            return START_NOT_STICKY
+        }
         if (intent?.action == ACT_INIT_MEDIA_PROJECTION_AND_SERVICE) {
             Log.d(logTag, "service starting: ${startId}:${Thread.currentThread()}")
             val mediaProjectionManager =
@@ -348,8 +375,7 @@ class MainService : Service() {
                     override fun onStop() {
                         if (mediaProjection !== projection) return
                         Log.d(logTag, "Media projection stopped by the system")
-                        destroy()
-                        MainActivity.flutterMethodChannel?.invokeMethod("stop_service", null)
+                        stopSharingFromAndroid()
                     }
                 }
                 mediaProjectionCallback = callback
@@ -366,7 +392,10 @@ class MainService : Service() {
                         return START_NOT_STICKY
                     }
                 }
-                _isReady = true
+                synchronized(screenSharingPeers) {
+                    stoppingSharing = false
+                    _isReady = true
+                }
                 checkMediaPermission()
                 if (intent.getBooleanExtra(EXT_INIT_FROM_BOOT, false)) {
                     FFI.startService()
@@ -433,6 +462,7 @@ class MainService : Service() {
         return audioRecordHandle.onVoiceCallClosed(mediaProjection)
     }
 
+    @Synchronized
     fun startCapture(): Boolean {
         if (isStart) {
             return true
@@ -509,11 +539,30 @@ class MainService : Service() {
 
     fun destroy() {
         Log.d(logTag, "destroy service")
-        releaseMediaProjection()
+        stopSharingSession()
         checkMediaPermission()
         stopForeground(true)
         stopService(Intent(this, FloatingWindowService::class.java))
         stopSelf()
+    }
+
+    private fun stopSharingFromAndroid() {
+        // The floating control and system projection can outlive the Flutter activity.
+        destroy()
+        MainActivity.flutterMethodChannel?.invokeMethod("stop_service", null)
+    }
+
+    private fun stopSharingSession() {
+        synchronized(screenSharingPeers) {
+            if (stoppingSharing) return
+            stoppingSharing = true
+            if (mediaProjection != null) {
+                FFI.stopService()
+            }
+            releaseMediaProjection()
+            // The service may stop before the network close events arrive.
+            connectionNotificationIds.toList().forEach(::onClientDisconnected)
+        }
     }
 
     private fun releaseMediaProjection() {
@@ -586,7 +635,7 @@ class MainService : Service() {
                     s, null, null
                 )
             }
-            true
+            virtualDisplay != null
         } catch (e: SecurityException) {
             Log.w(logTag, "createOrSetVirtualDisplay: re-requesting confirmation", e)
             // This initiates a prompt dialog for the user to confirm screen projection.
@@ -656,11 +705,10 @@ class MainService : Service() {
         } else {
             ""
         }
-        notificationBuilder = NotificationCompat.Builder(this, notificationChannel)
     }
 
     @SuppressLint("UnspecifiedImmutableFlag")
-    private fun createForegroundNotification() {
+    private fun newNotificationBuilder(): NotificationCompat.Builder {
         val intent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
             action = Intent.ACTION_MAIN
@@ -672,18 +720,24 @@ class MainService : Service() {
         } else {
             PendingIntent.getActivity(this, 0, intent, FLAG_UPDATE_CURRENT)
         }
-        val notification = notificationBuilder
-            .setOngoing(true)
+        // Notification builders are mutable. Allocate one per event so peer
+        // notifications have their own timestamp and can be built independently.
+        return NotificationCompat.Builder(this, notificationChannel)
             .setSmallIcon(R.mipmap.ic_stat_logo)
             .setDefaults(Notification.DEFAULT_ALL)
             .setAutoCancel(true)
-            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
-            .setContentTitle(DEFAULT_NOTIFY_TITLE)
-            .setContentText(translate(DEFAULT_NOTIFY_TEXT))
             .setOnlyAlertOnce(true)
             .setContentIntent(pendingIntent)
             .setColor(ContextCompat.getColor(this, R.color.primary))
             .setWhen(System.currentTimeMillis())
+    }
+
+    private fun createForegroundNotification() {
+        val notification = newNotificationBuilder()
+            .setOngoing(true)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setContentTitle(DEFAULT_NOTIFY_TITLE)
+            .setContentText(translate(DEFAULT_NOTIFY_TEXT))
             .build()
         startForeground(DEFAULT_NOTIFY_ID, notification)
     }
@@ -694,7 +748,7 @@ class MainService : Service() {
         username: String,
         peerId: String
     ) {
-        val notification = notificationBuilder
+        val notification = newNotificationBuilder()
             .setOngoing(false)
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setContentTitle(translate("Do you accept?"))
@@ -710,16 +764,36 @@ class MainService : Service() {
         clientID: Int,
         type: String,
         username: String,
-        peerId: String
+        peerId: String,
+        sharesScreen: Boolean
     ) {
         cancelNotification(clientID)
-        val notification = notificationBuilder
-            .setOngoing(false)
+        val notification = newNotificationBuilder()
+            .setOngoing(sharesScreen)
+            .setAutoCancel(!sharesScreen)
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setContentTitle("$type ${translate("Established")}")
             .setContentText("$username - $peerId")
             .build()
         notificationManager.notify(getClientNotifyID(clientID), notification)
+    }
+
+    private fun onClientDisconnected(clientID: Int) {
+        synchronized(screenSharingPeers) {
+            connectionNotificationIds.remove(clientID)
+            cancelNotification(clientID)
+            cancelVoiceCallNotification(clientID)
+            val peer = screenSharingPeers.remove(clientID) ?: return
+            if (screenSharingPeers.isEmpty() && isStart) stopCapture()
+            val notification = NotificationCompat.Builder(this, notificationChannel)
+                .setSmallIcon(R.mipmap.ic_stat_logo)
+                .setContentTitle("${translate("Share screen")} · ${translate("Disconnected")}")
+                .setContentText(peer)
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .build()
+            notificationManager.notify(SCREEN_SHARING_ENDED_NOTIFY_TAG, clientID, notification)
+        }
     }
 
     private fun voiceCallRequestNotification(
@@ -728,20 +802,24 @@ class MainService : Service() {
         username: String,
         peerId: String
     ) {
-        val notification = notificationBuilder
+        val notification = newNotificationBuilder()
             .setOngoing(false)
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setContentTitle(translate("Do you accept?"))
             .setContentText("$type:$username-$peerId")
             .build()
-        notificationManager.notify(getClientNotifyID(clientID), notification)
+        notificationManager.notify(VOICE_CALL_REQUEST_NOTIFY_TAG, clientID, notification)
+    }
+
+    private fun cancelVoiceCallNotification(clientID: Int) {
+        notificationManager.cancel(VOICE_CALL_REQUEST_NOTIFY_TAG, clientID)
     }
 
     private fun getClientNotifyID(clientID: Int): Int {
         return clientID + NOTIFY_ID_OFFSET
     }
 
-    fun cancelNotification(clientID: Int) {
+    private fun cancelNotification(clientID: Int) {
         notificationManager.cancel(getClientNotifyID(clientID))
     }
 
@@ -758,15 +836,4 @@ class MainService : Service() {
         }
     }
 
-    private fun setTextNotification(_title: String?, _text: String?) {
-        val title = _title ?: DEFAULT_NOTIFY_TITLE
-        val text = _text ?: translate(DEFAULT_NOTIFY_TEXT)
-        val notification = notificationBuilder
-            .clearActions()
-            .setStyle(null)
-            .setContentTitle(title)
-            .setContentText(text)
-            .build()
-        notificationManager.notify(DEFAULT_NOTIFY_ID, notification)
-    }
 }

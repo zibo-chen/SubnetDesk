@@ -1,7 +1,35 @@
-//! Passive incoming-control checks. Prompts run only after a local user action.
+//! Passive incoming-control checks and user-session authorization.
 use hbb_common::ResultType;
 
+#[cfg(target_os = "linux")]
+pub(crate) fn maintain_wayland_authorization() {
+    use hbb_common::config::{option2bool, Config};
+    use scrap::wayland::pipewire;
+    use std::time::Duration;
+
+    if !crate::platform::linux::current_is_wayland() {
+        return;
+    }
+    let hosting_enabled = || {
+        Config::lan_credentials_configured()
+            && !option2bool("stop-service", &Config::get_option("stop-service"))
+    };
+    let mut recovery = pipewire::ControlSessionRecovery::default();
+    while !crate::desktop_runtime::is_stopping() {
+        if hosting_enabled() {
+            if let Err(err) = recovery.poll() {
+                hbb_common::log::warn!("Could not restore the Wayland portal session: {err}");
+            }
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
 pub(crate) fn ready() -> bool {
+    #[cfg(all(target_os = "linux", feature = "drm"))]
+    if crate::is_wayland_greeter() {
+        return crate::server::drm_capturer::is_available_cached();
+    }
     #[cfg(target_os = "macos")]
     return crate::platform::macos::is_can_screen_recording(false)
         && crate::platform::macos::is_process_trusted(false);
@@ -25,7 +53,7 @@ pub(crate) fn ready() -> bool {
         // The portal request holds this mutex while waiting for the user.
         // Passive polling must not block the listener or the settings screen.
         return match scrap::wayland::pipewire::RDP_SESSION_INFO.try_lock() {
-            Ok(session) => session.as_ref().is_some_and(|info| !info.streams.is_empty()),
+            Ok(session) => session.as_ref().is_some_and(|info| info.can_control()),
             Err(std::sync::TryLockError::WouldBlock) => false,
             Err(std::sync::TryLockError::Poisoned(err)) => {
                 hbb_common::log::error!("Cannot check Wayland authorization: {err}");
@@ -56,10 +84,7 @@ pub(crate) fn request() -> ResultType<()> {
     if crate::platform::linux::current_is_wayland() {
         // The existing portal path requests screen selection and input consent.
         // Keep its live session; a stored restore token alone is not permission.
-        let displays = scrap::Display::all()?;
-        if displays.is_empty() || !ready() {
-            hbb_common::bail!("Screen sharing and input control were not authorized");
-        }
+        scrap::wayland::pipewire::request_control_session()?;
     }
     Ok(())
 }

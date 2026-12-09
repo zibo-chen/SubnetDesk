@@ -184,6 +184,7 @@ pub mod client {
 
 pub mod service {
     use super::*;
+    use crate::platform::linux::{watch_active_seat, watch_wayland_greeter, ActiveSeatWatch};
     use hbb_common::lazy_static;
     #[cfg(target_os = "linux")]
     use parity_tokio_ipc::Connection as RawIpcConnection;
@@ -193,6 +194,13 @@ pub mod service {
     #[cfg(target_os = "linux")]
     use std::os::unix::io::AsRawFd;
     use std::{collections::HashMap, sync::Mutex};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static GREETER_ONLY: AtomicBool = AtomicBool::new(false);
+
+    pub(crate) fn set_greeter_only(greeter_only: bool) {
+        GREETER_ONLY.store(greeter_only, Ordering::Release);
+    }
 
     lazy_static::lazy_static! {
     static ref KEY_MAP: HashMap<enigo::Key, evdev::Key> = HashMap::from(
@@ -399,7 +407,7 @@ pub mod service {
             if can_input_via_keysym(c, keysym) {
                 // Try Portal first — down+up on the same channel
                 if let Some((ref conn, ref session)) = portal_info {
-                    let portal = scrap::wayland::pipewire::get_portal(conn);
+                    let portal = scrap::wayland::pipewire::get_portal(conn.as_ref());
                     if portal
                         .notify_keyboard_keysym(session, HashMap::new(), keysym, 1)
                         .is_ok()
@@ -459,7 +467,7 @@ pub mod service {
                     .map(|info| (info.conn.clone(), info.session.clone()))
             };
             if let Some((ref conn, ref session)) = portal_info {
-                let portal = scrap::wayland::pipewire::get_portal(conn);
+                let portal = scrap::wayland::pipewire::get_portal(conn.as_ref());
                 if portal
                     .notify_keyboard_keysym(session, HashMap::new(), keysym, portal_state)
                     .is_ok()
@@ -778,7 +786,34 @@ pub mod service {
         }
     }
 
-    fn spawn_keyboard_handler(mut stream: Connection) {
+    struct InputConnection {
+        stream: Connection,
+        seat: Option<ActiveSeatWatch>,
+    }
+
+    impl InputConnection {
+        async fn next(&mut self) -> ResultType<Option<Data>> {
+            if let Some(seat) = &mut self.seat {
+                // Stop even an idle connection so its virtual device and held input are released.
+                // If a message and the seat change are both ready, discard the message.
+                tokio::select! {
+                    biased;
+                    _ = seat.changed() => Ok(None),
+                    data = self.stream.next() => {
+                        if seat.has_changed().unwrap_or(true) {
+                            Ok(None)
+                        } else {
+                            data
+                        }
+                    },
+                }
+            } else {
+                self.stream.next().await
+            }
+        }
+    }
+
+    fn spawn_keyboard_handler(mut conn: InputConnection) {
         log::debug!("spawn_keyboard_handler: new keyboard handler connection");
         tokio::spawn(async move {
             let mut keyboard = match create_uinput_keyboard() {
@@ -793,7 +828,7 @@ pub mod service {
             };
             loop {
                 tokio::select! {
-                    res = stream.next() => {
+                    res = conn.next() => {
                         match res {
                             Err(err) => {
                                 log::info!("UInput keyboard ipc connection closed: {}", err);
@@ -802,14 +837,14 @@ pub mod service {
                             Ok(Some(data)) => {
                                 match data {
                                     Data::Keyboard(data) => {
-                                        handle_keyboard(&mut stream, &mut keyboard, &data).await;
+                                        handle_keyboard(&mut conn.stream, &mut keyboard, &data).await;
                                     }
                                     _ => {
                                         log::warn!("Unexpected data type in keyboard handler");
                                     }
                                 }
                             }
-                            _ => {}
+                            Ok(None) => break,
                         }
                     }
                 }
@@ -817,7 +852,7 @@ pub mod service {
         });
     }
 
-    fn spawn_mouse_handler(mut stream: ipc::Connection) {
+    fn spawn_mouse_handler(mut conn: InputConnection) {
         let resolution = RESOLUTION.lock().unwrap();
         if resolution.0 .0 == resolution.0 .1 || resolution.1 .0 == resolution.1 .1 {
             return;
@@ -841,7 +876,7 @@ pub mod service {
             };
             loop {
                 tokio::select! {
-                    res = stream.next() => {
+                    res = conn.next() => {
                         match res {
                             Err(err) => {
                                 log::info!("UInput mouse ipc connection closed: {}", err);
@@ -876,7 +911,7 @@ pub mod service {
                                     }
                                 }
                             }
-                            _ => {}
+                            Ok(None) => break,
                         }
                     }
                 }
@@ -884,11 +919,11 @@ pub mod service {
         });
     }
 
-    fn spawn_controller_handler(mut stream: ipc::Connection) {
+    fn spawn_controller_handler(mut conn: InputConnection) {
         tokio::spawn(async move {
             loop {
                 tokio::select! {
-                    res = stream.next() => {
+                    res = conn.next() => {
                         match res {
                             Err(_err) => {
                                 // log::info!("UInput controller ipc connection closed: {}", err);
@@ -904,14 +939,14 @@ pub mod service {
                                             maxy,
                                         } => {
                                             *RESOLUTION.lock().unwrap() = ((minx, maxx), (miny, maxy));
-                                            allow_err!(stream.send(&Data::Empty).await);
+                                            allow_err!(conn.stream.send(&Data::Empty).await);
                                         }
                                     }
                                     _ => {
                                     }
                                 }
                             }
-                            _ => {}
+                            Ok(None) => break,
                         }
                     }
                 }
@@ -920,20 +955,24 @@ pub mod service {
     }
 
     #[cfg(target_os = "linux")]
-    fn authorize_uinput_peer(postfix: &str, stream: &RawIpcConnection) -> bool {
-        if !hbb_common::config::is_service_ipc_postfix(postfix) {
-            return true;
-        }
+    fn authorize_uinput_peer(postfix: &str, stream: RawIpcConnection) -> Option<InputConnection> {
         let peer_uid = ipc::peer_uid_from_fd(stream.as_raw_fd());
-        let active_uid = crate::platform::linux::get_active_userid_fresh()
-            .trim()
-            .parse::<u32>()
-            .ok();
+        let (seat, active_uid) = if GREETER_ONLY.load(Ordering::Acquire) {
+            (
+                peer_uid.and_then(watch_wayland_greeter),
+                crate::platform::linux::get_active_userid_cached(),
+            )
+        } else {
+            (
+                peer_uid.and_then(watch_active_seat),
+                crate::platform::linux::get_active_userid_fresh().trim().parse().ok(),
+            )
+        };
         let authorized =
             peer_uid.is_some_and(|uid| ipc::is_allowed_service_peer_uid(uid, active_uid));
-        if !authorized {
+        if !authorized || (peer_uid != Some(0) && seat.is_none()) {
             crate::ipc::log_rejected_uinput_connection(postfix, peer_uid, active_uid);
-            return false;
+            return None;
         }
         if let Err(err) =
             ipc::ensure_peer_executable_matches_current_by_fd(stream.as_raw_fd(), postfix)
@@ -943,24 +982,26 @@ pub mod service {
                 postfix,
                 err
             );
-            return false;
+            return None;
         }
-        true
+        let seat = if peer_uid == Some(0) { None } else { seat };
+        Some(InputConnection {
+            stream: Connection::new(stream),
+            seat,
+        })
     }
 
     /// Start uinput service.
-    async fn start_service<F: FnOnce(ipc::Connection) + Copy>(postfix: &str, handler: F) {
+    async fn start_service<F: FnOnce(InputConnection) + Copy>(postfix: &str, handler: F) {
         match new_listener(postfix).await {
             Ok(mut incoming) => {
                 while let Some(result) = incoming.next().await {
                     match result {
                         Ok(stream) => {
-                            #[cfg(target_os = "linux")]
-                            if !authorize_uinput_peer(postfix, &stream) {
-                                continue;
+                            if let Some(conn) = authorize_uinput_peer(postfix, stream) {
+                                log::debug!("Got new connection of uinput ipc {}", postfix);
+                                handler(conn);
                             }
-                            log::debug!("Got new connection of uinput ipc {}", postfix);
-                            handler(Connection::new(stream));
                         }
                         Err(err) => {
                             log::error!("Couldn't get uinput mouse client: {:?}", err);
@@ -1003,6 +1044,54 @@ pub mod service {
     }
     pub fn stop_service_control() {
         log::info!("stop uinput control service");
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use parity_tokio_ipc::Endpoint;
+        use std::time::Duration;
+
+        #[tokio::test]
+        async fn seat_change_closes_idle_and_queued_input_connections() {
+            let name = std::env::temp_dir().join(format!("sd-input-{}", uuid::Uuid::new_v4()));
+            let name = name.to_str().unwrap();
+            let mut listener = Endpoint::new(name.to_owned()).incoming().unwrap();
+            let (active, seat) = tokio::sync::watch::channel(None);
+
+            let mut sender = ipc::ConnectionTmpl::new(Endpoint::connect(name).await.unwrap());
+            let mut conn = InputConnection {
+                stream: Connection::new(listener.next().await.unwrap().unwrap()),
+                seat: Some(seat),
+            };
+            sender.send(&Data::Empty).await.unwrap();
+            assert!(matches!(conn.next().await.unwrap(), Some(Data::Empty)));
+
+            let mut queued = InputConnection {
+                stream: {
+                    let mut sender =
+                        ipc::ConnectionTmpl::new(Endpoint::connect(name).await.unwrap());
+                    let stream = listener.next().await.unwrap().unwrap();
+                    sender.send(&Data::Empty).await.unwrap();
+                    Connection::new(stream)
+                },
+                seat: Some(active.subscribe()),
+            };
+            let idle = conn.next();
+            tokio::pin!(idle);
+            assert!(tokio::time::timeout(Duration::from_millis(20), &mut idle)
+                .await
+                .is_err());
+
+            // A handoff invalidates the watch revision even if the original session returns.
+            active.send_replace(None);
+            assert!(tokio::time::timeout(Duration::from_secs(1), &mut idle)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none());
+            assert!(queued.next().await.unwrap().is_none());
+        }
     }
 }
 

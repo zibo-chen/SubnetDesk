@@ -39,12 +39,11 @@ skip_cargo = False
 def get_deb_arch() -> str:
     custom_arch = os.environ.get("DEB_ARCH")
     if custom_arch is None:
-        return "amd64"
+        return subprocess.check_output(['dpkg', '--print-architecture']).decode().strip()
     return custom_arch
 
-def get_deb_extra_depends() -> str:
-    custom_arch = os.environ.get("DEB_ARCH")
-    if custom_arch == "armhf": # for arm32v7 libsciter-gtk.so
+def get_deb_extra_depends(architecture) -> str:
+    if architecture == "armhf": # for arm32v7 libsciter-gtk.so
         return ", libatomic1"
     return ""
 
@@ -356,10 +355,29 @@ def get_features(args):
     return features
 
 
+def assert_staged_deb_architecture(stage, architecture):
+    # The current Debian release targets both use little-endian ELF64.
+    machine = {'amd64': 62, 'arm64': 183}.get(architecture)
+    if machine is None:
+        return
+    bundle = stage / 'usr/share/subnetdesk'
+    binaries = [bundle / 'subnetdesk']
+    binaries += sorted((bundle / 'lib').glob('*.so*'))
+    binaries += sorted((stage / 'usr/lib/rustdesk').glob('libdrmtap.so.0.*'))
+    for binary in binaries:
+        with binary.open('rb') as f:
+            header = f.read(20)
+        if header[:6] != b'\x7fELF\x02\x01' or header[18:20] != machine.to_bytes(2, 'little'):
+            raise ValueError(f'{binary} is incompatible with Debian architecture {architecture}')
+
+
 def generate_control_file(version):
+    architecture = get_deb_arch()
+    assert_staged_deb_architecture(Path('tmpdeb'), architecture)
     control_file_path = "../res/DEBIAN/control"
     system2('/bin/rm -rf %s' % control_file_path)
 
+    # Flutter loads EGL and GLES at runtime, outside the linker's dependency list.
     content = """Package: subnetdesk
 Section: net
 Priority: optional
@@ -367,11 +385,11 @@ Version: %s
 Architecture: %s
 Maintainer: SubnetDesk contributors
 Homepage: https://github.com/zibo-chen/SubnetDesk
-Depends: libgtk-3-0t64 | libgtk-3-0, libxcb-randr0, libxdo3 | libxdo4, libxfixes3, libxcb-shape0, libxcb-xfixes0, libasound2t64 | libasound2, libsystemd0, curl, libva2, libva-drm2, libva-x11-2, libgstreamer-plugins-base1.0-0, libpam0g, gstreamer1.0-pipewire%s
+Depends: libgtk-3-0t64 | libgtk-3-0, libegl1, libgles2, libxcb-randr0, libxdo3 | libxdo4, libxfixes3, libxcb-shape0, libxcb-xfixes0, libasound2t64 | libasound2, libpulse0, libsystemd0, curl, libva2, libva-drm2, libva-x11-2, libgstreamer-plugins-base1.0-0, libpam0g, gstreamer1.0-pipewire%s
 Recommends: libayatana-appindicator3-1, xdotool
 Description: A remote control software.
 
-""" % (version, get_deb_arch(), get_deb_extra_depends())
+""" % (version, architecture, get_deb_extra_depends(architecture))
     file = open(control_file_path, "w")
     file.write(content)
     file.close()
@@ -627,7 +645,7 @@ def stage_libdrmtap_into_deb(so_path):
     # the in-process dlopen site (drmtap_dl.rs), so the deb does NOT drop /usr/lib/rustdesk into the
     # system-wide /etc/ld.so.conf.d search path, which would let this private library shadow a system
     # library for every binary on the host (Debian Policy 10.2 forbids that). No ld.so.conf.d drop-in
-    # and no ldconfig trigger are shipped, so the stock postinst is used unchanged.
+    # and no ldconfig trigger are shipped.
     assert_so_satisfies_the_runtime_abi_gate(so_path)
     so_basename = os.path.basename(so_path)
     system2('mkdir -p tmpdeb/usr/lib/rustdesk')
@@ -635,6 +653,10 @@ def stage_libdrmtap_into_deb(so_path):
     # contain a space, and an unquoted interpolation would split the argument and fail obscurely.
     system2(f'cp "{so_path}" tmpdeb/usr/lib/rustdesk/')
     system2(f'ln -sf "{so_basename}" tmpdeb/usr/lib/rustdesk/libdrmtap.so.0')
+    system2('install -Dm644 ../res/subnetdesk-wayland-drm.service '
+            'tmpdeb/lib/systemd/system/subnetdesk-wayland-drm.service')
+    system2('install -Dm644 ../res/subnetdesk-wayland-greeter@.service '
+            'tmpdeb/lib/systemd/system/subnetdesk-wayland-greeter@.service')
 
 
 def _max_glibc_minor(path):
@@ -686,7 +708,7 @@ def retarget_control_to_drm_variant():
             out.append('Conflicts: subnetdesk\nReplaces: subnetdesk\nProvides: subnetdesk\n')
         elif line.startswith('Depends:'):
             # 2.4.101 is where drmModeGetFB2 landed; below it libdrmtap loads and can never capture.
-            out.append(line.rstrip('\n') + ', libdrm2 (>= 2.4.101), libegl1, libgles2, '
+            out.append(line.rstrip('\n') + ', libdrm2 (>= 2.4.101), '
                        f'libc6 (>= {floor})\n')
         else:
             out.append(line)
@@ -694,7 +716,7 @@ def retarget_control_to_drm_variant():
     # Fail loudly rather than silently shipping a package that says `subnetdesk`: a stock control
     # file that stopped matching either anchor would otherwise produce a variant deb wearing the
     # stock name.
-    if f'Package: {DRM_PACKAGE_NAME}\n' not in body or 'libegl1' not in body:
+    if f'Package: {DRM_PACKAGE_NAME}\n' not in body or 'libdrm2 (>= 2.4.101)' not in body:
         raise Exception(f'could not retarget {path} to the drm variant; upstream control layout changed')
     with open(path, 'w') as f:
         f.write(body)
@@ -764,6 +786,11 @@ def build_flutter_deb(version, features):
 
 
 DRMTAP_DLOPEN_MARKER = b'/usr/lib/rustdesk/libdrmtap.so.0'
+DRM_SERVICE_COMMANDS = (
+    b'--wayland-drm-service',
+    b'--wayland-greeter-host',
+    b'--configure-wayland-greeter',
+)
 # Present only when `drm-wake` is compiled in: the runtime option constant is itself
 # #[cfg(feature = "drm-wake")] (src/ipc/drm.rs). The dlopen marker above cannot stand in for it -
 # `--features drm` alone produces a binary that carries the dlopen path and NO wake code, and that
@@ -804,6 +831,9 @@ def assert_staged_binary_is_drm():
             f'{DRMTAP_DLOPEN_MARKER.decode()} dlopen path in {binaries or "any staged binary"}); '
             'refusing to package it as the unattended-wayland variant, which conflicts with and '
             'replaces the stock package but could never capture')
+    for command in DRM_SERVICE_COMMANDS:
+        if not any(_carries_drmtap_marker(p, command) for p in binaries):
+            raise Exception(f'The staged DRM bundle does not implement {command.decode()}')
     # And the WAKE half. `--drm` enables `drm-wake` too (see get_features), and the deb is named and
     # documented as the variant that can reach a machine whose screen has gone dark. The dlopen
     # marker above does not distinguish them: `--features drm` alone carries it and has no wake code

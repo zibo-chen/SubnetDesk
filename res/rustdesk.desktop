@@ -9,7 +9,7 @@ Type=Application
 StartupNotify=true
 Categories=Network;RemoteAccess;GTK;
 Keywords=lan;vpn;linux;dart;rust;remote-control;rust-lang;rdp;remote-desktop;vnc;
-Actions=new-window;
+Actions=new-window;software-rendering;
 StartupWMClass=subnetdesk
 
 X-Desktop-File-Install-Version=0.23
@@ -17,3 +17,8 @@ X-Desktop-File-Install-Version=0.23
 [Desktop Action new-window]
 Name=Open a New Window
 Exec=subnetdesk %u
+
+[Desktop Action software-rendering]
+Name=Start with Software Rendering
+Name[zh_CN]=使用软件渲染启动
+Exec=subnetdesk --software-rendering

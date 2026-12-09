@@ -26,6 +26,7 @@ import 'package:url_launcher/url_launcher.dart';
 import 'package:window_manager/window_manager.dart';
 import 'package:window_size/window_size.dart' as window_size;
 import '../widgets/button.dart';
+import '../widgets/desktop_file_offer_dialog.dart';
 import '../widgets/local_host_view.dart';
 
 class DesktopHomePage extends StatefulWidget {
@@ -300,11 +301,29 @@ class _LanServerInfoPanelState extends State<LanServerInfoPanel> {
               onPressed: loading ? null : _openLanSettings,
             ),
         ],
-        additionalActions: offerRemoteActivation || offerPortableInstall || webAccessEnabled
+        additionalActions: offerRemoteActivation ||
+                offerPortableInstall ||
+                webAccessEnabled ||
+                (isDesktop && running)
             ? Wrap(
                 alignment: WrapAlignment.center,
                 spacing: 8,
                 children: [
+                  if (isDesktop && running)
+                    TextButton.icon(
+                      onPressed: () async {
+                        final sent = await showDialog<bool>(
+                          context: context,
+                          builder: (_) => const DesktopFileOfferDialog(),
+                        );
+                        if (sent == true && mounted) {
+                          showToast(t('已通知控制端选择保存位置',
+                              'The controller can now choose where to save'));
+                        }
+                      },
+                      icon: const Icon(Icons.upload_file_outlined, size: 16),
+                      label: Text(t('向控制端发送文件', 'Send files to the controller')),
+                    ),
                   if (offerRemoteActivation || offerPortableInstall)
                     _buildRemoteActions(
                       windowsPortable: windowsPortable,
@@ -1599,10 +1618,17 @@ Future<void> showLanSettingsDialog(
                         child: TextField(
                           controller: listenAddresses,
                           decoration: fieldDecoration(
-                            label: translate('Local Address'),
+                            label: subnetText(
+                              dialogContext,
+                              '被控端监听地址',
+                              'Host listen addresses',
+                            ),
                             icon: Icons.lan_outlined,
-                            help: translate(
-                              'Comma-separated IP addresses; blank listens on all interfaces',
+                            help: subnetText(
+                              dialogContext,
+                              '填写被控端网卡的 IP 地址，多个地址用逗号分隔。留空监听所有网卡。',
+                              'Enter IP addresses on the controlled device, separated by commas. '
+                              'Leave blank to listen on all interfaces.',
                             ),
                           ),
                         ),
@@ -1624,10 +1650,20 @@ Future<void> showLanSettingsDialog(
                     TextField(
                       controller: allowedNetworks,
                       decoration: fieldDecoration(
-                        label: translate('Network'),
+                        label: subnetText(
+                          dialogContext,
+                          '允许接入的来源网段',
+                          'Allowed source networks',
+                        ),
                         icon: Icons.route_outlined,
-                        help: translate(
-                          'Comma-separated CIDR ranges; blank uses safe LAN/VPN defaults',
+                        help: subnetText(
+                          dialogContext,
+                          '填写控制端来源 IP 所属的 CIDR，多个网段用逗号分隔。'
+                          '经代理时，以被控端看到的来源 IP 为准。'
+                          '留空使用默认 LAN/VPN 网段，填写后替换默认范围。',
+                          'Enter the CIDR ranges of controlling devices’ source IPs, separated by commas. '
+                          'For proxied connections, use the source IP seen by the controlled device. '
+                          'An empty list uses the default LAN/VPN ranges. A custom list replaces the defaults.',
                         ),
                       ),
                     ),
@@ -1853,29 +1889,6 @@ Future<void> showLanSettingsDialog(
                                   saving = true;
                                   error = '';
                                 });
-                                if (webCertificatePath.text.trim().isNotEmpty &&
-                                    webAllowedHosts.text.trim().isEmpty) {
-                                  setDialogState(() {
-                                    saving = false;
-                                    error =
-                                        'Web allowed host names are required with a custom certificate';
-                                  });
-                                  return;
-                                }
-                                await bind.mainSetOptions(
-                                  json: jsonEncode(<String, String>{
-                                    'web-listen-addresses': webListenAddresses
-                                        .text
-                                        .trim(),
-                                    'web-allowed-networks': webAllowedNetworks
-                                        .text
-                                        .trim(),
-                                    'web-allowed-hosts': webAllowedHosts.text
-                                        .trim(),
-                                    'web-permission-profile':
-                                        webPermissionProfile,
-                                  }),
-                                );
                                 var result = await bind.mainApplyLanSettings(
                                   username: username.text,
                                   password: password.text,
@@ -1887,6 +1900,12 @@ Future<void> showLanSettingsDialog(
                                   webListenPort: webListenPort.text,
                                   webCertificatePath: webCertificatePath.text,
                                   webPrivateKeyPath: webPrivateKeyPath.text,
+                                  webOptions: jsonEncode({
+                                    'listen_addresses': webListenAddresses.text,
+                                    'allowed_networks': webAllowedNetworks.text,
+                                    'allowed_hosts': webAllowedHosts.text,
+                                    'permission_profile': webPermissionProfile,
+                                  }),
                                 );
                                 if (result.isEmpty && webAccessEnabled) {
                                   var runtimeState = '';
@@ -2785,7 +2804,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       } else if (call.method == kWindowEventHide) {
         await rustDeskWinManager.unregisterActiveWindow(call.arguments['id']);
       } else if (call.method == kWindowConnect) {
-        await connectMainDesktop(
+        return connectMainDesktop(
           call.arguments['id'],
           isFileTransfer: call.arguments['isFileTransfer'],
           isViewCamera: call.arguments['isViewCamera'],
@@ -2793,6 +2812,11 @@ class _DesktopHomePageState extends State<DesktopHomePage>
           isTcpTunneling: call.arguments['isTcpTunneling'],
           isRDP: call.arguments['isRDP'],
           password: call.arguments['password'],
+          droppedFiles: (call.arguments['droppedFiles'] as List?)
+                  ?.whereType<String>()
+                  .toList() ??
+              const [],
+          offeredFiles: call.arguments['offeredFiles'] as String?,
         );
       } else if (call.method == kWindowBumpMouse) {
         return RdPlatformChannel.instance.bumpMouse(

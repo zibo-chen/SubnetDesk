@@ -434,6 +434,9 @@ pub(super) async fn ensure_inited() -> ResultType<()> {
         update_uinput_resolution().await;
         return Ok(());
     }
+    if crate::is_wayland_greeter() {
+        bail!("DRM capture is not ready for the Wayland greeter");
+    }
     check_init().await
 }
 
@@ -591,6 +594,9 @@ pub(super) async fn get_displays_and_primary() -> ResultType<(Vec<DisplayInfo>, 
         if let Some(snapshot) = snapshot {
             return Ok(snapshot);
         }
+    }
+    if crate::is_wayland_greeter() {
+        bail!("DRM capture is not ready for the Wayland greeter");
     }
     check_init().await?;
     // Keep one read guard so clear/reinitialization cannot split these across cache snapshots.

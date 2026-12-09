@@ -36,7 +36,7 @@ void main() {
           recent: const [offline],
           favorites: const [],
           onConnect: (_, __) {},
-          onFavorite: (_) {},
+          onFavorite: (_, __) {},
           onRefresh: () {},
           onSettings: () {},
         ),
@@ -71,7 +71,7 @@ void main() {
             recent: const [device],
             favorites: const [],
             onConnect: (_, __) {},
-            onFavorite: (_) {},
+            onFavorite: (_, __) {},
             onRefresh: () {},
             onSettings: () {},
           ),
@@ -126,7 +126,7 @@ void main() {
           recent: const [device],
           favorites: const [],
           onConnect: (_, __) {},
-          onFavorite: (_) {},
+          onFavorite: (_, __) {},
           onRefresh: () {},
           onSettings: () {},
         ),
@@ -162,7 +162,7 @@ void main() {
           recent: const [device],
           favorites: const [],
           onConnect: (_, __) {},
-          onFavorite: (_) {},
+          onFavorite: (_, __) {},
           onRefresh: () {},
           onSettings: () {},
         ),
@@ -257,7 +257,7 @@ void main() {
         recent: const [device],
         favorites: const [],
         onConnect: (_, __) {},
-        onFavorite: (_) {},
+        onFavorite: (_, __) {},
         onRefresh: () {},
         onSettings: () {},
       ),
@@ -320,7 +320,7 @@ void main() {
             expect(tool, LanTool.desktop);
             connected.add(peer.id);
           },
-          onFavorite: (_) {},
+          onFavorite: (_, __) {},
           onRefresh: () {},
           onSettings: () {},
         ),
@@ -395,7 +395,7 @@ void main() {
           recent: const [stale, history],
           favorites: const [stale, favorite],
           onConnect: (peer, _) => connected.add(peer.id),
-          onFavorite: (_) {},
+          onFavorite: (_, __) {},
           onRefresh: () {},
           onSettings: () {},
           onNavigationChanged: navigation.add,
@@ -464,7 +464,7 @@ void main() {
                   discoveryEnabled: true,
                 ),
                 onConnect: (_, __) {},
-                onFavorite: (_) {},
+                onFavorite: (_, __) {},
                 onRefresh: () {},
                 onSettings: () {},
               ),
@@ -560,7 +560,7 @@ void main() {
           recent: const [device],
           favorites: const [],
           onConnect: (peer, _) => connected = peer,
-          onFavorite: (_) {},
+          onFavorite: (_, __) {},
           onRefresh: () => refreshes++,
           onSettings: () {},
         ),
@@ -612,7 +612,7 @@ void main() {
                 recent: const [device],
                 favorites: const [],
                 onConnect: (_, __) {},
-                onFavorite: (_) {},
+                onFavorite: (_, __) {},
                 onRefresh: () {},
                 onSettings: () {},
               ),
@@ -682,7 +682,7 @@ void main() {
             recent: const [device],
             favorites: const [],
             onConnect: (_, __) {},
-            onFavorite: (_) {},
+            onFavorite: (_, __) {},
             onRefresh: () {},
             onSettings: () {},
           ),
@@ -720,18 +720,25 @@ void main() {
     addTearDown(tester.view.resetDevicePixelRatio);
     const other = WorkspaceDevice(id: 'other.local', name: 'Other device');
     final connections = <(String, LanTool)>[];
-    String? favorite;
+    final favoriteActions = <(String, bool)>[];
+    final favorites = ValueNotifier<List<WorkspaceDevice>>([]);
+    addTearDown(favorites.dispose);
     await tester.pumpWidget(
       MaterialApp(
         theme: SubnetPalette.apply(ThemeData()),
-        home: LanWorkspace(
-          nearby: const [device, other],
-          recent: const [device],
-          favorites: const [],
-          onConnect: (peer, tool) => connections.add((peer.id, tool)),
-          onFavorite: (peer) => favorite = peer.id,
-          onRefresh: () {},
-          onSettings: () {},
+        home: ValueListenableBuilder(
+          valueListenable: favorites,
+          builder: (context, devices, _) => LanWorkspace(
+            nearby: const [device, other],
+            recent: const [device],
+            favorites: devices,
+            onConnect: (peer, tool) => connections.add((peer.id, tool)),
+            onFavorite: (peer, favorite) => favoriteActions.add(
+              (peer.id, favorite),
+            ),
+            onRefresh: () {},
+            onSettings: () {},
+          ),
         ),
       ),
     );
@@ -760,9 +767,19 @@ void main() {
     }
     await tester.tap(find.byKey(const ValueKey('device-actions-other.local')));
     await tester.pumpAndSettle();
+    // A refresh can update the card while its original menu remains open.
+    favorites.value = const [other];
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Favorite device'));
     await tester.pumpAndSettle();
-    expect(favorite, other.id);
+    expect(favoriteActions, [(other.id, true)]);
+    await tester.tap(find.byKey(const ValueKey('device-actions-other.local')));
+    await tester.pumpAndSettle();
+    favorites.value = const [];
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Remove favorite'));
+    await tester.pumpAndSettle();
+    expect(favoriteActions, [(other.id, true), (other.id, false)]);
     expect(connections.length, 4);
     String? copiedAddress;
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
@@ -815,7 +832,7 @@ void main() {
                 recent: const [device],
                 favorites: const [],
                 onConnect: (_, __) {},
-                onFavorite: (_) {},
+                onFavorite: (_, __) {},
                 onRefresh: () {},
                 onSettings: () {},
               ),
@@ -864,7 +881,7 @@ void main() {
           recent: const [device],
           favorites: const [],
           onConnect: (_, tool) => selectedTool = tool,
-          onFavorite: (_) {},
+          onFavorite: (_, __) {},
           onRefresh: () {},
           onSettings: () {},
         ),
@@ -916,7 +933,7 @@ void main() {
                     expect(peer.id, device.id);
                     selectedTool = tool;
                   },
-                  onFavorite: (_) {},
+                  onFavorite: (_, __) {},
                   onRefresh: () {},
                   onSettings: () {},
                 ),
@@ -1040,7 +1057,7 @@ void main() {
             favorites: const [],
             onConnect: (_, __) =>
                 fail('incoming-only mode offered an outgoing connection'),
-            onFavorite: (_) {},
+            onFavorite: (_, __) {},
             onRefresh: () {},
             onSettings: () {},
           ),

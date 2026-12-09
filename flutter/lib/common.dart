@@ -2351,11 +2351,12 @@ Future<bool> restoreWindowPosition(
 
   var lpos = LastWindowPosition.loadFromString(pos);
   if (lpos == null) {
-    debugPrint("No window position saved, trying to center the window.");
     switch (type) {
       case WindowType.Main:
-        // Center the main window only if no position is saved (on first run).
-        if (isWindows || isLinux) {
+        // On Wayland the compositor places the window. The X11 centering
+        // path also needs a pointer to choose the display.
+        if (isWindows ||
+            (isLinux && await RdPlatformChannel.instance.canCenterWindow())) {
           await windowManager.center();
         }
         // For MacOS, the window is already centered by default.
@@ -2729,7 +2730,7 @@ List<String>? urlLinkToCmdArgs(Uri uri) {
   return null;
 }
 
-connectMainDesktop(
+Future<bool?> connectMainDesktop(
   String id, {
   required bool isFileTransfer,
   required bool isViewCamera,
@@ -2737,9 +2738,17 @@ connectMainDesktop(
   required bool isTcpTunneling,
   required bool isRDP,
   String? password,
+  List<String> droppedFiles = const [],
+  String? offeredFiles,
 }) async {
   if (isFileTransfer) {
-    await rustDeskWinManager.newFileTransfer(id, password: password);
+    final result = await rustDeskWinManager.newFileTransfer(
+      id,
+      password: password,
+      droppedFiles: droppedFiles,
+      offeredFiles: offeredFiles,
+    );
+    return offeredFiles == null ? null : result.result == true;
   } else if (isViewCamera) {
     await rustDeskWinManager.newViewCamera(id, password: password);
   } else if (isTcpTunneling || isRDP) {
@@ -2749,6 +2758,7 @@ connectMainDesktop(
   } else {
     await rustDeskWinManager.newRemoteDesktop(id, password: password);
   }
+  return null;
 }
 
 /// Connect to a peer with [id].
@@ -2756,7 +2766,8 @@ connectMainDesktop(
 /// If [isViewCamera], starts a session only for view camera.
 /// If [isTcpTunneling], starts a session only for tcp tunneling.
 /// If [isRDP], starts a session only for rdp.
-connect(
+/// If [offeredFiles] is supplied on desktop, returns whether they were queued.
+Future<bool?> connect(
   BuildContext context,
   String id, {
   bool isFileTransfer = false,
@@ -2766,8 +2777,10 @@ connect(
   bool isRDP = false,
   String? password,
   String? username,
+  List<String> droppedFiles = const [],
+  String? offeredFiles,
 }) async {
-  if (id == '') return;
+  if (id == '') return null;
   if (!isDesktop || desktopType == DesktopType.main) {
     try {
       if (Get.isRegistered<IDTextEditingController>()) {
@@ -2786,9 +2799,10 @@ connect(
     "more than one connect type",
   );
 
+  bool? offerAccepted;
   if (isDesktop) {
     if (desktopType == DesktopType.main) {
-      await connectMainDesktop(
+      offerAccepted = await connectMainDesktop(
         id,
         isFileTransfer: isFileTransfer,
         isViewCamera: isViewCamera,
@@ -2796,24 +2810,30 @@ connect(
         isTcpTunneling: isTcpTunneling,
         isRDP: isRDP,
         password: password,
+        droppedFiles: droppedFiles,
+        offeredFiles: offeredFiles,
       );
     } else {
-      await rustDeskWinManager.call(WindowType.Main, kWindowConnect, {
-        'id': id,
-        'isFileTransfer': isFileTransfer,
-        'isViewCamera': isViewCamera,
-        'isTerminal': isTerminal,
-        'isTcpTunneling': isTcpTunneling,
-        'isRDP': isRDP,
-        'password': password,
-      });
+      final result =
+          await rustDeskWinManager.call(WindowType.Main, kWindowConnect, {
+            'id': id,
+            'isFileTransfer': isFileTransfer,
+            'isViewCamera': isViewCamera,
+            'isTerminal': isTerminal,
+            'isTcpTunneling': isTcpTunneling,
+            'isRDP': isRDP,
+            'password': password,
+            if (droppedFiles.isNotEmpty) 'droppedFiles': droppedFiles,
+            if (offeredFiles != null) 'offeredFiles': offeredFiles,
+          });
+      if (offeredFiles != null) offerAccepted = result.result == true;
     }
   } else {
     if (isFileTransfer) {
       if (isAndroid) {
         if (!await AndroidPermissionManager.check(kManageExternalStorage)) {
           if (!await AndroidPermissionManager.request(kManageExternalStorage)) {
-            return;
+            return null;
           }
         }
       }
@@ -2894,10 +2914,13 @@ connect(
     stateGlobal.isInMainPage = false;
   }
 
-  FocusScopeNode currentFocus = FocusScope.of(context);
-  if (!currentFocus.hasPrimaryFocus) {
-    currentFocus.unfocus();
+  if (context.mounted) {
+    final currentFocus = FocusScope.of(context);
+    if (!currentFocus.hasPrimaryFocus) {
+      currentFocus.unfocus();
+    }
   }
+  return offerAccepted;
 }
 
 // Simple wrapper of built-in types for reference use.
@@ -3439,11 +3462,11 @@ openMonitorInTheSameTab(
   PeerInfo pi, {
   bool updateCursorPos = true,
   bool recordSelection = true,
+  bool restoreResolution = true,
 }) {
   if (recordSelection) {
     ffi.ffiModel.lastUserDisplay = i;
-    ffi.ffiModel.cancelPendingRestoreTimer();
-    ffi.ffiModel.pendingMonitorRestore = null;
+    ffi.ffiModel.cancelPendingMonitorRestore();
   }
   final displays = i == kAllDisplayValue
       ? List.generate(pi.displays.length, (index) => index)
@@ -3462,6 +3485,7 @@ openMonitorInTheSameTab(
     isDesktop: isDesktop,
     sessionId: ffi.sessionId,
     value: Int32List.fromList(displays),
+    restoreResolution: restoreResolution,
   );
   ffi.ffiModel.switchToNewDisplay(
     i,
@@ -4038,7 +4062,9 @@ String get appName {
 }
 
 String getConnectionText(bool secure, bool direct, String streamType) {
-  final connectionText = translate("Direct and encrypted connection");
+  final connectionText = translate(streamType == 'SOCKS5'
+      ? 'Relayed and encrypted connection'
+      : 'Direct and encrypted connection');
   if (streamType.isEmpty) {
     return connectionText;
   } else {

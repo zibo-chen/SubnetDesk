@@ -192,7 +192,9 @@ class RustDeskMultiWindowManager {
       if (windows.isEmpty) {
         final windowId = await newSessionWindow(
             type, remoteId, msg, windows, screenRect != null);
-        return MultiWindowCallResult(windowId, null);
+        // A new file transfer tab receives the initial offer in its window arguments.
+        return MultiWindowCallResult(
+            windowId, type == WindowType.FileTransfer ? true : null);
       } else {
         // Reusing an existing tabbed window: `call` only pushes the new tab
         // into that window's isolate over IPC, it never asks the window
@@ -242,6 +244,8 @@ class RustDeskMultiWindowManager {
     List<int> windows, {
     String? password,
     bool? isRDP,
+    List<String> droppedFiles = const [],
+    String? offeredFiles,
   }) async {
     var params = {
       "type": type.index,
@@ -251,16 +255,23 @@ class RustDeskMultiWindowManager {
     if (isRDP != null) {
       params['isRDP'] = isRDP;
     }
+    if (droppedFiles.isNotEmpty) {
+      params['droppedFiles'] = droppedFiles;
+    }
+    if (offeredFiles != null) params['offeredFiles'] = offeredFiles;
     final msg = jsonEncode(params);
 
     // separate window for file transfer is not supported
     bool openInTabs = type != WindowType.RemoteDesktop ||
         mainGetLocalBoolOptionSync(kOptionOpenNewConnInTabs);
 
-    if (windows.length > 1 || !openInTabs) {
+    if (type != WindowType.FileTransfer && (windows.length > 1 || !openInTabs)) {
       for (final windowId in windows) {
         if (await DesktopMultiWindow.invokeMethod(
             windowId, kWindowEventActiveSession, remoteId)) {
+          if (droppedFiles.isNotEmpty || offeredFiles != null) {
+            await DesktopMultiWindow.invokeMethod(windowId, methodName, msg);
+          }
           return MultiWindowCallResult(windowId, null);
         }
       }
@@ -285,6 +296,8 @@ class RustDeskMultiWindowManager {
   Future<MultiWindowCallResult> newFileTransfer(
     String remoteId, {
     String? password,
+    List<String> droppedFiles = const [],
+    String? offeredFiles,
   }) async {
     return await newSession(
       WindowType.FileTransfer,
@@ -292,6 +305,8 @@ class RustDeskMultiWindowManager {
       remoteId,
       _fileTransferWindows,
       password: password,
+      droppedFiles: droppedFiles,
+      offeredFiles: offeredFiles,
     );
   }
 

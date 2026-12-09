@@ -13,18 +13,41 @@ import 'package:flutter_hbb/models/input_model.dart';
 
 import './gestures.dart';
 
-class RawKeyFocusScope extends StatelessWidget {
+class RawKeyFocusScope extends StatefulWidget {
   final FocusNode? focusNode;
   final ValueChanged<bool>? onFocusChange;
+  final bool Function()? canSendInput;
+  final bool autofocus;
   final InputModel inputModel;
   final Widget child;
 
   RawKeyFocusScope({
     this.focusNode,
     this.onFocusChange,
+    this.canSendInput,
+    this.autofocus = true,
     required this.inputModel,
     required this.child,
   });
+
+  @override
+  State<RawKeyFocusScope> createState() => _RawKeyFocusScopeState();
+}
+
+class _RawKeyFocusScopeState extends State<RawKeyFocusScope> {
+  @override
+  void didUpdateWidget(covariant RawKeyFocusScope oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.inputModel, widget.inputModel)) {
+      oldWidget.inputModel.releaseFlutterKeys();
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.inputModel.releaseFlutterKeys();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -33,21 +56,28 @@ class RawKeyFocusScope extends StatelessWidget {
     // FIXME: On Windows, `AltGr` will generate `Alt` and `Control` key events,
     // while `Alt` and `Control` are separated key events for en-US input method.
     return FocusScope(
-        autofocus: true,
+        autofocus: widget.autofocus,
         child: Focus(
-            autofocus: true,
+            autofocus: widget.autofocus,
             canRequestFocus: true,
-            focusNode: focusNode,
-            onFocusChange: onFocusChange,
+            focusNode: widget.focusNode,
+            onFocusChange: (focused) {
+              if (!focused) widget.inputModel.releaseFlutterKeys();
+              widget.onFocusChange?.call(focused);
+            },
             onKey: useRawKeyEvents
                 ? (FocusNode data, RawKeyEvent event) =>
-                    inputModel.handleRawKeyEvent(event)
+                    widget.canSendInput?.call() == false
+                        ? KeyEventResult.ignored
+                        : widget.inputModel.handleRawKeyEvent(event)
                 : null,
             onKeyEvent: useRawKeyEvents
                 ? null
                 : (FocusNode node, KeyEvent event) =>
-                    inputModel.handleKeyEvent(event),
-            child: child));
+                    widget.canSendInput?.call() == false
+                        ? KeyEventResult.ignored
+                        : widget.inputModel.handleKeyEvent(event),
+            child: widget.child));
   }
 }
 

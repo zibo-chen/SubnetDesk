@@ -12,6 +12,7 @@ import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/desktop_runtime.dart';
 import 'package:flutter_hbb/common/app_language.dart';
 import 'package:flutter_hbb/common/widgets/audio_input.dart';
+import 'package:flutter_hbb/common/widgets/lan_proxy_settings.dart';
 import 'package:flutter_hbb/common/widgets/setting_widgets.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
@@ -335,6 +336,27 @@ class _GeneralState extends State<_General> {
         if (widget.hostOnly) ...[
           if (!isWeb) service(),
           if (!isWeb) startup(),
+          if (isWindows &&
+              !bind.isOutgoingOnly() &&
+              bind.mainShowOption(key: kOptionAllowInstallVirtualDisplayDriver))
+            _Card(
+              title: subnetText(context, '虚拟显示', 'Virtual display'),
+              children: [
+                Tooltip(
+                  message: subnetText(
+                    context,
+                    '需要虚拟屏时，允许将随包提供的驱动安装到 Windows。',
+                    'Allows installing the bundled driver into Windows when a virtual display is needed.',
+                  ),
+                  child: _OptionCheckBox(
+                    context,
+                    subnetText(context, '允许安装虚拟显示驱动',
+                        'Allow virtual display driver installation'),
+                    kOptionAllowInstallVirtualDisplayDriver,
+                  ),
+                ),
+              ],
+            ),
           if (!isWeb) hwcodec(),
           if (!isWeb) audio(context),
           if (!isWeb) record(context),
@@ -342,6 +364,17 @@ class _GeneralState extends State<_General> {
         ] else ...[
           theme(),
           if (!bind.isIncomingOnly()) interaction(),
+          if (!isWeb && !bind.isIncomingOnly())
+            _Card(
+              title: translate('Network'),
+              children: [
+                ListTile(
+                  title: Text(subnetText(context, '连接方式', 'Connection route')),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => showLanProxySettings(context),
+                ),
+              ],
+            ),
           Center(child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 1064),
             child: Padding(padding: const EdgeInsets.symmetric(horizontal: 32),

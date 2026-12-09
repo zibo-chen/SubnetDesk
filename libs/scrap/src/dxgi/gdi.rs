@@ -1,124 +1,77 @@
-use std::mem::size_of;
+use std::{mem::size_of, ptr, slice};
 use winapi::{
     shared::windef::{HBITMAP, HDC},
     um::wingdi::{
-        BitBlt,
-        CreateCompatibleBitmap,
-        CreateCompatibleDC,
-        CreateDCW,
-        DeleteDC,
-        DeleteObject,
-        GetDIBits,
-        SelectObject,
-        BITMAPINFO,
-        BITMAPINFOHEADER,
-        BI_RGB,
-        CAPTUREBLT,
-        DIB_RGB_COLORS, //CAPTUREBLT,
-        HGDI_ERROR,
-        RGBQUAD,
-        SRCCOPY,
+        BitBlt, CreateCompatibleDC, CreateDCW, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush,
+        SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, HGDI_ERROR,
+        RGBQUAD, SRCCOPY,
     },
 };
 
-const PIXEL_WIDTH: i32 = 4;
+const PIXEL_WIDTH: usize = 4;
 
 pub struct CapturerGDI {
     screen_dc: HDC,
     dc: HDC,
     bmp: HBITMAP,
+    pixels: *const u8,
+    frame_len: usize,
     width: i32,
     height: i32,
 }
 
 impl CapturerGDI {
     pub fn new(name: &[u16], width: i32, height: i32) -> Result<Self, Box<dyn std::error::Error>> {
-        /* or Enumerate monitors with EnumDisplayMonitors,
-        https://stackoverflow.com/questions/34987695/how-can-i-get-an-hmonitor-handle-from-a-display-device-name
-            #[no_mangle]
-            pub extern "C" fn callback(m: HMONITOR, dc: HDC, rect: LPRECT, lp: LPARAM) -> BOOL {}
-        */
-        /*
-        shared::windef::HMONITOR,
-        winuser::{GetMonitorInfoW, GetSystemMetrics, MONITORINFOEXW},
-        let mut mi: MONITORINFOEXW = std::mem::MaybeUninit::uninit().assume_init();
-        mi.cbSize = size_of::<MONITORINFOEXW>() as _;
-        if GetMonitorInfoW(m, &mut mi as *mut MONITORINFOEXW as _) == 0 {
-            return Err(format!("Failed to get monitor information of: {:?}", m).into());
+        if name.is_empty() {
+            return Err("Empty display name".into());
         }
-        */
-        unsafe {
-            if name.is_empty() {
-                return Err("Empty display name".into());
-            }
-            let screen_dc = CreateDCW(&name[0], 0 as _, 0 as _, 0 as _);
-            if screen_dc.is_null() {
-                return Err("Failed to create dc from monitor name".into());
-            }
-
-            // Create a Windows Bitmap, and copy the bits into it
-            let dc = CreateCompatibleDC(screen_dc);
-            if dc.is_null() {
-                DeleteDC(screen_dc);
-                return Err("Can't get a Windows display".into());
-            }
-
-            let bmp = CreateCompatibleBitmap(screen_dc, width, height);
-            if bmp.is_null() {
-                DeleteDC(screen_dc);
-                DeleteDC(dc);
-                return Err("Can't create a Windows buffer".into());
-            }
-
-            let res = SelectObject(dc, bmp as _);
-            if res.is_null() || res == HGDI_ERROR {
-                DeleteDC(screen_dc);
-                DeleteDC(dc);
-                DeleteObject(bmp as _);
-                return Err("Can't select Windows buffer".into());
-            }
-            Ok(Self {
-                screen_dc,
-                dc,
-                bmp,
-                width,
-                height,
-            })
-        }
+        let mut device = name.to_vec();
+        device.push(0);
+        let screen_dc =
+            unsafe { CreateDCW(device.as_ptr(), ptr::null(), ptr::null(), ptr::null()) };
+        Self::from_screen_dc(screen_dc, width, height)
     }
 
-    pub fn frame(&self, data: &mut Vec<u8>) -> Result<(), Box<dyn std::error::Error>> {
+    fn from_screen_dc(
+        screen_dc: HDC,
+        width: i32,
+        height: i32,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let mut capture = Self {
+            screen_dc,
+            dc: ptr::null_mut(),
+            bmp: ptr::null_mut(),
+            pixels: ptr::null(),
+            frame_len: 0,
+            width,
+            height,
+        };
+        if capture.screen_dc.is_null() {
+            return Err("Failed to create dc from monitor name".into());
+        }
+        if width <= 0 || height <= 0 {
+            return Err("Invalid Windows capture dimensions".into());
+        }
+        capture.frame_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(PIXEL_WIDTH))
+            .filter(|size| *size <= isize::MAX as usize)
+            .ok_or("Windows capture dimensions are too large")?;
         unsafe {
-            let res = BitBlt(
-                self.dc,
-                0,
-                0,
-                self.width,
-                self.height,
-                self.screen_dc,
-                0,
-                0,
-                SRCCOPY | CAPTUREBLT, // CAPTUREBLT enable layered window but also make cursor blinking
-            );
-            if res == 0 {
-                return Err("Failed to copy screen to Windows buffer".into());
+            capture.dc = CreateCompatibleDC(screen_dc);
+            if capture.dc.is_null() {
+                return Err("Can't get a Windows display".into());
             }
-
-            let stride = self.width * PIXEL_WIDTH;
-            let size: usize = (stride * self.height) as usize;
-            let mut data1: Vec<u8> = Vec::with_capacity(size);
-            data1.set_len(size);
-            data.resize(size, 0);
-
-            let mut bmi = BITMAPINFO {
+            let bitmap = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: size_of::<BITMAPINFOHEADER>() as _,
-                    biWidth: self.width as _,
-                    biHeight: self.height as _,
+                    biWidth: width,
+                    // A top-down DIB matches the row order expected by the encoder.
+                    biHeight: -height,
                     biPlanes: 1,
                     biBitCount: (8 * PIXEL_WIDTH) as _,
                     biCompression: BI_RGB,
-                    biSizeImage: (self.width * self.height * PIXEL_WIDTH) as _,
+                    biSizeImage: 0,
                     biXPelsPerMeter: 0,
                     biYPelsPerMeter: 0,
                     biClrUsed: 0,
@@ -132,36 +85,46 @@ impl CapturerGDI {
                 }],
             };
 
-            // copy bits into Vec
-            let res = GetDIBits(
-                self.dc,
-                self.bmp,
-                0,
-                self.height as _,
-                &mut data[0] as *mut u8 as _,
-                &mut bmi as _,
+            let mut pixels = ptr::null_mut();
+            capture.bmp = CreateDIBSection(
+                capture.dc,
+                &bitmap,
                 DIB_RGB_COLORS,
+                &mut pixels,
+                ptr::null_mut(),
+                0,
             );
-            if res == 0 {
-                return Err("GetDIBits failed".into());
+            if capture.bmp.is_null() || pixels.is_null() {
+                return Err("Can't create a Windows buffer".into());
             }
-            crate::common::ARGBMirror(
-                data.as_ptr(),
-                stride,
-                data1.as_mut_ptr(),
-                stride,
+            let previous = SelectObject(capture.dc, capture.bmp as _);
+            if previous.is_null() || previous == HGDI_ERROR {
+                return Err("Can't select Windows buffer".into());
+            }
+            capture.pixels = pixels.cast();
+        }
+        Ok(capture)
+    }
+
+    pub fn frame(&self, data: &mut Vec<u8>) -> Result<(), Box<dyn std::error::Error>> {
+        unsafe {
+            let copied = BitBlt(
+                self.dc,
+                0,
+                0,
                 self.width,
                 self.height,
+                self.screen_dc,
+                0,
+                0,
+                SRCCOPY | CAPTUREBLT,
             );
-            crate::common::ARGBRotate(
-                data1.as_ptr(),
-                stride,
-                data.as_mut_ptr(),
-                stride,
-                self.width,
-                self.height,
-                crate::RotationMode::kRotate180,
-            );
+            // With a mapped DIB, drawing must finish before reading the pixel pointer.
+            if copied == 0 || GdiFlush() == 0 {
+                return Err("Failed to copy screen to Windows buffer".into());
+            }
+            data.resize(self.frame_len, 0);
+            data.copy_from_slice(slice::from_raw_parts(self.pixels, self.frame_len));
             Ok(())
         }
     }
@@ -170,44 +133,68 @@ impl CapturerGDI {
 impl Drop for CapturerGDI {
     fn drop(&mut self) {
         unsafe {
-            DeleteDC(self.screen_dc);
-            DeleteDC(self.dc);
-            DeleteObject(self.bmp as _);
+            if !self.screen_dc.is_null() {
+                DeleteDC(self.screen_dc);
+            }
+            if !self.dc.is_null() {
+                DeleteDC(self.dc);
+            }
+            if !self.bmp.is_null() {
+                DeleteObject(self.bmp as _);
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::*;
     use super::*;
+    use winapi::um::wingdi::{PatBlt, SetPixelV, BLACKNESS};
+
     #[test]
-    fn test() {
-        match Displays::new().unwrap().next() {
-            Some(d) => {
-                let w = d.width();
-                let h = d.height();
-                let c = CapturerGDI::new(d.name(), w, h).unwrap();
-                let mut data = Vec::new();
-                c.frame(&mut data).unwrap();
-                let mut bitflipped = Vec::with_capacity((w * h * 4) as usize);
-                for y in 0..h {
-                    for x in 0..w {
-                        let i = (w * 4 * y + 4 * x) as usize;
-                        bitflipped.extend_from_slice(&[data[i + 2], data[i + 1], data[i], 255]);
-                    }
-                }
-                repng::encode(
-                    std::fs::File::create("gdi_screen.png").unwrap(),
-                    d.width() as u32,
-                    d.height() as u32,
-                    &bitflipped,
-                )
-                .unwrap();
-            }
-            _ => {
-                assert!(false);
-            }
+    fn gdi_captures_top_down_bgra_and_updates_after_a_redraw() {
+        let (width, height) = (3, 2);
+        let mut bitmap_info: BITMAPINFO = unsafe { std::mem::zeroed() };
+        bitmap_info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as _;
+        bitmap_info.bmiHeader.biWidth = width;
+        bitmap_info.bmiHeader.biHeight = -height;
+        bitmap_info.bmiHeader.biPlanes = 1;
+        bitmap_info.bmiHeader.biBitCount = 32;
+        let source_dc = unsafe { CreateCompatibleDC(ptr::null_mut()) };
+        let capture = CapturerGDI::from_screen_dc(source_dc, width, height).unwrap();
+        let mut pixels = ptr::null_mut();
+        let source_bitmap = unsafe {
+            CreateDIBSection(
+                source_dc,
+                &bitmap_info,
+                DIB_RGB_COLORS,
+                &mut pixels,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        assert!(!source_bitmap.is_null());
+        unsafe {
+            let previous = SelectObject(source_dc, source_bitmap as _);
+            assert!(!previous.is_null() && previous != HGDI_ERROR);
+            assert_ne!(PatBlt(source_dc, 0, 0, width, height, BLACKNESS), 0);
+            assert_ne!(SetPixelV(source_dc, 0, 0, 0x000000ff), 0);
+            assert_ne!(SetPixelV(source_dc, 2, 1, 0x00ff0000), 0);
         }
+
+        let mut frame = Vec::new();
+        capture.frame(&mut frame).unwrap();
+        assert_eq!(frame.len(), 24);
+        assert_eq!(&frame[0..3], &[0, 0, 255]);
+        assert_eq!(&frame[20..23], &[255, 0, 0]);
+        assert_eq!(&frame[8..11], &[0, 0, 0]);
+
+        assert_ne!(unsafe { SetPixelV(source_dc, 0, 0, 0x0000ff00) }, 0);
+        capture.frame(&mut frame).unwrap();
+        assert_eq!(&frame[0..3], &[0, 255, 0]);
+        assert_eq!(&frame[20..23], &[255, 0, 0]);
+
+        drop(capture);
+        assert_ne!(unsafe { DeleteObject(source_bitmap as _) }, 0);
     }
 }

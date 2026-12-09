@@ -358,7 +358,7 @@ class FloatingWindowService : Service(), View.OnTouchListener {
     }
 
     private fun stopMainService() {
-        MainActivity.flutterMethodChannel?.invokeMethod("stop_service", null)
+        startService(Intent(this, MainService::class.java).setAction(ACT_STOP_SCREEN_SHARING))
     }
 
     enum class KeepScreenOn {

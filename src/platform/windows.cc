@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <wtsapi32.h>
 #include <tlhelp32.h>
+#include <atomic>
 #include <cstdio>
 #include <cstdint>
 #include <intrin.h>
@@ -352,37 +353,16 @@ extern "C"
     inputDesktopSelected()
     {
         HDESK current = GetThreadDesktop(GetCurrentThreadId());
-        HDESK input = OpenInputDesktop(0, FALSE,
-                                       DESKTOP_CREATEMENU | DESKTOP_CREATEWINDOW |
-                                           DESKTOP_ENUMERATE | DESKTOP_HOOKCONTROL |
-                                           DESKTOP_WRITEOBJECTS | DESKTOP_READOBJECTS |
-                                           DESKTOP_SWITCHDESKTOP | GENERIC_WRITE);
-        if (!input)
-        {
-            return FALSE;
-        }
-
-        DWORD size;
-        char currentname[256];
-        char inputname[256];
-
-        if (!GetUserObjectInformation(current, UOI_NAME, currentname, sizeof(currentname), &size))
-        {
-            CloseDesktop(input);
-            return FALSE;
-        }
-        if (!GetUserObjectInformation(input, UOI_NAME, inputname, sizeof(inputname), &size))
-        {
-            CloseDesktop(input);
-            return FALSE;
-        }
-        CloseDesktop(input);
-        // flog("%s %s\n", currentname, inputname);
-        return strcmp(currentname, inputname) == 0 ? TRUE : FALSE;
+        BOOL receiving_input = FALSE;
+        DWORD size = 0;
+        // OpenInputDesktop can return the next desktop while RDP is disconnected.
+        return current && GetUserObjectInformationW(current, UOI_IO, &receiving_input,
+                                                    sizeof(receiving_input), &size)
+            && receiving_input;
     }
 
     // Switch the current thread into the input desktop
-    bool
+    BOOL
     selectInputDesktop()
     {
         // - Open the input desktop
@@ -393,25 +373,19 @@ extern "C"
                                              DESKTOP_SWITCHDESKTOP | GENERIC_WRITE);
         if (!desktop)
         {
-            return false;
+            return FALSE;
         }
 
         // - Switch into it
         if (!switchToDesktop(desktop))
         {
+            const DWORD error = GetLastError();
             CloseDesktop(desktop);
-            return false;
+            SetLastError(error);
+            return FALSE;
         }
 
-        // ***
-        DWORD size = 256;
-        char currentname[256];
-        if (GetUserObjectInformation(desktop, UOI_NAME, currentname, 256, &size))
-        {
-            //
-        }
-
-        return true;
+        return TRUE;
     }
 
     int handleMask(uint8_t *rwbuffer, const uint8_t *mask, int width, int height, int bmWidthBytes, int bmHeight)
@@ -593,11 +567,6 @@ extern "C"
         }
     }
 
-    void AddRecentDocument(PCWSTR path)
-    {
-        SHAddToRecentDocs(SHARD_PATHW, path);
-    }
-
     DWORD get_current_session(BOOL include_rdp)
     {
         auto rdp_or_console = WTSGetActiveConsoleSessionId();
@@ -658,6 +627,47 @@ extern "C"
             }
         }
         return locked;
+    }
+
+    int query_session_disconnected(DWORD session_id)
+    {
+        LPWSTR buffer = NULL;
+        DWORD bytes = 0;
+        if (!WTSQuerySessionInformationW(
+                WTS_CURRENT_SERVER_HANDLE, session_id, WTSConnectState, &buffer, &bytes)
+            || !buffer) {
+            return -1;
+        }
+        int disconnected = -1;
+        if (bytes >= sizeof(WTS_CONNECTSTATE_CLASS)) {
+            disconnected = *reinterpret_cast<WTS_CONNECTSTATE_CLASS *>(buffer) == WTSDisconnected;
+        }
+        WTSFreeMemory(buffer);
+        return disconnected;
+    }
+
+    BOOL query_capture_session_state(DWORD session_id, BOOL *disconnected, LONG *lock_flag,
+                                     LONGLONG *connect_time, LONGLONG *disconnect_time)
+    {
+        LPWSTR buffer = NULL;
+        DWORD bytes = 0;
+        if (!WTSQuerySessionInformationW(
+                WTS_CURRENT_SERVER_HANDLE, session_id, WTSSessionInfoEx, &buffer, &bytes)
+            || !buffer) {
+            return FALSE;
+        }
+        BOOL valid = FALSE;
+        const auto *extended = reinterpret_cast<const WTSINFOEXW *>(buffer);
+        if (bytes >= sizeof(WTSINFOEXW) && extended->Level == 1) {
+            const auto &info = extended->Data.WTSInfoExLevel1;
+            *disconnected = info.SessionState == WTSDisconnected;
+            *lock_flag = info.SessionFlags;
+            *connect_time = info.ConnectTime.QuadPart;
+            *disconnect_time = info.DisconnectTime.QuadPart;
+            valid = TRUE;
+        }
+        WTSFreeMemory(buffer);
+        return valid;
     }
 
     uint32_t get_active_user(PWSTR bufin, uint32_t nin, BOOL rdp)
@@ -751,7 +761,7 @@ extern "C"
     static HWND target_wnd = 0;
     static HWND default_hook_wnd = 0;
     static bool win_down = false;
-    static bool stop_system_key_propagate = false;
+    static std::atomic_bool stop_system_key_propagate{false};
 
     bool is_win_down()
     {
@@ -789,7 +799,8 @@ extern "C"
 
             // Grabbing everything seems to mess up some keyboard state that
             // FLTK relies on, so just grab the keys that we normally cannot.
-            if (stop_system_key_propagate && is_system_hotkey(msgInfo->vkCode, wParam))
+            if (stop_system_key_propagate.load(std::memory_order_relaxed) &&
+                is_system_hotkey(msgInfo->vkCode, wParam))
             {
                 PostMessage(target_wnd, wParam, msgInfo->vkCode,
                             (msgInfo->scanCode & 0xff) << 16 |
@@ -868,9 +879,9 @@ extern "C"
         thread = NULL;
     }
 
-    void win_stop_system_key_propagate(bool v)
+    void win_stop_system_key_propagate(BOOL v)
     {
-        stop_system_key_propagate = v;
+        stop_system_key_propagate.store(v != FALSE, std::memory_order_relaxed);
     }
 
     // https://stackoverflow.com/questions/4023586/correct-way-to-find-out-if-a-service-is-running-as-the-system-user

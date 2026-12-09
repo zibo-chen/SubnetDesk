@@ -1,9 +1,10 @@
 #include <dlfcn.h>
-#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <string>
 #include <unistd.h>
+#include "graphics_runtime.h"
 #include "my_application.h"
 
 #define RUSTDESK_LIB_PATH "librustdesk.so"
@@ -12,61 +13,91 @@ bool gIsConnectionManager = false;
 
 void print_help_install_pkg(const char* so);
 
-// The bundle keeps the core library at lib/librustdesk.so next to the
-// executable. Resolve that path explicitly instead of relying on the
-// runner's RPATH, which repackaged installs may strip.
-// https://github.com/rustdesk/rustdesk/discussions/14407
-static void* dlopen_bundled_lib() {
-  char exe_path[PATH_MAX];
-  ssize_t len = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
-  if (len <= 0 || len >= (ssize_t)(sizeof(exe_path) - 1)) return nullptr;
-  exe_path[len] = '\0';
-  char* last_slash = strrchr(exe_path, '/');
-  if (last_slash == nullptr) return nullptr;
-  *last_slash = '\0';
-  char lib_path[PATH_MAX + sizeof("/lib/" RUSTDESK_LIB_PATH)];
-  snprintf(lib_path, sizeof(lib_path), "%s/lib/%s", exe_path, RUSTDESK_LIB_PATH);
-  if (access(lib_path, F_OK) != 0) return nullptr;
-  void* librustdesk = dlopen(lib_path, RTLD_LAZY);
-  if (!librustdesk) {
-    char* error = dlerror();
-    if (error != nullptr) {
-      fprintf(stderr, "Failed to load \"%s\": %s\n", lib_path, error);
+static RustDeskCoreMain load_core_main(std::string& error) {
+  // A present bundle library belongs to this runner. Falling through to the
+  // loader's search path after it fails could mix different app versions.
+  g_autofree gchar* executable = g_file_read_link("/proc/self/exe", nullptr);
+  g_autofree gchar* directory = executable ? g_path_get_dirname(executable) : nullptr;
+  g_autofree gchar* bundled = directory
+      ? g_build_filename(directory, "lib", RUSTDESK_LIB_PATH, nullptr)
+      : nullptr;
+  const char* path = bundled &&
+      g_file_test(bundled, static_cast<GFileTest>(G_FILE_TEST_EXISTS | G_FILE_TEST_IS_SYMLINK))
+      ? bundled : RUSTDESK_LIB_PATH;
+  // Resolve the core's symbols here so an incompatible library reaches the
+  // startup error dialog before it can abort the process during its first call.
+  void* core = dlopen(path, RTLD_NOW);
+  if (!core) {
+    const char* detail = dlerror();
+    error = std::string("Failed to load ") + path;
+    if (detail) {
+      error += std::string("\n") + detail;
+      const std::string loader_error(detail);
+      const auto missing = loader_error.find(
+          ": cannot open shared object file: No such file or directory");
+      if (missing != std::string::npos) {
+        const auto dependency = loader_error.substr(0, missing);
+        if (dependency != path) print_help_install_pkg(dependency.c_str());
+      }
     }
+    return nullptr;
   }
-  return librustdesk;
+
+  dlerror();
+  auto core_main = reinterpret_cast<RustDeskCoreMain>(dlsym(core, "rustdesk_core_main"));
+  const char* detail = dlerror();
+  if (!core_main || detail) {
+    error = std::string("Cannot find rustdesk_core_main in ") + path;
+    if (detail) error += std::string("\n") + detail;
+    return nullptr;
+  }
+  return core_main;
 }
 
-bool flutter_rustdesk_core_main() {
-   void* librustdesk = dlopen_bundled_lib();
-   if (!librustdesk) {
-      librustdesk = dlopen(RUSTDESK_LIB_PATH, RTLD_LAZY);
-   }
-   if (!librustdesk) {
-      fprintf(stderr,"Failed to load \"librustdesk.so\"\n");
-      char* error;
-      if ((error = dlerror()) != nullptr) {
-        fprintf(stderr, "%s\n", error);
-        char* libmissed = strstr(error, ": cannot open shared object file: No such file or directory");
-        if (libmissed != nullptr) {
-          *libmissed = '\0';
-          char* so = strdup(error);
-          print_help_install_pkg(so);
-          free(so);
-        }
-      }
-     return false;
-   }
-   auto core_main = (RustDeskCoreMain) dlsym(librustdesk,"rustdesk_core_main");
-   char* error;
-   if ((error = dlerror()) != nullptr) {
-       fprintf(stderr, "Program entry \"rustdesk_core_main\" is not found: %s\n", error);
-       return false;
-   }
-   return core_main();
+static bool is_interactive_launch(int argc, char** argv) {
+  for (int i = 1; i < argc; ++i) {
+    if (strcmp(argv[i], "--data-dir") == 0 && i + 1 < argc) {
+      ++i;
+    } else if (!g_str_has_prefix(argv[i], "--data-dir=") &&
+               strcmp(argv[i], "--software-rendering") != 0 &&
+               !g_str_has_prefix(argv[i], "subnetdesk://")) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static void report_core_startup_error(const std::string& error, bool interactive) {
+  g_printerr("%s\n", error.c_str());
+  if (interactive && gtk_init_check(nullptr, nullptr)) {
+    GtkWidget* dialog = gtk_message_dialog_new(nullptr, GTK_DIALOG_MODAL,
+        GTK_MESSAGE_ERROR, GTK_BUTTONS_CLOSE, "%s", "SubnetDesk could not start.");
+    gtk_window_set_title(GTK_WINDOW(dialog), "SubnetDesk startup error");
+    gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dialog), "%s", error.c_str());
+    gtk_dialog_run(GTK_DIALOG(dialog));
+    gtk_widget_destroy(dialog);
+  }
 }
 
 int main(int argc, char** argv) {
+  if (argc == 2 && strcmp(argv[1], "--graphics-probe") == 0) {
+    return probe_graphics_runtime();
+  }
+  bool check_graphics = getenv("DISPLAY") || getenv("WAYLAND_DISPLAY") || getenv("WAYLAND_SOCKET");
+  bool software_rendering = false;
+  for (int i = 1; i < argc; ++i) {
+    if (strcmp(argv[i], "--version") == 0 || strcmp(argv[i], "--build-date") == 0) {
+      check_graphics = false;
+    } else if (strcmp(argv[i], "--software-rendering") == 0) {
+      software_rendering = true;
+    } else if (strcmp(argv[i], "--cm") == 0) {
+      gIsConnectionManager = true;
+    }
+  }
+  // Configure Mesa before the core starts worker threads or GTK loads a driver.
+  if (check_graphics) {
+    configure_graphics_runtime(software_rendering, argv);
+  }
   // REVERTED (2026-09-12): forcing GDK_BACKEND=x11,wayland here made
   // xdotool able to find and activate the window (verified), but also
   // crashed the --server process outright on architect immediately after
@@ -90,14 +121,13 @@ int main(int argc, char** argv) {
   // this and is unaffected by the revert. GNOME/Mutter tray activation
   // returns to its prior (slow/no-op) behavior until a safe way to make
   // the window visible to xdotool is found.
-  if (!flutter_rustdesk_core_main()) {
-      return 0;
+  std::string error;
+  auto core_main = load_core_main(error);
+  if (!core_main) {
+    report_core_startup_error(error, is_interactive_launch(argc, argv));
+    return EXIT_FAILURE;
   }
-  for (int i = 0; i < argc; i++) {
-    if (strcmp(argv[i], "--cm") == 0) {
-      gIsConnectionManager = true;
-    }
-  }
+  if (!core_main()) return EXIT_SUCCESS;
   g_autoptr(MyApplication) app = my_application_new();
   return g_application_run(G_APPLICATION(app), argc, argv);
 }
@@ -135,22 +165,8 @@ const PkgMgrSearch g_mgrs[] = {
 };
 
 int is_command_exists(const char* command) {
-    char* path = getenv("PATH");
-    char* path_copy = strdup(path);
-    char* dir = strtok(path_copy, ":");
-
-    while (dir != NULL) {
-        char command_path[256];
-        snprintf(command_path, sizeof(command_path), "%s/%s", dir, command);
-        if (access(command_path, X_OK) == 0) {
-            free(path_copy);
-            return 1;
-        }
-        dir = strtok(NULL, ":");
-    }
-
-    free(path_copy);
-    return 0;
+  g_autofree gchar* path = g_find_program_in_path(command);
+  return path != nullptr;
 }
 
 // We do not automatically search pkg 

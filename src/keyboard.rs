@@ -35,12 +35,9 @@ const OS_LOWER_ANDROID: &str = "android";
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 static KEYBOARD_HOOKED: AtomicBool = AtomicBool::new(false);
 
-// Track key down state for relative mouse mode exit shortcut.
-// macOS: Cmd+G (track G key)
-// Windows/Linux: Ctrl+Alt (track whichever modifier was pressed last)
-// This prevents the exit from retriggering on OS key-repeat.
+// Keep the suppressed shortcut press paired with its own physical release.
 #[cfg(all(feature = "flutter", any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-static EXIT_SHORTCUT_KEY_DOWN: AtomicBool = AtomicBool::new(false);
+static RELATIVE_MOUSE_EXIT_KEY: Mutex<Option<Key>> = Mutex::new(None);
 
 // Track whether relative mouse mode is currently active.
 // This is set by Flutter via set_relative_mouse_mode_state() and checked
@@ -53,18 +50,18 @@ static RELATIVE_MOUSE_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
 #[cfg(all(feature = "flutter", any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 pub fn set_relative_mouse_mode_state(active: bool) {
     RELATIVE_MOUSE_MODE_ACTIVE.store(active, Ordering::SeqCst);
-    // Reset exit shortcut state when mode changes to avoid stale state
-    if !active {
-        EXIT_SHORTCUT_KEY_DOWN.store(false, Ordering::SeqCst);
-    }
 }
 
 #[cfg(feature = "flutter")]
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 static IS_RDEV_ENABLED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(any(not(feature = "flutter"), target_os = "android", target_os = "ios"))]
 lazy_static::lazy_static! {
     static ref TO_RELEASE: Arc<Mutex<HashMap<Key, Event>>> = Arc::new(Mutex::new(HashMap::new()));
+}
+
+lazy_static::lazy_static! {
     static ref MODIFIERS_STATE: Mutex<HashMap<Key, bool>> = {
         let mut m = HashMap::new();
         m.insert(Key::ShiftLeft, false);
@@ -101,6 +98,194 @@ pub mod client {
         /// True while a deferred-release thread is in flight. Prevents
         /// spawning redundant threads during the X11 feedback loop.
         deferred_pending: bool,
+        // Store the transmitted key identity so release survives mode and mapping changes.
+        #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+        keys: HashMap<Key, GrabbedKey>,
+        #[cfg(all(feature = "flutter", any(windows, target_os = "macos")))]
+        waiting_for_key_up: std::collections::HashSet<Key>,
+    }
+
+    #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+    struct GrabbedKey {
+        mode: KeyboardMode,
+        events: Vec<KeyEvent>,
+    }
+
+    #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+    impl GrabOwnerState {
+        fn session(&self) -> Option<flutter::FlutterSession> {
+            flutter::sessions::get_session_by_session_id(&uuid::Uuid::from_u128(self.owner?))
+        }
+
+        fn release_keys(&mut self) {
+            let session = self.session();
+            for (key, press) in self.keys.drain() {
+                #[cfg(any(windows, target_os = "macos"))]
+                self.waiting_for_key_up.insert(key);
+                set_modifier_state(key, false);
+                if let Some(session) = &session {
+                    for event in press.events {
+                        send_grab_key_up(session, &event);
+                        // Alt+Tab can leave the remote Alt state latched after the first up.
+                        if key == Key::Alt || key == Key::AltGr {
+                            send_grab_key(session, event.clone());
+                            send_grab_key_up(session, &event);
+                        }
+                    }
+                }
+            }
+        }
+
+        #[cfg(any(windows, target_os = "macos"))]
+        fn is_released_key(&mut self, event: &Event) -> bool {
+            match event.event_type {
+                EventType::KeyPress(key) => self.waiting_for_key_up.contains(&key),
+                EventType::KeyRelease(key) => self.waiting_for_key_up.remove(&key),
+                _ => false,
+            }
+        }
+
+        #[cfg(windows)]
+        fn update_unicode_capture(&self, keyboard_mode: &str) {
+            if keyboard_mode == "map"
+                && self.keys.values().any(|press| press.mode != KeyboardMode::Map)
+            {
+                // A press started in another mode still needs translated characters.
+                rdev::set_get_key_unicode(true);
+            } else {
+                update_grab_get_key_name(keyboard_mode);
+            }
+        }
+
+        fn process_event(&mut self, session: &flutter::FlutterSession, event: &Event) {
+            match event.event_type {
+                EventType::KeyPress(key) => {
+                    if is_long_press(event) {
+                        return;
+                    }
+                    let peer = session.peer_platform().to_lowercase();
+                    let pressed = self.keys.entry(key).or_insert_with(|| {
+                        let mode = get_keyboard_mode_enum(&session.get_keyboard_mode());
+                        #[cfg(any(windows, target_os = "macos"))]
+                        let mode = if mode != KeyboardMode::Map
+                            && self.waiting_for_key_up.iter().any(is_modifier)
+                            && crate::common::is_keyboard_mode_supported(
+                                &KeyboardMode::Map,
+                                session.get_peer_version(),
+                                &peer,
+                            )
+                        {
+                            // The OS may still include a modifier released on the previous session.
+                            KeyboardMode::Map
+                        } else {
+                            mode
+                        };
+                        GrabbedKey {
+                            mode,
+                            events: Vec::new(),
+                        }
+                    });
+                    for mut event in event_to_key_events(peer, event, pressed.mode, None) {
+                        session.swap_modifier_key(&mut event);
+                        if send_grab_key(session, event.clone())
+                            && holds_grab_key(&event)
+                            && !contains_grab_key(&pressed.events, &event)
+                        {
+                            pressed.events.push(event);
+                        }
+                    }
+                }
+                EventType::KeyRelease(key) => {
+                    set_modifier_state(key, false);
+                    if let Some(press) = self.keys.remove(&key) {
+                        for event in press.events {
+                            send_grab_key_up(session, &event);
+                        }
+                        #[cfg(windows)]
+                        if press.mode != KeyboardMode::Map {
+                            self.update_unicode_capture(&session.get_keyboard_mode());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[cfg(all(
+        feature = "flutter",
+        not(any(target_os = "android", target_os = "ios"))
+    ))]
+    fn contains_grab_key(pressed: &[KeyEvent], event: &KeyEvent) -> bool {
+        pressed.iter().any(|down| {
+            down.mode == event.mode
+                && match (&down.union, &event.union) {
+                    (
+                        Some(key_event::Union::Win2winHotkey(left)),
+                        Some(key_event::Union::Win2winHotkey(right)),
+                    ) => {
+                        // A repeat can carry a different Unicode character after
+                        // a modifier change, but key-up only uses the virtual key.
+                        left >> 16 == right >> 16
+                    }
+                    (left, right) => left == right,
+                }
+        })
+    }
+
+    #[cfg(all(
+        test,
+        feature = "flutter",
+        not(any(target_os = "android", target_os = "ios"))
+    ))]
+    #[test]
+    fn grabbed_windows_hotkey_repeats_share_one_release() {
+        let hotkey = |virtual_key, character: char| KeyEvent {
+            mode: KeyboardMode::Translate.into(),
+            down: true,
+            union: Some(key_event::Union::Win2winHotkey(
+                (virtual_key << 16) | u32::from(character),
+            )),
+            ..Default::default()
+        };
+        let pressed = [hotkey(0x41u32, 'a')];
+
+        assert!(contains_grab_key(&pressed, &hotkey(0x41, 'A')));
+        assert!(!contains_grab_key(&pressed, &hotkey(0x42, 'a')));
+    }
+
+    #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+    fn holds_grab_key(event: &KeyEvent) -> bool {
+        event.down
+            && !event.press
+            && match event.union {
+                Some(key_event::Union::Chr(_)) | Some(key_event::Union::Win2winHotkey(_)) => true,
+                Some(key_event::Union::ControlKey(key)) => !matches!(
+                    key.enum_value(),
+                    Ok(ControlKey::LockScreen | ControlKey::CtrlAltDel)
+                ),
+                _ => false,
+            }
+    }
+
+    #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+    fn send_grab_key(session: &flutter::FlutterSession, event: KeyEvent) -> bool {
+        let mut message = Message::new();
+        message.set_key_event(event);
+        session.try_send(crate::client::Data::Message(message))
+    }
+
+    #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+    fn send_grab_key_up(session: &flutter::FlutterSession, down: &KeyEvent) {
+        let mut up = down.clone();
+        up.down = false;
+        up.modifiers.retain(|key| {
+            matches!(key.enum_value(), Ok(ControlKey::CapsLock | ControlKey::NumLock))
+        });
+        if let Some(key_event::Union::Win2winHotkey(code)) = up.union {
+            up.set_win2win_hotkey(code & 0xffff_0000);
+        }
+        send_grab_key(session, up);
     }
 
     /// How long after a grab acquisition we suppress Wait from the same session.
@@ -129,6 +314,8 @@ pub mod client {
         if disable_first {
             log::debug!("[grab] handoff: disable_grab before re-grab");
             rdev::disable_grab();
+            #[cfg(feature = "flutter")]
+            clear_relative_mouse_exit_key();
         }
         rdev::enable_grab();
     }
@@ -142,6 +329,8 @@ pub mod client {
         };
         if should_disable {
             rdev::disable_grab();
+            #[cfg(feature = "flutter")]
+            clear_relative_mouse_exit_key();
         }
     }
 
@@ -162,6 +351,7 @@ pub mod client {
         }
         // Serialize transitions so a stale `Wait` from a previous owner cannot
         // clobber a fresh `Run` from a different session window.
+        #[cfg(not(feature = "flutter"))]
         let mut release_after_unlock = None;
         #[cfg(target_os = "linux")]
         let mut run_grab_after_unlock = None;
@@ -171,13 +361,15 @@ pub mod client {
         match state {
             GrabState::Ready => {}
             GrabState::Run => {
-                #[cfg(windows)]
+                #[cfg(all(windows, not(feature = "flutter")))]
                 update_grab_get_key_name(keyboard_mode);
 
                 // Idempotent: if this session already owns the grab, just
                 // refresh the debounce timer (proves the session is still
                 // actively focused) and skip the actual grab call.
                 if gs.owner == Some(session_id) {
+                    #[cfg(all(windows, feature = "flutter"))]
+                    gs.update_unicode_capture(keyboard_mode);
                     gs.last_grab = Some(std::time::Instant::now());
                     // Reset so the next Wait can spawn a fresh deferred-release
                     // timer with an up-to-date snapshot of last_grab.
@@ -202,6 +394,10 @@ pub mod client {
 
                 #[cfg(target_os = "linux")]
                 let had_owner = gs.owner.is_some();
+                #[cfg(feature = "flutter")]
+                gs.release_keys();
+                #[cfg(all(windows, feature = "flutter"))]
+                gs.update_unicode_capture(keyboard_mode);
                 gs.owner = Some(session_id);
                 gs.last_grab = Some(std::time::Instant::now());
                 // Invalidate any in-flight deferred release from the previous
@@ -212,7 +408,7 @@ pub mod client {
                     run_grab_after_unlock = Some(had_owner);
                 }
             }
-            GrabState::Wait => {
+            GrabState::Wait | GrabState::Release => {
                 // Drop stale `Wait` events that do not correspond to the
                 // current grab owner. This prevents a late PointerExit from
                 // session A from releasing session B's freshly acquired grab.
@@ -233,7 +429,7 @@ pub mod client {
                 // A deferred release is scheduled so that a genuine leave within
                 // the debounce window is not permanently lost.
                 #[cfg(target_os = "linux")]
-                if let Some(t) = gs.last_grab {
+                if let Some(t) = gs.last_grab.filter(|_| state == GrabState::Wait) {
                     let elapsed = t.elapsed().as_millis();
                     if elapsed < GRAB_DEBOUNCE_MS {
                         if !gs.deferred_pending {
@@ -244,6 +440,7 @@ pub mod client {
                             gs.deferred_pending = true;
                             let remaining = (GRAB_DEBOUNCE_MS - elapsed) as u64 + 50;
                             let snapshot = gs.last_grab;
+                            #[cfg(not(feature = "flutter"))]
                             let mode = keyboard_mode.to_string();
                             std::thread::spawn(move || {
                                 std::thread::sleep(std::time::Duration::from_millis(remaining));
@@ -251,7 +448,10 @@ pub mod client {
                                     let mut gs = GRAB_STATE.lock().unwrap();
                                     // Release only if no new Run has refreshed the grab since.
                                     if gs.owner == Some(session_id) && gs.last_grab == snapshot {
+                                        #[cfg(not(feature = "flutter"))]
                                         let to_release = take_remote_keys();
+                                        #[cfg(feature = "flutter")]
+                                        gs.release_keys();
                                         gs.deferred_pending = false;
                                         log::debug!(
                                             "[grab] Wait(0x{:x}): deferred release",
@@ -260,7 +460,11 @@ pub mod client {
                                         KEYBOARD_HOOKED.store(false, Ordering::SeqCst);
                                         gs.owner = None;
                                         gs.last_grab = None;
-                                        Some(to_release)
+                                        #[cfg(not(feature = "flutter"))]
+                                        let released = to_release;
+                                        #[cfg(feature = "flutter")]
+                                        let released = ();
+                                        Some(released)
                                     } else {
                                         log::debug!(
                                             "[grab] Wait(0x{:x}): deferred release cancelled (grab refreshed)",
@@ -269,9 +473,10 @@ pub mod client {
                                         None
                                     }
                                 };
-                                if let Some(to_release) = release_keys {
+                                if let Some(_to_release) = release_keys {
                                     disable_grab_if_released();
-                                    release_remote_keys_for_events(&mode, to_release);
+                                    #[cfg(not(feature = "flutter"))]
+                                    release_remote_keys_for_events(&mode, _to_release);
                                 }
                             });
                         } else {
@@ -292,10 +497,15 @@ pub mod client {
                 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
                 KEYBOARD_HOOKED.store(false, Ordering::SeqCst);
 
+                #[cfg(feature = "flutter")]
+                gs.release_keys();
                 gs.owner = None;
                 gs.last_grab = None;
                 gs.deferred_pending = false;
-                release_after_unlock = Some(take_remote_keys());
+                #[cfg(not(feature = "flutter"))]
+                {
+                    release_after_unlock = Some(take_remote_keys());
+                }
                 #[cfg(target_os = "linux")]
                 {
                     disable_after_unlock = true;
@@ -313,11 +523,220 @@ pub mod client {
                 apply_run_grab_if_owner(session_id, disable_first);
             }
         }
+        #[cfg(not(feature = "flutter"))]
         if let Some(to_release) = release_after_unlock {
             release_remote_keys_for_events(keyboard_mode, to_release);
         }
     }
 
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub(super) fn process_grab_event(event: &Event) {
+        #[cfg(feature = "flutter")]
+        {
+            let mut gs = GRAB_STATE.lock().unwrap();
+            #[cfg(any(windows, target_os = "macos"))]
+            if gs.is_released_key(event) {
+                return;
+            }
+            if let Some(session) = gs.session() {
+                gs.process_event(&session, event);
+            }
+        }
+        #[cfg(not(feature = "flutter"))]
+        process_event(&get_keyboard_mode(), event, None);
+    }
+
+    #[cfg(all(feature = "flutter", any(windows, target_os = "macos")))]
+    pub(super) fn observe_consumed_key_up(key: Key) {
+        GRAB_STATE.lock().unwrap().waiting_for_key_up.remove(&key);
+    }
+
+    #[cfg(all(feature = "flutter", windows))]
+    pub fn update_grab_keyboard_mode(session_id: u128, keyboard_mode: &str) {
+        let gs = GRAB_STATE.lock().unwrap();
+        if gs.owner == Some(session_id) {
+            gs.update_unicode_capture(keyboard_mode);
+        }
+    }
+
+    #[cfg(all(test, feature = "flutter", any(target_os = "macos", windows)))]
+    #[test]
+    fn native_grab_handoff_releases_keys_only_on_the_previous_session() {
+        use crate::{client::Data, flutter_ffi::session_enter_or_leave};
+        use hbb_common::tokio::sync::mpsc;
+
+        fn make_session() -> (flutter::FlutterSession, mpsc::UnboundedReceiver<Data>) {
+            let session: flutter::FlutterSession = Arc::default();
+            let (sender, receiver) = mpsc::unbounded_channel();
+            *session.sender.write().unwrap() = Some(sender);
+            session
+                .lc
+                .write()
+                .unwrap()
+                .set_test_keyboard_settings("Windows", "legacy");
+            (session, receiver)
+        }
+
+        fn emit(event_type: EventType) {
+            emit_with_unicode(event_type, None);
+        }
+
+        fn emit_with_unicode(event_type: EventType, name: Option<&str>) {
+            let (key, position_code) = match event_type {
+                EventType::KeyPress(key) | EventType::KeyRelease(key) => match key {
+                    Key::KeyA => (key, 0x1e),
+                    Key::ShiftLeft => (key, 0x2a),
+                    _ => unreachable!(),
+                },
+                _ => unreachable!(),
+            };
+            process_grab_event(&Event {
+                event_type,
+                time: std::time::SystemTime::now(),
+                unicode: name.map(|name| rdev::UnicodeInfo {
+                    name: Some(name.into()),
+                    unicode: name.encode_utf16().collect(),
+                    is_dead: false,
+                }),
+                #[cfg(target_os = "macos")]
+                platform_code: rdev::macos_keycode_from_key(key).unwrap().into(),
+                #[cfg(windows)]
+                platform_code: rdev::win_code_from_key(key).unwrap().into(),
+                position_code,
+                usb_hid: 0,
+                extra_data: 0,
+            });
+        }
+
+        fn key_events(receiver: &mut mpsc::UnboundedReceiver<Data>) -> Vec<KeyEvent> {
+            std::iter::from_fn(|| receiver.try_recv().ok())
+                .map(|data| {
+                    let Data::Message(message) = data else {
+                        panic!("expected keyboard message");
+                    };
+                    assert!(message.has_key_event());
+                    message.key_event().clone()
+                })
+                .collect()
+        }
+
+        fn key_trace(receiver: &mut mpsc::UnboundedReceiver<Data>) -> Vec<(bool, u32)> {
+            key_events(receiver)
+                .into_iter()
+                .map(|event| (event.down, event.chr()))
+                .collect()
+        }
+
+        let a_id = uuid::Uuid::new_v4();
+        let b_id = uuid::Uuid::new_v4();
+        let (a, mut a_keys) = make_session();
+        let (b, mut b_keys) = make_session();
+        let _a_registration = flutter::sessions::register_test_input_session(a_id, a);
+        let _b_registration = flutter::sessions::register_test_input_session(b_id, b.clone());
+        let previous_session = flutter::get_cur_session_id();
+        let was_enabled = IS_RDEV_ENABLED.swap(true, Ordering::SeqCst);
+
+        session_enter_or_leave(a_id, true);
+        emit(EventType::KeyPress(Key::KeyA));
+        emit(EventType::KeyPress(Key::KeyA));
+        flutter::set_cur_session_id(b_id);
+        session_enter_or_leave(b_id, true);
+        session_enter_or_leave(a_id, false);
+        // An OS repeat can arrive in the next window while the physical key is still held.
+        emit(EventType::KeyPress(Key::KeyA));
+        emit(EventType::KeyRelease(Key::KeyA));
+        emit(EventType::KeyPress(Key::KeyA));
+        crate::flutter_ffi::session_release_input(b_id);
+        // macOS and Windows still deliver the up through their global hook while ungrabbed.
+        emit(EventType::KeyRelease(Key::KeyA));
+        session_enter_or_leave(b_id, true);
+        emit(EventType::KeyPress(Key::KeyA));
+        emit(EventType::KeyRelease(Key::KeyA));
+        crate::flutter_ffi::session_release_input(b_id);
+
+        let a_trace = key_trace(&mut a_keys);
+        let b_trace = key_trace(&mut b_keys);
+        let mut modifier_traces = Vec::new();
+        for mode in ["legacy", "translate"] {
+            b.lc.write()
+                .unwrap()
+                .set_test_keyboard_settings("Windows", mode);
+            session_enter_or_leave(a_id, true);
+            emit(EventType::KeyPress(Key::ShiftLeft));
+            session_enter_or_leave(b_id, true);
+            // The OS may still translate a fresh key with A's held Shift.
+            emit_with_unicode(EventType::KeyPress(Key::KeyA), Some("A"));
+            emit(EventType::KeyRelease(Key::ShiftLeft));
+            // Keep the key identity across repeats when the stale Shift is released.
+            emit_with_unicode(EventType::KeyPress(Key::KeyA), Some("a"));
+            emit(EventType::KeyRelease(Key::KeyA));
+            emit_with_unicode(EventType::KeyPress(Key::KeyA), Some("a"));
+            emit(EventType::KeyRelease(Key::KeyA));
+            crate::flutter_ffi::session_release_input(b_id);
+            modifier_traces.push((mode, key_events(&mut a_keys), key_events(&mut b_keys)));
+        }
+
+        b.lc.write()
+            .unwrap()
+            .set_test_keyboard_settings("Windows", "legacy");
+        session_enter_or_leave(b_id, true);
+        emit(EventType::KeyPress(Key::KeyA));
+        b.lc.write()
+            .unwrap()
+            .set_test_keyboard_settings("Windows", "map");
+        #[cfg(windows)]
+        update_grab_keyboard_mode(b_id.as_u128(), "map");
+        emit(EventType::KeyPress(Key::KeyA));
+        emit(EventType::KeyRelease(Key::KeyA));
+        emit(EventType::KeyPress(Key::KeyA));
+        emit(EventType::KeyRelease(Key::KeyA));
+        crate::flutter_ffi::session_release_input(b_id);
+        let mode_trace = key_events(&mut b_keys)
+            .into_iter()
+            .map(|event| (event.mode.enum_value().unwrap(), event.down, event.chr()))
+            .collect::<Vec<_>>();
+
+        IS_RDEV_ENABLED.store(was_enabled, Ordering::SeqCst);
+        flutter::set_cur_session_id(previous_session);
+        let key = 'a' as u32;
+        assert_eq!(
+            mode_trace,
+            [
+                (KeyboardMode::Legacy, true, key),
+                (KeyboardMode::Legacy, true, key),
+                (KeyboardMode::Legacy, false, key),
+                (KeyboardMode::Map, true, 0x1e),
+                (KeyboardMode::Map, false, 0x1e),
+            ]
+        );
+        assert_eq!(
+            (a_trace, b_trace),
+            (
+                vec![(true, key), (true, key), (false, key)],
+                vec![(true, key), (false, key), (true, key), (false, key)],
+            )
+        );
+        for (mode, previous, next) in modifier_traces {
+            assert_eq!(previous.len(), 2, "{mode}: previous session");
+            assert_eq!(previous[0].control_key(), ControlKey::Shift);
+            assert!(previous[0].down && !previous[1].down);
+            assert_eq!(next.len(), if mode == "legacy" { 5 } else { 4 }, "{mode}");
+            for (event, down) in next[..3].iter().zip([true, true, false]) {
+                assert_eq!(event.mode.enum_value(), Ok(KeyboardMode::Map), "{mode}");
+                assert_eq!(event.chr(), 0x1e);
+                assert_eq!(event.down, down);
+            }
+            if mode == "legacy" {
+                assert_eq!(next[3].mode.enum_value(), Ok(KeyboardMode::Legacy));
+                assert_eq!(next[3].chr(), 'a' as u32);
+            } else {
+                assert_eq!(next[3].mode.enum_value(), Ok(KeyboardMode::Translate));
+                assert_eq!(next[3].seq(), "a");
+            }
+        }
+    }
+
+    #[cfg(any(not(feature = "flutter"), target_os = "android", target_os = "ios"))]
     pub fn process_event(keyboard_mode: &str, event: &Event, lock_modes: Option<i32>) {
         let keyboard_mode = get_keyboard_mode_enum(keyboard_mode);
         if is_long_press(&event) {
@@ -335,14 +754,60 @@ pub mod client {
         lock_modes: Option<i32>,
         session: &Session<T>,
     ) {
-        let keyboard_mode = get_keyboard_mode_enum(keyboard_mode);
         if is_long_press(&event) {
             return;
         }
+        let mut modes = session.flutter_key_modes.lock().unwrap();
+        let requested_mode = get_keyboard_mode_enum(keyboard_mode);
+        let keyboard_mode = match event.event_type {
+            EventType::KeyPress(key) => *modes.entry(key).or_insert(requested_mode),
+            EventType::KeyRelease(key) => modes.remove(&key).unwrap_or(requested_mode),
+            _ => requested_mode,
+        };
         let peer = session.peer_platform().to_lowercase();
         for key_event in event_to_key_events(peer, &event, keyboard_mode, lock_modes) {
             session.send_key_event(&key_event);
         }
+    }
+
+    #[cfg(all(test, feature = "flutter", any(target_os = "macos", windows)))]
+    #[test]
+    fn flutter_repeats_and_release_use_the_mode_from_key_down() {
+        use crate::client::Data;
+        use hbb_common::tokio::sync::mpsc;
+
+        let session = flutter::FlutterSession::default();
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        *session.sender.write().unwrap() = Some(sender);
+        session
+            .lc
+            .write()
+            .unwrap()
+            .set_test_keyboard_settings("Windows", "map");
+
+        let down_arrow = 0x51;
+        session.handle_flutter_key_event("map", "", down_arrow, 0, true);
+        session.handle_flutter_key_event("legacy", "", down_arrow, 0, true);
+        session.handle_flutter_key_event("legacy", "", down_arrow, 0, false);
+        session.handle_flutter_key_event("legacy", "", down_arrow, 0, true);
+        let events: Vec<_> = std::iter::from_fn(|| receiver.try_recv().ok())
+            .map(|data| {
+                let Data::Message(message) = data else {
+                    panic!("expected keyboard message");
+                };
+                let event = message.key_event();
+                (event.mode.enum_value().unwrap(), event.down)
+            })
+            .collect();
+        assert_eq!(
+            events,
+            [
+                (KeyboardMode::Map, true),
+                (KeyboardMode::Map, true),
+                (KeyboardMode::Map, false),
+                (KeyboardMode::Legacy, true),
+            ]
+        );
     }
 
     pub fn get_modifiers_state(
@@ -424,12 +889,6 @@ pub mod client {
         key_event
     }
 
-    #[inline]
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    pub fn lock_screen() {
-        send_key_event(&event_lock_screen());
-    }
-
     pub fn event_ctrl_alt_del() -> KeyEvent {
         let mut key_event = KeyEvent::new();
         if get_peer_platform() == "Windows" {
@@ -442,12 +901,6 @@ pub mod client {
         }
         key_event.mode = KeyboardMode::Legacy.into();
         key_event
-    }
-
-    #[inline]
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    pub fn ctrl_alt_del() {
-        send_key_event(&event_ctrl_alt_del());
     }
 }
 
@@ -467,14 +920,9 @@ static mut IS_0X021D_DOWN: bool = false;
 #[cfg(target_os = "macos")]
 static mut IS_LEFT_OPTION_DOWN: bool = false;
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(all(not(feature = "flutter"), not(any(target_os = "android", target_os = "ios"))))]
 fn get_keyboard_mode() -> String {
-    #[cfg(not(feature = "flutter"))]
     if let Some(session) = CUR_SESSION.lock().unwrap().as_ref() {
-        return session.get_keyboard_mode();
-    }
-    #[cfg(feature = "flutter")]
-    if let Some(session) = flutter::get_cur_session() {
         return session.get_keyboard_mode();
     }
     "legacy".to_string()
@@ -537,12 +985,6 @@ fn notify_exit_relative_mouse_mode() {
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 #[inline]
 fn can_exit_relative_mouse_mode_from_grab_loop() -> bool {
-    // Only process exit shortcuts when relative mouse mode is actually active.
-    // This prevents blocking Ctrl+Alt (or Cmd+G) when not in relative mouse mode.
-    if !RELATIVE_MOUSE_MODE_ACTIVE.load(Ordering::SeqCst) {
-        return false;
-    }
-
     let Some(session) = flutter::get_cur_session() else {
         return false;
     };
@@ -569,44 +1011,34 @@ fn can_exit_relative_mouse_mode_from_grab_loop() -> bool {
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 #[inline]
 fn should_block_relative_mouse_shortcut(key: Key, is_press: bool) -> bool {
-    if !KEYBOARD_HOOKED.load(Ordering::SeqCst) {
+    let mut exit_key = RELATIVE_MOUSE_EXIT_KEY.lock().unwrap();
+    if *exit_key == Some(key) {
+        if !is_press {
+            *exit_key = None;
+        }
+        return true;
+    }
+
+    if !is_press
+        || exit_key.is_some()
+        || !KEYBOARD_HOOKED.load(Ordering::SeqCst)
+        || !RELATIVE_MOUSE_MODE_ACTIVE.load(Ordering::SeqCst)
+        || !is_exit_relative_mouse_shortcut(key)
+        || !can_exit_relative_mouse_mode_from_grab_loop()
+    {
         return false;
     }
 
-    // Determine which key to track for key-up blocking based on platform
-    #[cfg(target_os = "macos")]
-    let is_tracked_key = key == Key::KeyG;
-    #[cfg(not(target_os = "macos"))]
-    let is_tracked_key = key == Key::ControlLeft
-        || key == Key::ControlRight
-        || key == Key::Alt
-        || key == Key::AltGr;
+    *exit_key = Some(key);
+    drop(exit_key);
+    notify_exit_relative_mouse_mode();
+    true
+}
 
-    // Block key up if key down was blocked (to avoid orphan key up event on remote).
-    // This must be checked before clearing the flag below.
-    if is_tracked_key && !is_press && EXIT_SHORTCUT_KEY_DOWN.swap(false, Ordering::SeqCst) {
-        return true;
-    }
-
-    // Exit relative mouse mode shortcuts:
-    // - macOS: Cmd+G
-    // - Windows/Linux: Ctrl+Alt
-    // Guard it to supported/eligible sessions to avoid blocking the chord unexpectedly.
-    if is_exit_relative_mouse_shortcut(key) {
-        if !can_exit_relative_mouse_mode_from_grab_loop() {
-            return false;
-        }
-        if is_press {
-            // Only trigger exit on transition from "not pressed" to "pressed".
-            // This prevents retriggering on OS key-repeat.
-            if !EXIT_SHORTCUT_KEY_DOWN.swap(true, Ordering::SeqCst) {
-                notify_exit_relative_mouse_mode();
-            }
-        }
-        return true;
-    }
-
-    false
+#[cfg(all(feature = "flutter", target_os = "linux"))]
+fn clear_relative_mouse_exit_key() {
+    // X11 stops delivering releases when the keyboard is ungrabbed.
+    *RELATIVE_MOUSE_EXIT_KEY.lock().unwrap() = None;
 }
 
 fn start_grab_loop() {
@@ -624,11 +1056,20 @@ fn start_grab_loop() {
 
             #[cfg(feature = "flutter")]
             if should_block_relative_mouse_shortcut(key, is_press) {
+                if !is_press {
+                    client::observe_consumed_key_up(key);
+                }
                 return None;
             }
 
-            let res = if KEYBOARD_HOOKED.load(Ordering::SeqCst) {
-                client::process_event(&get_keyboard_mode(), &event, None);
+            let hooked = KEYBOARD_HOOKED.load(Ordering::SeqCst);
+            // These global hooks still observe releases when no window owns the grab.
+            #[cfg(feature = "flutter")]
+            if !hooked && !is_press {
+                client::process_grab_event(&event);
+            }
+            let res = if hooked {
+                client::process_grab_event(&event);
                 if is_press {
                     None
                 } else {
@@ -694,7 +1135,7 @@ fn start_grab_loop() {
                 if should_block_relative_mouse_shortcut(key, is_press) {
                     return None;
                 }
-                client::process_event(&get_keyboard_mode(), &event, None);
+                client::process_grab_event(&event);
             }
             None
         }
@@ -729,11 +1170,13 @@ pub fn is_long_press(event: &Event) -> bool {
     return false;
 }
 
+#[cfg(any(not(feature = "flutter"), target_os = "android", target_os = "ios"))]
 fn take_remote_keys() -> HashMap<Key, Event> {
     let mut to_release = TO_RELEASE.lock().unwrap();
     std::mem::take(&mut *to_release)
 }
 
+#[cfg(any(not(feature = "flutter"), target_os = "android", target_os = "ios"))]
 fn release_remote_keys_for_events(keyboard_mode: &str, to_release: HashMap<Key, Event>) {
     for (key, mut event) in to_release.into_iter() {
         event.event_type = EventType::KeyRelease(key);
@@ -750,6 +1193,7 @@ fn release_remote_keys_for_events(keyboard_mode: &str, to_release: HashMap<Key, 
 }
 
 #[allow(dead_code)]
+#[cfg(any(not(feature = "flutter"), target_os = "android", target_os = "ios"))]
 pub fn release_remote_keys(keyboard_mode: &str) {
     // todo!: client quit suddenly, how to release keys?
     release_remote_keys_for_events(keyboard_mode, take_remote_keys());
@@ -919,20 +1363,16 @@ pub fn convert_numpad_keys(key: Key) -> Key {
     }
 }
 
+fn set_modifier_state(key: Key, pressed: bool) {
+    if let Some(state) = MODIFIERS_STATE.lock().unwrap().get_mut(&key) {
+        *state = pressed;
+    }
+}
+
 fn update_modifiers_state(event: &Event) {
-    // for mouse
-    let mut keys = MODIFIERS_STATE.lock().unwrap();
     match event.event_type {
-        EventType::KeyPress(k) => {
-            if keys.contains_key(&k) {
-                keys.insert(k, true);
-            }
-        }
-        EventType::KeyRelease(k) => {
-            if keys.contains_key(&k) {
-                keys.insert(k, false);
-            }
-        }
+        EventType::KeyPress(key) => set_modifier_state(key, true),
+        EventType::KeyRelease(key) => set_modifier_state(key, false),
         _ => {}
     };
 }
@@ -947,6 +1387,7 @@ pub fn event_to_key_events(
 
     update_modifiers_state(event);
 
+    #[cfg(any(not(feature = "flutter"), target_os = "android", target_os = "ios"))]
     match event.event_type {
         EventType::KeyPress(key) => {
             TO_RELEASE.lock().unwrap().insert(key, event.clone());
@@ -966,7 +1407,7 @@ pub fn event_to_key_events(
         _ => {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
-                legacy_keyboard_mode(event, key_event)
+                legacy_keyboard_mode(&peer, event, key_event)
             }
             #[cfg(any(target_os = "android", target_os = "ios"))]
             {
@@ -990,6 +1431,7 @@ pub fn event_to_key_events(
     key_events
 }
 
+#[cfg(any(not(feature = "flutter"), target_os = "android", target_os = "ios"))]
 pub fn send_key_event(key_event: &KeyEvent) {
     #[cfg(not(feature = "flutter"))]
     if let Some(session) = CUR_SESSION.lock().unwrap().as_ref() {
@@ -1015,7 +1457,7 @@ pub fn get_peer_platform() -> String {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn legacy_keyboard_mode(event: &Event, mut key_event: KeyEvent) -> Vec<KeyEvent> {
+pub fn legacy_keyboard_mode(peer: &str, event: &Event, mut key_event: KeyEvent) -> Vec<KeyEvent> {
     let mut events = Vec::new();
     // legacy mode(0): Generate characters locally, look for keycode on other side.
     let (mut key, down_or_up) = match event.event_type {
@@ -1026,8 +1468,7 @@ pub fn legacy_keyboard_mode(event: &Event, mut key_event: KeyEvent) -> Vec<KeyEv
         }
     };
 
-    let peer = get_peer_platform();
-    let is_win = peer == "Windows";
+    let is_win = peer == OS_LOWER_WINDOWS;
     if is_win {
         key = convert_numpad_keys(key);
     }
@@ -1099,7 +1540,9 @@ pub fn legacy_keyboard_mode(event: &Event, mut key_event: KeyEvent) -> Vec<KeyEv
         Key::UpArrow => Some(ControlKey::UpArrow),
         Key::Delete => {
             if is_win && ctrl && alt {
-                client::ctrl_alt_del();
+                key_event.set_control_key(ControlKey::CtrlAltDel);
+                key_event.down = true;
+                events.push(key_event);
                 return events;
             }
             Some(ControlKey::Delete)
@@ -1224,7 +1667,7 @@ pub fn legacy_keyboard_mode(event: &Event, mut key_event: KeyEvent) -> Vec<KeyEv
         }
         if chr != '\0' {
             if chr == 'l' && is_win && command {
-                client::lock_screen();
+                events.push(client::event_lock_screen());
                 return events;
             }
             key_event.set_chr(chr as _);
@@ -1598,7 +2041,7 @@ pub mod input_source {
             crate::flutter_ffi::session_enter_or_leave(session_id, true);
         } else if input_source == CONFIG_INPUT_SOURCE_2 {
             // No need to stop grab loop.
-            crate::flutter_ffi::session_enter_or_leave(session_id, false);
+            crate::flutter_ffi::session_release_input(session_id);
             super::IS_RDEV_ENABLED.store(false, super::Ordering::SeqCst);
         }
         set_local_option(CONFIG_OPTION_INPUT_SOURCE.to_string(), input_source);

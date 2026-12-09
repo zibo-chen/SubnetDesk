@@ -189,7 +189,7 @@ class RelativeMouseModel {
   // Windows/Linux: Ctrl+Alt - track whichever modifier was pressed last
   // When key down is blocked (shortcut triggered), we also need to block
   // the corresponding key up to avoid orphan key up events being sent to remote.
-  bool _exitShortcutKeyDown = false;
+  PhysicalKeyboardKey? _exitShortcutKey;
 
   // Callback to cancel external throttle timer when relative mouse mode is disabled.
   VoidCallback? onDisabled;
@@ -230,12 +230,8 @@ class RelativeMouseModel {
   /// Exit shortcuts (only work when relative mouse mode is active):
   /// - macOS: Cmd+G
   /// - Windows/Linux: Ctrl+Alt (any order - triggered when both are pressed)
-  ///
-  /// [logicalKey] - the logical key of the event
-  /// [isKeyUp] - whether the event is a key up event
-  /// [isKeyDown] - whether the event is a key down event
-  /// [ctrlPressed], [altPressed], [commandPressed] - modifier states
   bool _handleExitShortcut({
+    required PhysicalKeyboardKey physicalKey,
     required LogicalKeyboardKey logicalKey,
     required bool isKeyUp,
     required bool isKeyDown,
@@ -243,45 +239,41 @@ class RelativeMouseModel {
     required bool altPressed,
     required bool commandPressed,
   }) {
-    if (!isDesktop || !keyboardPerm() || isViewCamera()) return false;
-
-    // Only handle exit shortcuts when relative mouse mode is active
-    if (!enabled.value) return false;
-
-    // Block key up if key down was blocked (to avoid orphan key up event on remote).
-    if (isKeyUp && _exitShortcutKeyDown) {
-      _exitShortcutKeyDown = false;
-      return true;
-    }
-
-    if (!isKeyDown) return false;
-
-    // macOS: Cmd+G to exit
-    if (isMacOS) {
-      final isGKey = logicalKey == LogicalKeyboardKey.keyG;
-      if (isGKey && commandPressed) {
-        _exitShortcutKeyDown = true;
-        setRelativeMouseMode(false);
+    if (_exitShortcutKey == physicalKey) {
+      if (isKeyUp) {
+        _exitShortcutKey = null;
         return true;
       }
+      if (!isKeyDown) return true;
+      // A fresh press can arrive after focus changed and its release was lost.
+      _exitShortcutKey = null;
+    }
+
+    if (!isDesktop ||
+        !keyboardPerm() ||
+        isViewCamera() ||
+        !enabled.value ||
+        !isKeyDown ||
+        _exitShortcutKey != null) {
       return false;
     }
 
     // Windows/Linux: Ctrl+Alt to exit
     // Triggered when both modifiers are pressed (check on either Ctrl or Alt key down)
-    final isCtrlKey = logicalKey == LogicalKeyboardKey.controlLeft ||
+    final isCtrlKey =
+        logicalKey == LogicalKeyboardKey.controlLeft ||
         logicalKey == LogicalKeyboardKey.controlRight;
-    final isAltKey = logicalKey == LogicalKeyboardKey.altLeft ||
+    final isAltKey =
+        logicalKey == LogicalKeyboardKey.altLeft ||
         logicalKey == LogicalKeyboardKey.altRight;
 
-    // When Ctrl is pressed and Alt is already down, or vice versa
-    if ((isCtrlKey && altPressed) || (isAltKey && ctrlPressed)) {
-      _exitShortcutKeyDown = true;
-      setRelativeMouseMode(false);
-      return true;
-    }
-
-    return false;
+    final exits = isMacOS
+        ? logicalKey == LogicalKeyboardKey.keyG && commandPressed
+        : (isCtrlKey && altPressed) || (isAltKey && ctrlPressed);
+    if (!exits) return false;
+    _exitShortcutKey = physicalKey;
+    setRelativeMouseMode(false);
+    return true;
   }
 
   bool handleKeyEvent(
@@ -292,6 +284,7 @@ class RelativeMouseModel {
     required bool commandPressed,
   }) {
     return _handleExitShortcut(
+      physicalKey: e.physicalKey,
       logicalKey: e.logicalKey,
       isKeyUp: e is KeyUpEvent,
       isKeyDown: e is KeyDownEvent,
@@ -306,9 +299,10 @@ class RelativeMouseModel {
   bool handleRawKeyEvent(RawKeyEvent e) {
     final modifiers = e.data;
     return _handleExitShortcut(
+      physicalKey: e.physicalKey,
       logicalKey: e.logicalKey,
       isKeyUp: e is RawKeyUpEvent,
-      isKeyDown: e is RawKeyDownEvent,
+      isKeyDown: e is RawKeyDownEvent && !e.repeat,
       ctrlPressed: modifiers.isControlPressed,
       altPressed: modifiers.isAltPressed,
       commandPressed: modifiers.isMetaPressed,
@@ -1018,7 +1012,6 @@ class RelativeMouseModel {
     _skipNextMouseMove = false;
     setPointerInsideImage(false);
     _cursorClipApplied = false;
-    _exitShortcutKeyDown = false;
   }
 
   /// Core cleanup logic shared by [_disableWithCleanup] and [dispose].
@@ -1058,6 +1051,7 @@ class RelativeMouseModel {
     _disposed = true;
 
     _performCleanupCore();
+    _exitShortcutKey = null;
     _imageWidgetSize = null;
     _lastToggle = null;
     // Set enabled to false BEFORE calling onDisabled, consistent with _disableWithCleanup().

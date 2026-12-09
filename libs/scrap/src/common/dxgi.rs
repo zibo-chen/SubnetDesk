@@ -17,9 +17,13 @@ pub struct Capturer {
 
 impl Capturer {
     pub fn new(display: Display) -> io::Result<Capturer> {
+        Self::new_with_gdi(display, false)
+    }
+
+    pub fn new_with_gdi(display: Display, force_gdi: bool) -> io::Result<Capturer> {
         let width = display.width();
         let height = display.height();
-        let inner = dxgi::Capturer::new(display.0)?;
+        let inner = dxgi::Capturer::new_with_gdi(display.0, force_gdi)?;
         Ok(Capturer {
             inner,
             width,
@@ -127,48 +131,28 @@ impl Display {
     }
 
     pub fn all() -> io::Result<Vec<Display>> {
-        let displays_gdi = dxgi::Displays::get_from_gdi()
-            .drain(..)
-            .map(Display)
-            .collect::<Vec<_>>();
+        let (displays_gdi, excluded) = dxgi::Displays::get_from_gdi();
+        let mut displays_dxgi = Self::all_().unwrap_or_default();
+        let mut displays = Vec::with_capacity(displays_gdi.len().max(displays_dxgi.len()));
 
-        let displays_dxgi = Self::all_().unwrap_or(Default::default());
-
-        // Return gdi displays if dxgi is not supported
-        if displays_dxgi.is_empty() {
-            println!("Display got from gdi");
-            return Ok(displays_gdi);
+        // DXGI can report the previous desktop geometry during a transition.
+        // Keep GDI's current geometry until DXGI agrees, retaining the GDI order.
+        for display in displays_gdi.into_iter().map(Display) {
+            let name = display.0.name();
+            let area = (display.origin(), display.width(), display.height());
+            let matching_dxgi = displays_dxgi.iter().position(|candidate| {
+                candidate.0.name() == name
+                    && (candidate.origin(), candidate.width(), candidate.height()) == area
+            });
+            let matching_dxgi = matching_dxgi.map(|index| displays_dxgi.remove(index));
+            // Ignore any other DXGI snapshot of this output.
+            displays_dxgi.retain(|candidate| candidate.0.name() != name);
+            displays.push(matching_dxgi.unwrap_or(display));
         }
-
-        // Return dxgi displays if length is not equal
-        if displays_dxgi.len() != displays_gdi.len() {
-            return Ok(displays_dxgi);
-        }
-
-        // Check if names are equal
-        let names_gdi = displays_gdi.iter().map(|d| d.name()).collect::<Vec<_>>();
-        let names_dxgi = displays_dxgi.iter().map(|d| d.name()).collect::<Vec<_>>();
-        for name in names_gdi.iter() {
-            if !names_dxgi.contains(name) {
-                return Ok(displays_dxgi);
-            }
-        }
-
-        // Reorder displays from dxgi
-        let mut displays_dxgi = displays_dxgi;
-        let mut displays_dxgi_ordered = Vec::new();
-        for name in names_gdi.iter() {
-            let pos = match displays_dxgi.iter().position(|d| d.name() == *name) {
-                Some(pos) => pos,
-                None => {
-                    // unreachable!
-                    0
-                }
-            };
-            displays_dxgi_ordered.push(displays_dxgi.remove(pos));
-        }
-
-        Ok(displays_dxgi_ordered)
+        // DXGI may still list a display after GDI reports it detached.
+        displays_dxgi.retain(|display| !excluded.iter().any(|name| name == display.0.name()));
+        displays.append(&mut displays_dxgi);
+        Ok(displays)
     }
 
     fn all_() -> io::Result<Vec<Display>> {
@@ -193,6 +177,10 @@ impl Display {
 
     pub fn is_online(&self) -> bool {
         self.0.is_online()
+    }
+
+    pub fn is_gdi_only(&self) -> bool {
+        self.0.is_gdi_only()
     }
 
     pub fn origin(&self) -> (i32, i32) {

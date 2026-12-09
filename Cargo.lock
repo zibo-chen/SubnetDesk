@@ -6895,6 +6895,7 @@ dependencies = [
  "serde_repr",
  "sha2",
  "shutdown_hooks",
+ "socket2 0.6.5",
  "softbuffer",
  "sys-locale",
  "system_shutdown",
@@ -6903,6 +6904,7 @@ dependencies = [
  "terminfo",
  "termios 0.3.3",
  "tiny-skia",
+ "tokio-socks",
  "tower-http",
  "ttf-parser",
  "url",
@@ -8259,6 +8261,18 @@ checksum = "0c7bc40d0e5a97695bb96e27995cd3a08538541b0a846f65bba7a359f36700d4"
 dependencies = [
  "rustls",
  "rustls-pki-types",
+ "tokio",
+]
+
+[[package]]
+name = "tokio-socks"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7e2948f60dbe26b35f2c7fb74ac2854c1fddded0fe9d7548fcc674a246f7615"
+dependencies = [
+ "either",
+ "futures-util",
+ "thiserror 1.0.61",
  "tokio",
 ]
 

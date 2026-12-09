@@ -448,16 +448,7 @@ impl KeyboardControllable for Enigo {
     }
 
     fn key_down(&mut self, key: Key) -> crate::ResultType {
-        let code = self.key_to_keycode(key);
-        if code == u16::MAX {
-            return Err("".into());
-        }
-        if let Some(src) = self.event_source.as_ref() {
-            if let Ok(event) = CGEvent::new_keyboard_event(src.clone(), code, true) {
-                self.post(event, Some(code));
-            }
-        }
-        Ok(())
+        self.press_key(key, false)
     }
 
     fn key_up(&mut self, key: Key) {
@@ -476,6 +467,27 @@ impl KeyboardControllable for Enigo {
 }
 
 impl Enigo {
+    /// Posts an autorepeat for a key that is already held down.
+    pub fn key_repeat(&mut self, key: Key) -> crate::ResultType {
+        self.press_key(key, true)
+    }
+
+    fn press_key(&mut self, key: Key, repeated: bool) -> crate::ResultType {
+        let code = self.key_to_keycode(key);
+        if code == u16::MAX {
+            return Err("".into());
+        }
+        if let Some(src) = self.event_source.as_ref() {
+            if let Ok(event) = CGEvent::new_keyboard_event(src.clone(), code, true) {
+                if repeated {
+                    event.set_integer_value_field(EventField::KEYBOARD_EVENT_AUTOREPEAT, 1);
+                }
+                self.post(event, Some(code));
+            }
+        }
+        Ok(())
+    }
+
     fn pressed_buttons() -> usize {
         if let Some(ns_event) = Class::get("NSEvent") {
             unsafe { msg_send![ns_event, pressedMouseButtons] }

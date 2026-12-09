@@ -2,7 +2,6 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_gpu_texture_renderer/flutter_gpu_texture_renderer.dart';
-import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:get/get.dart';
@@ -210,11 +209,11 @@ class TextureModel {
     debugPrint("setTextureType: display=$display, isGpuTexture=$gpuTexture");
     ensureControl(display);
     _control[display]?.setTextureType(gpuTexture: gpuTexture);
-    // For versions that do not support multiple displays, the display parameter is always 0, need set type of current display
+    // Older peers report texture type for display 0, even when another display is selected.
     final ffi = parent.target;
     if (ffi == null) return;
     if (!ffi.ffiModel.pi.isSupportMultiDisplay) {
-      final currentDisplay = CurrentDisplayState.find(ffi.id).value;
+      final currentDisplay = ffi.ffiModel.pi.currentDisplay;
       if (currentDisplay != display) {
         debugPrint(
             "setTextureType: currentDisplay=$currentDisplay, isGpuTexture=$gpuTexture");
@@ -257,29 +256,32 @@ class TextureModel {
     }
 
     tryRemoveTexture(int idx) {
-      _control.remove(idx);
-      if (_pixelbufferRenderTextures.containsKey(idx)) {
-        unawaited(_pixelbufferRenderTextures[idx]!.destroy(ffi));
-        _pixelbufferRenderTextures.remove(idx);
+      _control.remove(idx)?.textureID.value = -1;
+      final pixelbuffer = _pixelbufferRenderTextures.remove(idx);
+      if (pixelbuffer != null) {
+        unawaited(pixelbuffer.destroy(ffi));
       }
-      if (_gpuRenderTextures.containsKey(idx)) {
-        unawaited(_gpuRenderTextures[idx]!.destroy(ffi));
-        _gpuRenderTextures.remove(idx);
+      final gpu = _gpuRenderTextures.remove(idx);
+      if (gpu != null) {
+        unawaited(gpu.destroy(ffi));
       }
     }
 
-    if (curDisplay == kAllDisplayValue) {
-      final displays = ffi.ffiModel.pi.getCurDisplays();
-      for (var i = 0; i < displays.length; i++) {
-        tryCreateTexture(i);
-      }
-    } else {
-      tryCreateTexture(curDisplay);
-      for (var i = 0; i < ffi.ffiModel.pi.displays.length; i++) {
-        if (i != curDisplay) {
-          tryRemoveTexture(i);
-        }
-      }
+    final displayCount = ffi.ffiModel.pi.displays.length;
+    final selected = curDisplay == kAllDisplayValue
+        ? {for (var index = 0; index < displayCount; index++) index}
+        : {curDisplay};
+    final registered = {
+      ..._control.keys,
+      ..._pixelbufferRenderTextures.keys,
+      ..._gpuRenderTextures.keys,
+    };
+    // A removed monitor no longer has an index in the current display list.
+    for (final index in registered.difference(selected)) {
+      tryRemoveTexture(index);
+    }
+    for (final index in selected) {
+      tryCreateTexture(index);
     }
   }
 

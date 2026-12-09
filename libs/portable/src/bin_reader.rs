@@ -1,7 +1,7 @@
 use std::{
     fs::{self},
-    io::{Cursor, Read},
-    path::Path,
+    io::{self, Cursor, Read},
+    path::{Path, PathBuf},
 };
 
 #[cfg(windows)]
@@ -33,6 +33,21 @@ impl Default for BinaryReader {
     }
 }
 
+pub(crate) fn unpack_path_exists(path: &Path) -> io::Result<bool> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if metadata.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Portable archive path is redirected: {}", path.display()),
+        ));
+    }
+    Ok(true)
+}
+
 impl BinaryData {
     fn decompress(&self) -> std::io::Result<Vec<u8>> {
         let cursor = Cursor::new(self.raw);
@@ -42,26 +57,38 @@ impl BinaryData {
         Ok(buf)
     }
 
-    pub fn write_to_file(&self, prefix: &Path) -> std::io::Result<()> {
+    pub fn unpack_path(&self, prefix: &Path) -> io::Result<PathBuf> {
         use std::path::Component;
         let normalized = self.path.replace('\\', "/");
         let relative = Path::new(&normalized);
         // generate.py stores paths with a leading ./ (or .\ on Windows).
-        if relative.components().any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
-            || !relative.components().any(|part| matches!(part, Component::Normal(_)))
+        if relative
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
+            || !relative
+                .components()
+                .any(|part| matches!(part, Component::Normal(_)))
             || normalized.contains(':')
         {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid portable archive path"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid portable archive path",
+            ));
         }
-        let p = prefix.join(relative);
-        if let Some(parent) = p.parent() {
-            if !parent.exists() {
-                fs::create_dir_all(parent)?;
-            }
+        let mut directory = prefix.to_path_buf();
+        for component in relative.parent().into_iter().flat_map(Path::components) {
+            directory.push(component);
+            unpack_path_exists(&directory)?;
         }
-        if p.exists() {
+        let destination = prefix.join(relative);
+        unpack_path_exists(&destination)?;
+        Ok(destination)
+    }
+
+    pub fn write_to_file(&self, destination: &Path) -> io::Result<()> {
+        if unpack_path_exists(destination)? {
             // check md5
-            let f = fs::read(&p)?;
+            let f = fs::read(destination)?;
             let digest = format!("{:x}", md5::compute(&f));
             let md5_record = String::from_utf8_lossy(self.md5_code);
             if digest == md5_record {
@@ -69,11 +96,14 @@ impl BinaryData {
                 println!("skip {}", &self.path);
                 return Ok(());
             } else {
-                println!("writing {}", p.display());
+                println!("writing {}", destination.display());
                 println!("{} -> {}", md5_record, digest)
             }
         }
-        fs::write(p, self.decompress()?)
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(destination, self.decompress()?)
     }
 }
 
@@ -93,7 +123,8 @@ mod tests {
                 raw,
                 path: path.to_owned(),
             };
-            file.write_to_file(&root).unwrap();
+            let destination = file.unpack_path(&root).unwrap();
+            file.write_to_file(&destination).unwrap();
             assert_eq!(fs::read(root.join(path.replace('\\', "/"))).unwrap(), b"hello");
         }
         fs::remove_dir_all(root).unwrap();
@@ -111,7 +142,9 @@ mod tests {
                 path: path.to_owned(),
             };
             assert_eq!(
-                file.write_to_file(std::path::Path::new("unused")).unwrap_err().kind(),
+                file.unpack_path(std::path::Path::new("unused"))
+                    .unwrap_err()
+                    .kind(),
                 ErrorKind::InvalidData,
                 "{path:?}",
             );
@@ -179,7 +212,7 @@ impl BinaryReader {
 
         let exe_path = prefix.join(&self.exe);
         if exe_path.exists() {
-            if let Ok(f) = File::open(exe_path) {
+            if let Ok(f) = fs::File::open(exe_path) {
                 if let Ok(meta) = f.metadata() {
                     let mut permissions = meta.permissions();
                     permissions.set_mode(0o755);

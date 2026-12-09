@@ -1,0 +1,19 @@
+[Unit]
+Description=SubnetDesk experimental Wayland greeter host for %I
+Requires=subnetdesk-wayland-drm.service
+PartOf=subnetdesk-wayland-drm.service
+After=subnetdesk-wayland-drm.service
+
+[Service]
+User=%i
+StateDirectory=subnetdesk-wayland-greeter-%i
+StateDirectoryMode=0700
+Environment=SUBNETDESK_DATA_DIR=/var/lib/subnetdesk-wayland-greeter-%i
+Environment=RUSTDESK_FORCED_DISPLAY_SERVER=wayland
+ExecStart=/usr/share/subnetdesk/subnetdesk --wayland-greeter-host
+Restart=always
+RestartSec=3s
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

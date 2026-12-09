@@ -320,14 +320,59 @@ static TEMP_IGNORE_DISPLAYS_CHANGED: AtomicBool = AtomicBool::new(false);
 struct SyncDisplaysInfo {
     displays: Vec<DisplayInfo>,
     is_synced: bool,
+    #[cfg(any(windows, test))]
+    capture_generation: u64,
+    #[cfg(any(windows, test))]
+    session_state: crate::platform::CaptureSessionState,
+    #[cfg(any(windows, test))]
+    capture_paths: Option<Vec<crate::platform::CaptureDisplayPath>>,
+    #[cfg(any(windows, test))]
+    gdi_only_displays: Vec<bool>,
 }
 
 impl SyncDisplaysInfo {
+    #[cfg(any(windows, test))]
+    fn observe_capture_paths(&mut self, paths: Option<Vec<crate::platform::CaptureDisplayPath>>) {
+        let Some(mut paths) = paths else {
+            return;
+        };
+        paths.sort_unstable();
+        // Capture can start before Windows exposes the display paths.
+        if self.capture_paths.as_ref() != Some(&paths) {
+            self.capture_generation = self.capture_generation.wrapping_add(1);
+        }
+        self.capture_paths = Some(paths);
+    }
+
+    #[cfg(any(windows, test))]
+    fn observe_capture_backends(&mut self, gdi_only_displays: Vec<bool>) {
+        if self.gdi_only_displays != gdi_only_displays {
+            self.gdi_only_displays = gdi_only_displays;
+            self.capture_generation = self.capture_generation.wrapping_add(1);
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    fn observe_session_state(&mut self, next: crate::platform::CaptureSessionState) {
+        if self.session_state.observe(next) {
+            self.capture_generation = self.capture_generation.wrapping_add(1);
+        }
+    }
+
     fn check_changed(&mut self, displays: &[DisplayInfo]) {
         if self.displays.as_slice() == displays {
             return;
         }
 
+        #[cfg(any(windows, test))]
+        if self.displays.len() != displays.len()
+            || self.displays.iter().zip(displays).any(|(old, new)| {
+                (&old.name, old.x, old.y, old.width, old.height, old.online)
+                    != (&new.name, new.x, new.y, new.width, new.height, new.online)
+            })
+        {
+            self.capture_generation = self.capture_generation.wrapping_add(1);
+        }
         self.displays = displays.to_vec();
         if !TEMP_IGNORE_DISPLAYS_CHANGED.load(Ordering::Relaxed) {
             self.is_synced = false;
@@ -451,11 +496,11 @@ pub fn new() -> GenericService {
     svc.sp
 }
 
-fn displays_to_msg(displays: Vec<DisplayInfo>) -> Message {
+pub(super) fn displays_to_msg(displays: Vec<DisplayInfo>) -> Message {
     let mut pi = PeerInfo {
         ..Default::default()
     };
-    pi.displays = displays.clone();
+    pi.displays = displays;
 
     #[cfg(windows)]
     {
@@ -612,6 +657,11 @@ pub(super) fn get_display_info(idx: usize) -> Option<DisplayInfo> {
     SYNC_DISPLAYS.lock().unwrap().displays.get(idx).cloned()
 }
 
+#[cfg(windows)]
+pub(super) fn capture_generation() -> u64 {
+    SYNC_DISPLAYS.lock().unwrap().capture_generation
+}
+
 // True when at least one advertised (synced) display is NOT served by the DRM/KMS capture path,
 // i.e. a mixed DRM + PipeWire session. The cursor service (platform::linux::get_cursor /
 // get_cursor_data) uses this to decide whether a hidden DRM hardware-cursor sentinel is
@@ -669,7 +719,8 @@ pub(super) fn update_sync_displays(all: &Vec<Display>) -> Vec<DisplayInfo> {
     let use_logical_scale = !is_x11()
         && crate::is_server()
         && wayland_has_compositor()
-        && scrap::wayland::display::get_displays().displays.len() > 1;    let displays = all
+        && scrap::wayland::display::get_displays().displays.len() > 1;
+    let displays = all
         .iter()
         .map(|d| {
             let display_name = d.name();
@@ -705,7 +756,22 @@ pub(super) fn update_sync_displays(all: &Vec<Display>) -> Vec<DisplayInfo> {
             }
         })
         .collect::<Vec<DisplayInfo>>();
-    SYNC_DISPLAYS.lock().unwrap().check_changed(&displays);
+    #[cfg(windows)]
+    let capture_paths = match crate::platform::windows::capture_display_paths() {
+        Ok(paths) => paths,
+        Err(error) => {
+            // Display configuration is not always accessible in RDP sessions.
+            log::trace!("Cannot read Windows capture paths: {error}");
+            None
+        }
+    };
+    let mut sync = SYNC_DISPLAYS.lock().unwrap();
+    #[cfg(windows)]
+    {
+        sync.observe_capture_paths(capture_paths);
+        sync.observe_capture_backends(all.iter().map(Display::is_gdi_only).collect());
+    }
+    sync.check_changed(&displays);
     displays
 }
 
@@ -765,27 +831,16 @@ pub fn get_primary_2(all: &Vec<Display>) -> usize {
 
 #[inline]
 #[cfg(windows)]
-fn no_displays(displays: &Vec<Display>) -> bool {
-    let display_len = displays.len();
-    if display_len == 0 {
-        true
-    } else if display_len == 1 {
-        let display = &displays[0];
-        if display.width() > DUMMY_DISPLAY_SIDE_MAX_SIZE
-            || display.height() > DUMMY_DISPLAY_SIDE_MAX_SIZE
-        {
-            return false;
-        }
-        let any_real = crate::platform::resolutions(&display.name())
-            .iter()
-            .any(|r| {
-                (r.height as usize) > DUMMY_DISPLAY_SIDE_MAX_SIZE
-                    || (r.width as usize) > DUMMY_DISPLAY_SIDE_MAX_SIZE
-            });
-        !any_real
-    } else {
-        false
-    }
+fn no_displays(displays: &[Display]) -> bool {
+    let is_placeholder_size = |width: usize, height: usize| {
+        width <= DUMMY_DISPLAY_SIDE_MAX_SIZE && height <= DUMMY_DISPLAY_SIDE_MAX_SIZE
+    };
+    displays.iter().all(|display| {
+        is_placeholder_size(display.width(), display.height())
+            && crate::platform::resolutions(&display.name())
+                .iter()
+                .all(|mode| is_placeholder_size(mode.width as usize, mode.height as usize))
+    })
 }
 
 #[inline]
@@ -807,6 +862,9 @@ pub fn try_get_displays() -> ResultType<Vec<Display>> {
 #[inline]
 #[cfg(windows)]
 pub fn try_get_displays_add_amyuni_headless() -> ResultType<Vec<Display>> {
+    // A session can reconnect before Windows reports a new display list.
+    let session = crate::platform::windows::current_capture_session_state();
+    SYNC_DISPLAYS.lock().unwrap().observe_session_state(session);
     try_get_displays_(true)
 }
 
@@ -826,15 +884,49 @@ pub fn try_get_displays_(add_amyuni_headless: bool) -> ResultType<Vec<Display>> 
         return Ok(Display::all()?);
     }
 
+    let session_disconnected =
+        SYNC_DISPLAYS.lock().unwrap().session_state.disconnected == Some(true);
     let mut recovery = HEADLESS_RECOVERY.lock().unwrap();
     let mut displays = Display::all()?;
-    if recovery.should_plug(std::time::Instant::now(), no_displays(&displays)) {
+    if recovery.should_plug(
+        std::time::Instant::now(),
+        no_displays(&displays),
+        session_disconnected,
+        || {
+            !virtual_display_manager::is_amyuni_idd()
+                || headless_recovery::has_capturable_virtual_display(
+                    displays.iter().map(Display::name),
+                    &virtual_display_manager::amyuni_idd::active_monitor_names(),
+                )
+        },
+        || match virtual_display_manager::headless_driver_missing() {
+            Ok(true) => {
+                log::info!(
+                    "Headless display driver interface disappeared. Retrying virtual display creation"
+                );
+                true
+            }
+            Ok(false) => false,
+            Err(error) => {
+                log::warn!("Could not check the headless display driver interface: {error}");
+                false
+            }
+        },
+    ) {
         log::debug!("no displays, create virtual display");
         let result = virtual_display_manager::plug_in_headless();
         recovery.plugged(std::time::Instant::now(), result.is_ok());
         match result {
             Err(e) => log::error!("plug in headless failed {}", e),
-            Ok(()) => displays = Display::all()?,
+            Ok(()) => {
+                displays = Display::all()?;
+                if displays.is_empty() {
+                    let disconnected = crate::platform::windows::current_session_disconnected();
+                    log::info!(
+                        "No capturable display after virtual display request (Windows session disconnected: {disconnected:?})"
+                    );
+                }
+            }
         }
     }
     Ok(displays)
@@ -842,7 +934,8 @@ pub fn try_get_displays_(add_amyuni_headless: bool) -> ResultType<Vec<Display>> 
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_primary_display_idx;
+    use super::{normalize_primary_display_idx, DisplayInfo, SyncDisplaysInfo};
+    use crate::platform::{CaptureDisplayPath, CaptureSessionState};
 
     #[test]
     fn normalize_primary_display_idx_bounds() {
@@ -850,6 +943,173 @@ mod tests {
         assert_eq!(normalize_primary_display_idx(0, 2), 0);
         assert_eq!(normalize_primary_display_idx(1, 2), 1);
         assert_eq!(normalize_primary_display_idx(2, 2), 0);
+    }
+
+    #[test]
+    fn returning_or_replaced_outputs_invalidate_capture_at_the_same_geometry() {
+        let mut sync = SyncDisplaysInfo::default();
+        let mut output = DisplayInfo {
+            name: "DISPLAY1".into(),
+            width: 1920,
+            height: 1080,
+            online: true,
+            ..Default::default()
+        };
+        sync.check_changed(std::slice::from_ref(&output));
+        let original = sync.capture_generation;
+
+        sync.check_changed(&[]);
+        assert_ne!(sync.capture_generation, original);
+        sync.check_changed(std::slice::from_ref(&output));
+        assert_ne!(sync.capture_generation, original);
+
+        let restored = sync.capture_generation;
+        output.name = "DISPLAY2".into();
+        sync.check_changed(std::slice::from_ref(&output));
+        assert_ne!(sync.capture_generation, restored);
+
+        let replaced = sync.capture_generation;
+        output.scale = 2.0;
+        sync.check_changed(std::slice::from_ref(&output));
+        assert_eq!(sync.capture_generation, replaced);
+        assert_eq!(sync.displays[0].scale, 2.0);
+    }
+
+    #[test]
+    fn rdp_session_edges_invalidate_capture_even_without_a_display_update() {
+        let mut sync = SyncDisplaysInfo::default();
+        let status = |disconnected| CaptureSessionState {
+            disconnected: Some(disconnected),
+            ..Default::default()
+        };
+        sync.observe_session_state(status(false));
+        let active = sync.capture_generation;
+        sync.observe_session_state(status(true));
+        let disconnected = sync.capture_generation;
+        assert_ne!(disconnected, active);
+        sync.observe_session_state(status(true));
+        assert_eq!(sync.capture_generation, disconnected);
+        sync.observe_session_state(status(false));
+        assert_ne!(sync.capture_generation, disconnected);
+    }
+
+    #[test]
+    fn first_windows_display_paths_restart_capture_started_before_they_were_available() {
+        let mut sync = SyncDisplaysInfo::default();
+        let display = DisplayInfo {
+            name: "DISPLAY1".into(),
+            width: 1920,
+            height: 1080,
+            online: true,
+            ..Default::default()
+        };
+        sync.check_changed(std::slice::from_ref(&display));
+        sync.observe_capture_paths(None);
+        assert!(sync.get_update_sync_displays().is_some());
+        let capture = sync.capture_generation;
+
+        let paths = || {
+            vec![CaptureDisplayPath {
+                source: (1, 0),
+                target: (1, 1),
+                rotation: 1,
+            }]
+        };
+        sync.observe_capture_paths(Some(paths()));
+        assert_ne!(sync.capture_generation, capture);
+        assert!(sync.get_update_sync_displays().is_none());
+
+        let recovered = sync.capture_generation;
+        sync.observe_capture_paths(Some(paths()));
+        assert_eq!(sync.capture_generation, recovered);
+    }
+
+    #[test]
+    fn replacing_an_output_or_rotating_it_restarts_capture_without_geometry_changes() {
+        let mut sync = SyncDisplaysInfo::default();
+        let display = DisplayInfo {
+            name: "DISPLAY1".into(),
+            width: 1920,
+            height: 1080,
+            online: true,
+            ..Default::default()
+        };
+        let path = |source, target, rotation| CaptureDisplayPath {
+            source,
+            target,
+            rotation,
+        };
+        let built_in = || path((1, 0), (1, 0), 1);
+        let external = || path((1, 1), (1, 1), 1);
+        let replacement = |rotation| path((1, 0), (2, 0), rotation);
+
+        sync.check_changed(std::slice::from_ref(&display));
+        assert!(sync.get_update_sync_displays().is_some());
+        sync.observe_capture_paths(Some(vec![built_in(), external()]));
+        let initial = sync.capture_generation;
+        sync.observe_capture_paths(None);
+        sync.observe_capture_paths(Some(vec![external(), built_in()]));
+        assert_eq!(sync.capture_generation, initial);
+
+        sync.observe_capture_paths(Some(vec![replacement(1), external()]));
+        sync.check_changed(std::slice::from_ref(&display));
+        let replaced = sync.capture_generation;
+        assert_ne!(replaced, initial);
+        assert!(sync.get_update_sync_displays().is_none());
+
+        sync.observe_capture_paths(Some(vec![replacement(3), external()]));
+        assert_ne!(sync.capture_generation, replaced);
+        assert!(sync.get_update_sync_displays().is_none());
+    }
+
+    #[test]
+    fn switches_capture_back_to_dxgi_without_publishing_a_display_change() {
+        let mut sync = SyncDisplaysInfo::default();
+        let display = DisplayInfo {
+            name: "DISPLAY1".into(),
+            width: 1920,
+            height: 1080,
+            online: true,
+            ..Default::default()
+        };
+        sync.check_changed(std::slice::from_ref(&display));
+        sync.observe_capture_backends(vec![true]);
+        assert!(sync.get_update_sync_displays().is_some());
+        let gdi_generation = sync.capture_generation;
+        sync.observe_capture_backends(vec![true]);
+        assert_eq!(sync.capture_generation, gdi_generation);
+
+        sync.observe_capture_backends(vec![false]);
+        sync.check_changed(std::slice::from_ref(&display));
+        assert_ne!(sync.capture_generation, gdi_generation);
+        assert!(sync.get_update_sync_displays().is_none());
+    }
+
+    #[test]
+    fn capture_restarts_for_lock_changes_and_rdp_reconnects_between_polls() {
+        let mut sync = SyncDisplaysInfo::default();
+        let status = |lock_flag, connection_times| CaptureSessionState {
+            disconnected: Some(false),
+            lock_flag,
+            connection_times,
+        };
+        sync.observe_session_state(status(Some(1), Some((10, 0))));
+        let initial = sync.capture_generation;
+        sync.observe_session_state(status(None, None));
+        assert_eq!(sync.capture_generation, initial);
+
+        sync.observe_session_state(status(Some(0), Some((10, 0))));
+        let locked = sync.capture_generation;
+        assert_ne!(locked, initial);
+        sync.observe_session_state(status(Some(0), Some((10, 0))));
+        assert_eq!(sync.capture_generation, locked);
+
+        sync.observe_session_state(status(Some(1), Some((10, 0))));
+        let unlocked = sync.capture_generation;
+        assert_ne!(unlocked, locked);
+
+        sync.observe_session_state(status(Some(1), Some((30, 20))));
+        assert_ne!(sync.capture_generation, unlocked);
     }
 }
 

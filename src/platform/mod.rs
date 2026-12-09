@@ -39,6 +39,37 @@ use std::sync::{Arc, Mutex};
 #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
 pub const SERVICE_INTERVAL: u64 = 300;
 
+#[cfg(any(windows, test))]
+#[derive(Default)]
+pub(crate) struct CaptureSessionState {
+    pub disconnected: Option<bool>,
+    pub lock_flag: Option<i32>,
+    pub connection_times: Option<(i64, i64)>,
+}
+
+#[cfg(any(windows, test))]
+impl CaptureSessionState {
+    pub(crate) fn observe(&mut self, next: Self) -> bool {
+        fn observe<T: Copy + PartialEq>(current: &mut Option<T>, next: Option<T>) -> bool {
+            // The first valid sample can arrive after capture has already started.
+            next.is_some_and(|value| current.replace(value) != Some(value))
+        }
+
+        let disconnected_changed = observe(&mut self.disconnected, next.disconnected);
+        let lock_changed = observe(&mut self.lock_flag, next.lock_flag);
+        let connection_times_changed = observe(&mut self.connection_times, next.connection_times);
+        disconnected_changed || lock_changed || connection_times_changed
+    }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct CaptureDisplayPath {
+    pub source: (i64, u32),
+    pub target: (i64, u32),
+    pub rotation: i32,
+}
+
 lazy_static::lazy_static! {
     static ref INSTALLING_SERVICE: Arc<Mutex<bool>>= Default::default();
 }

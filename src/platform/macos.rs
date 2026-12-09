@@ -82,6 +82,20 @@ extern "C" {
     fn MacSetMode(display: u32, width: u32, height: u32, tryHiDPI: bool) -> BOOL;
     fn CGWarpMouseCursorPosition(newCursorPosition: CGPoint) -> CGError;
     fn CGAssociateMouseAndMouseCursorPosition(connected: BooleanT) -> CGError;
+    #[cfg(feature = "flutter")]
+    fn MacShowHostNotification(
+        title: *const std::ffi::c_char,
+        body: *const std::ffi::c_char,
+        active: bool,
+    );
+}
+
+#[cfg(feature = "flutter")]
+pub fn show_host_notification(title: &str, body: &str, active: bool) -> ResultType<()> {
+    let title = std::ffi::CString::new(title)?;
+    let body = std::ffi::CString::new(body)?;
+    unsafe { MacShowHostNotification(title.as_ptr(), body.as_ptr(), active) };
+    Ok(())
 }
 
 pub fn major_version() -> u32 {

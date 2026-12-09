@@ -17,14 +17,14 @@ use serde::Deserialize;
 use std::ops::Not;
 use std::os::raw::c_void;
 use std::sync::atomic::{AtomicPtr, Ordering::SeqCst};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 lazy_static! {
     static ref JVM: RwLock<Option<JavaVM>> = RwLock::new(None);
     static ref MAIN_SERVICE_CTX: RwLock<Option<GlobalRef>> = RwLock::new(None); // MainService -> video service / audio service / info
     static ref APPLICATION_CONTEXT: RwLock<Option<GlobalRef>> = RwLock::new(None);
-    static ref VIDEO_RAW: Mutex<FrameRaw> = Mutex::new(FrameRaw::new("video", MAX_VIDEO_FRAME_TIMEOUT));
+    static ref VIDEO_RAW: (Mutex<VideoFrameBuffer>, Condvar) = Default::default();
     static ref AUDIO_RAW: Mutex<FrameRaw> = Mutex::new(FrameRaw::new("audio", MAX_AUDIO_FRAME_TIMEOUT));
     static ref NDK_CONTEXT_INITED: Mutex<bool> = Default::default();
     static ref MEDIA_CODEC_INFOS: RwLock<Option<MediaCodecInfos>> = RwLock::new(None);
@@ -35,6 +35,84 @@ lazy_static! {
 
 const MAX_VIDEO_FRAME_TIMEOUT: Duration = Duration::from_millis(100);
 const MAX_AUDIO_FRAME_TIMEOUT: Duration = Duration::from_millis(1000);
+
+#[derive(Default)]
+struct VideoFrameBuffer {
+    pixels: Vec<u8>,
+    received: Option<Instant>,
+    enabled: bool,
+}
+
+impl VideoFrameBuffer {
+    fn set_enable(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        self.received = None;
+        if !enabled {
+            self.pixels = Vec::new();
+        }
+    }
+
+    fn update(&mut self, pixels: &[u8]) -> bool {
+        if !self.enabled || pixels.is_empty() {
+            return false;
+        }
+        self.pixels.clear();
+        self.pixels.extend_from_slice(pixels);
+        self.received = Some(Instant::now());
+        true
+    }
+
+    fn take(&mut self, dst: &mut Vec<u8>) -> Option<()> {
+        if self.received.take()?.elapsed() > MAX_VIDEO_FRAME_TIMEOUT {
+            return None;
+        }
+        std::mem::swap(dst, &mut self.pixels);
+        Some(())
+    }
+}
+
+#[cfg(test)]
+mod video_frame_tests {
+    use super::*;
+
+    #[test]
+    fn frame_survives_reuse_of_the_image_reader_buffer() {
+        let mut frame = VideoFrameBuffer::default();
+        frame.set_enable(true);
+        let mut producer = [21, 22, 23, 24];
+        frame.update(&producer);
+        producer.fill(99);
+        let mut captured = Vec::new();
+        frame.take(&mut captured).unwrap();
+        assert_eq!(captured, [21, 22, 23, 24]);
+        assert!(frame.take(&mut captured).is_none());
+
+        frame.update(&producer);
+        frame.update(&[31, 32, 33, 34]);
+        assert_eq!(captured, [21, 22, 23, 24]);
+        frame.take(&mut captured).unwrap();
+        assert_eq!(captured, [31, 32, 33, 34]);
+    }
+
+    #[test]
+    fn stops_delivering_pending_frames_on_disable_or_timeout() {
+        let mut frame = VideoFrameBuffer::default();
+        let mut captured = Vec::new();
+        frame.set_enable(true);
+        frame.update(&[1]);
+        frame.set_enable(false);
+        frame.update(&[2]);
+        frame.set_enable(true);
+        assert!(frame.take(&mut captured).is_none());
+
+        frame.update(&[3]);
+        frame.received = Some(Instant::now() - MAX_VIDEO_FRAME_TIMEOUT * 2);
+        assert!(frame.take(&mut captured).is_none());
+        frame.update(&[4]);
+        frame.take(&mut captured).unwrap();
+        assert_eq!(captured, [4]);
+    }
+}
 
 struct FrameRaw {
     name: &'static str,
@@ -105,8 +183,14 @@ impl FrameRaw {
     }
 }
 
-pub fn get_video_raw<'a>(dst: &mut Vec<u8>, last: &mut Vec<u8>) -> Option<()> {
-    VIDEO_RAW.lock().ok()?.take(dst, last)
+pub fn get_video_raw(dst: &mut Vec<u8>, timeout: Duration) -> Option<()> {
+    let (buffer, ready) = &*VIDEO_RAW;
+    let (mut frame, _) = ready
+        .wait_timeout_while(buffer.lock().ok()?, timeout, |frame| {
+            frame.enabled && frame.received.is_none()
+        })
+        .ok()?;
+    frame.take(dst)
 }
 
 pub fn get_audio_raw<'a>(dst: &mut Vec<u8>, last: &mut Vec<u8>) -> Option<()> {
@@ -130,7 +214,12 @@ pub extern "system" fn Java_ffi_FFI_onVideoFrameUpdate(
     let jb = JByteBuffer::from(buffer);
     if let Ok(data) = env.get_direct_buffer_address(&jb) {
         if let Ok(len) = env.get_direct_buffer_capacity(&jb) {
-            VIDEO_RAW.lock().unwrap().update(data, len);
+            // Java closes the ImageReader image after this callback returns.
+            let pixels = unsafe { std::slice::from_raw_parts(data, len) };
+            let (buffer, ready) = &*VIDEO_RAW;
+            if buffer.lock().unwrap().update(pixels) {
+                ready.notify_one();
+            }
         }
     }
 }
@@ -182,7 +271,9 @@ pub extern "system" fn Java_ffi_FFI_setFrameRawEnable(
         let name: String = name.into();
         let value = value.eq(&1);
         if name.eq("video") {
-            VIDEO_RAW.lock().unwrap().set_enable(value);
+            let (buffer, ready) = &*VIDEO_RAW;
+            buffer.lock().unwrap().set_enable(value);
+            ready.notify_all();
         } else if name.eq("audio") {
             AUDIO_RAW.lock().unwrap().set_enable(value);
         }

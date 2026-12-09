@@ -252,7 +252,10 @@ impl UI {
     }
 
     fn forget_password(&self, id: String) {
-        let recent = LocalConfig::get_recent_lan_endpoints().into_iter().find(|peer| peer.endpoint == id);
+        let recent = crate::lan_devices::recent()
+            .unwrap_or_else(|_| LocalConfig::get_recent_lan_endpoints())
+            .into_iter()
+            .find(|peer| peer.endpoint == id || peer.fingerprint == id);
         if let Some(recent) = recent {
             crate::client::clear_remembered_lan_credential_for_fingerprint(&recent.fingerprint);
         }
@@ -264,6 +267,16 @@ impl UI {
 
     fn set_peer_option(&self, id: String, name: String, value: String) {
         set_peer_option(id, name, value)
+    }
+
+    fn set_lan_peer_alias(&self, id: String, alias: String) -> String {
+        match set_peer_alias(id, alias) {
+            Ok(()) => String::new(),
+            Err(err) => {
+                log::error!("Renaming device: {err}");
+                crate::lang::translate("Could not rename the device. Try again.".into())
+            }
+        }
     }
 
     fn using_public_server(&self) -> bool {
@@ -435,14 +448,25 @@ impl UI {
         store_fav(tmp);
     }
 
+    fn set_lan_favorite(&self, id: String, favorite: bool) -> String {
+        match crate::lan_devices::set_favorite(id, favorite) {
+            Ok(_) => String::new(),
+            Err(err) if err.to_string() == "unverified_device" => {
+                crate::lang::translate("Connect and verify the device fingerprint first".into())
+            }
+            Err(err) => {
+                log::error!("Updating favorite device: {err}");
+                crate::lang::translate("Could not save favorites. Try again.".into())
+            }
+        }
+    }
+
     fn get_recent_sessions(&self) -> String {
-        let discovered = hbb_common::config::LanPeers::load().peers;
-        let now = hbb_common::get_time();
-        let peers: Vec<_> = LocalConfig::get_recent_lan_endpoints()
-            .into_iter()
-            .map(|peer| crate::lan_ui::recent_lan_endpoint_to_map(peer, &discovered, now))
-            .collect();
-        serde_json::json!(peers).to_string()
+        serde_json::json!(get_saved_lan_peers(false)).to_string()
+    }
+
+    fn get_favorite_sessions(&self) -> String {
+        serde_json::json!(get_saved_lan_peers(true)).to_string()
     }
 
     fn lan_identity_action(&self, request: String) -> String {
@@ -483,7 +507,7 @@ impl UI {
             text("port"), text("allowed_networks"),
             settings["discovery_enabled"].as_bool().unwrap_or(false),
             settings["web_access_enabled"].as_bool().unwrap_or(false),
-            text("web_listen_port"), text("web_certificate_path"), text("web_private_key_path"),
+            text("web_listen_port"), text("web_certificate_path"), text("web_private_key_path"), None,
         );
         if let Some(serde_json::Value::String(password)) = settings.get_mut("password") {
             use zeroize::Zeroize;
@@ -522,9 +546,14 @@ impl UI {
         get_icon()
     }
 
-    fn remove_peer(&mut self, id: String) {
-        PeerConfig::remove(&id);
-        LocalConfig::remove_recent_lan_endpoint(&id);
+    fn remove_peer(&mut self, id: String) -> String {
+        match remove_saved_peer(&id) {
+            Ok(()) => String::new(),
+            Err(err) => {
+                log::error!("Removing recent device: {err}");
+                crate::lang::translate("Failed".into())
+            }
+        }
     }
 
     fn remove_discovered(&mut self, id: String) {
@@ -724,6 +753,7 @@ impl sciter::EventHandler for UI {
         fn get_mouse_time();
         fn check_mouse_time();
         fn get_recent_sessions();
+        fn get_favorite_sessions();
         fn get_lan_server_info();
         fn lan_identity_action(String);
         fn apply_lan_settings(String);
@@ -732,6 +762,7 @@ impl sciter::EventHandler for UI {
         fn get_peer(String);
         fn get_fav();
         fn store_fav(Value);
+        fn set_lan_favorite(String, bool);
         fn recent_sessions_updated();
         fn get_icon();
         fn install_me(String, String);
@@ -759,6 +790,7 @@ impl sciter::EventHandler for UI {
         fn peer_has_password(String);
         fn forget_password(String);
         fn set_peer_option(String, String, String);
+        fn set_lan_peer_alias(String, String);
         fn get_license();
         fn get_sound_inputs();
         fn set_options(Value);

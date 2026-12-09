@@ -1,4 +1,7 @@
-use std::{io, mem, ptr, slice};
+use std::{
+    io, mem, ptr, slice,
+    time::{Duration, Instant},
+};
 pub mod gdi;
 pub use gdi::CapturerGDI;
 pub mod mag;
@@ -47,6 +50,8 @@ pub struct Capturer {
     context: ComPtr<ID3D11DeviceContext>,
     duplication: ComPtr<IDXGIOutputDuplication>,
     fastlane: bool,
+    frame_acquired: bool,
+    surface_mapped: bool,
     surface: ComPtr<IDXGISurface>,
     texture: ComPtr<ID3D11Texture2D>,
     width: usize,
@@ -62,6 +67,10 @@ pub struct Capturer {
 
 impl Capturer {
     pub fn new(display: Display) -> io::Result<Capturer> {
+        Self::new_with_gdi(display, false)
+    }
+
+    pub(crate) fn new_with_gdi(display: Display, force_gdi: bool) -> io::Result<Capturer> {
         let mut device = ptr::null_mut();
         let mut context = ptr::null_mut();
         let mut duplication = ptr::null_mut();
@@ -69,7 +78,7 @@ impl Capturer {
         let mut adapter_desc1 = unsafe { mem::zeroed() };
         let mut gdi_capturer = None;
 
-        let mut res = if display.gdi {
+        let mut res = if force_gdi || display.gdi {
             wrap_hresult(1)
         } else {
             let res = wrap_hresult(unsafe {
@@ -160,6 +169,8 @@ impl Capturer {
             context,
             duplication: ComPtr(duplication),
             fastlane: desc.DesktopImageInSystemMemory == TRUE,
+            frame_acquired: false,
+            surface_mapped: false,
             surface: ComPtr(ptr::null_mut()),
             texture: ComPtr(ptr::null_mut()),
             width: display.width() as usize,
@@ -314,6 +325,9 @@ impl Capturer {
 
     pub fn set_gdi(&mut self) -> bool {
         self.gdi_capturer = self.display.create_gdi();
+        if self.is_gdi() {
+            self.release_frame();
+        }
         self.is_gdi()
     }
 
@@ -327,16 +341,44 @@ impl Capturer {
         self.output_texture = texture;
     }
 
-    unsafe fn load_frame(&mut self, timeout: UINT) -> io::Result<(*const u8, i32)> {
-        let mut frame = ptr::null_mut();
-        let mut info = mem::zeroed();
-
-        wrap_hresult((*self.duplication.0).AcquireNextFrame(timeout, &mut info, &mut frame))?;
-        let frame = ComPtr(frame);
-
-        if *info.LastPresentTime.QuadPart() == 0 {
-            return Err(std::io::ErrorKind::WouldBlock.into());
+    fn acquire_frame(
+        &mut self,
+        timeout: UINT,
+    ) -> io::Result<(ComPtr<IDXGIResource>, DXGI_OUTDUPL_FRAME_INFO)> {
+        if self.duplication.is_null() {
+            return Err(io::ErrorKind::AddrNotAvailable.into());
         }
+        self.release_frame();
+        let started = Instant::now();
+        let budget = Duration::from_millis(timeout.into());
+        let mut remaining = timeout;
+        loop {
+            let mut frame = ptr::null_mut();
+            let mut info: DXGI_OUTDUPL_FRAME_INFO = unsafe { mem::zeroed() };
+            let status =
+                unsafe { (*self.duplication.0).AcquireNextFrame(remaining, &mut info, &mut frame) };
+            let frame = ComPtr(frame);
+            wrap_hresult(status)?;
+            self.frame_acquired = true;
+            if frame.is_null() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            if unsafe { *info.LastPresentTime.QuadPart() } != 0 {
+                return Ok((frame, info));
+            }
+
+            // DXGI can wake for a pointer update before the next desktop image.
+            drop(frame);
+            self.release_frame();
+            remaining = budget.saturating_sub(started.elapsed()).as_millis() as UINT;
+            if remaining == 0 {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+        }
+    }
+
+    unsafe fn load_frame(&mut self, timeout: UINT) -> io::Result<(*const u8, i32)> {
+        let (frame, _) = self.acquire_frame(timeout)?;
 
         // An uninitialized DXGI_MAPPED_RECT is UB even before Map writes its pointer field.
         let mut rect = mem::zeroed();
@@ -346,6 +388,7 @@ impl Capturer {
             self.surface = ComPtr(self.ohgodwhat(frame.0)?);
             wrap_hresult((*self.surface.0).Map(&mut rect, DXGI_MAP_READ))?;
         }
+        self.surface_mapped = true;
         Ok((rect.pBits, rect.Pitch))
     }
 
@@ -402,25 +445,25 @@ impl Capturer {
 
     fn get_pixelbuffer<'a>(&'a mut self, timeout: UINT) -> io::Result<&'a [u8]> {
         unsafe {
-            // Release last frame.
-            // No error checking needed because we don't care.
-            // None of the errors crash anyway.
             let result = {
                 if let Some(gdi_capturer) = &self.gdi_capturer {
-                    match gdi_capturer.frame(&mut self.gdi_buffer) {
-                        Ok(_) => {
-                            crate::would_block_if_equal(
-                                &mut self.saved_raw_data,
-                                &self.gdi_buffer,
-                            )?;
-                            &self.gdi_buffer
+                    let started = Instant::now();
+                    gdi_capturer
+                        .frame(&mut self.gdi_buffer)
+                        .map_err(|err| io::Error::new(io::ErrorKind::Other, err.to_string()))?;
+                    if let Err(err) =
+                        crate::would_block_if_equal(&mut self.saved_raw_data, &self.gdi_buffer)
+                    {
+                        // GDI samples immediately. Pace retries when the desktop is unchanged.
+                        let remaining =
+                            Duration::from_millis(timeout.into()).saturating_sub(started.elapsed());
+                        if !remaining.is_zero() {
+                            std::thread::sleep(remaining);
                         }
-                        Err(err) => {
-                            return Err(io::Error::new(io::ErrorKind::Other, err.to_string()));
-                        }
+                        return Err(err);
                     }
+                    &self.gdi_buffer
                 } else {
-                    self.unmap();
                     let r = self.load_frame(timeout)?;
                     let rotate = match self.display.rotation() {
                         DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED => kRotate0,
@@ -465,17 +508,8 @@ impl Capturer {
 
     fn get_texture(&mut self, timeout: UINT) -> io::Result<(*mut c_void, usize)> {
         unsafe {
-            if self.duplication.0.is_null() {
-                return Err(std::io::ErrorKind::AddrNotAvailable.into());
-            }
-            (*self.duplication.0).ReleaseFrame();
-            let mut frame = ptr::null_mut();
-            let mut info = mem::zeroed();
-
-            wrap_hresult((*self.duplication.0).AcquireNextFrame(timeout, &mut info, &mut frame))?;
-            let frame = ComPtr(frame);
-
-            if info.AccumulatedFrames == 0 || *info.LastPresentTime.QuadPart() == 0 {
+            let (frame, info) = self.acquire_frame(timeout)?;
+            if info.AccumulatedFrames == 0 {
                 return Err(std::io::ErrorKind::WouldBlock.into());
             }
 
@@ -569,17 +603,29 @@ impl Capturer {
         }
     }
 
-    fn unmap(&self) {
+    fn release_frame(&mut self) {
+        if !self.frame_acquired {
+            return;
+        }
         unsafe {
-            (*self.duplication.0).ReleaseFrame();
-            if self.fastlane {
-                (*self.duplication.0).UnMapDesktopSurface();
-            } else {
-                if !self.surface.is_null() {
-                    (*self.surface.0).Unmap();
+            // Releasing the frame invalidates a mapped desktop surface.
+            if self.surface_mapped {
+                let status = if self.fastlane {
+                    (*self.duplication.0).UnMapDesktopSurface()
+                } else {
+                    (*self.surface.0).Unmap()
+                };
+                if let Err(error) = wrap_hresult(status) {
+                    hbb_common::log::trace!("Could not unmap DXGI frame: {error}");
                 }
             }
+            if let Err(error) = wrap_hresult((*self.duplication.0).ReleaseFrame()) {
+                hbb_common::log::trace!("Could not release DXGI frame: {error}");
+            }
         }
+        self.surface = ComPtr(ptr::null_mut());
+        self.surface_mapped = false;
+        self.frame_acquired = false;
     }
 
     pub fn device(&self) -> AdapterDevice {
@@ -594,18 +640,16 @@ impl Capturer {
 
 impl Drop for Capturer {
     fn drop(&mut self) {
-        if !self.duplication.is_null() {
-            self.unmap();
-        }
+        self.release_frame();
     }
 }
 
 pub struct Displays {
     factory: ComPtr<IDXGIFactory1>,
     adapter: ComPtr<IDXGIAdapter1>,
-    /// Index of the CURRENT adapter.
+    /// Index of the next adapter to enumerate.
     nadapter: UINT,
-    /// Index of the NEXT display to fetch.
+    /// Index of the next output on the current adapter.
     ndisplay: UINT,
 }
 
@@ -614,23 +658,17 @@ impl Displays {
         let mut factory = ptr::null_mut();
         wrap_hresult(unsafe { CreateDXGIFactory1(&IID_IDXGIFactory1, &mut factory) })?;
 
-        let factory = factory as *mut IDXGIFactory1;
-        let mut adapter = ptr::null_mut();
-        unsafe {
-            // On error, our adapter is null, so it's fine.
-            (*factory).EnumAdapters1(0, &mut adapter);
-        };
-
         Ok(Displays {
-            factory: ComPtr(factory),
-            adapter: ComPtr(adapter),
+            factory: ComPtr(factory as *mut IDXGIFactory1),
+            adapter: ComPtr(ptr::null_mut()),
             nadapter: 0,
             ndisplay: 0,
         })
     }
 
-    pub fn get_from_gdi() -> Vec<Display> {
+    pub(crate) fn get_from_gdi() -> (Vec<Display>, Vec<Vec<u16>>) {
         let mut all = Vec::new();
+        let mut excluded = Vec::new();
         let mut i: DWORD = 0;
         loop {
             let mut d: DISPLAY_DEVICEW = unsafe { std::mem::zeroed() };
@@ -640,12 +678,6 @@ impl Displays {
                 break;
             }
             i += 1;
-            if 0 == (d.StateFlags & DISPLAY_DEVICE_ACTIVE)
-                || (d.StateFlags & DISPLAY_DEVICE_MIRRORING_DRIVER) > 0
-            {
-                continue;
-            }
-            // let is_primary = (d.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) > 0;
             let mut disp = Display {
                 inner: ComPtr(std::ptr::null_mut()),
                 adapter: ComPtr(std::ptr::null_mut()),
@@ -653,6 +685,12 @@ impl Displays {
                 gdi: true,
             };
             disp.desc.DeviceName = d.DeviceName;
+            if d.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP == 0
+                || d.StateFlags & DISPLAY_DEVICE_MIRRORING_DRIVER != 0
+            {
+                excluded.push(disp.name().to_vec());
+                continue;
+            }
             let mut m: DEVMODEW = unsafe { std::mem::zeroed() };
             m.dmSize = std::mem::size_of::<DEVMODEW>() as _;
             m.dmDriverExtra = 0;
@@ -664,7 +702,7 @@ impl Displays {
                     0,
                 )
             };
-            if ok == FALSE {
+            if ok == FALSE || m.dmPelsWidth == 0 || m.dmPelsHeight == 0 {
                 continue;
             }
             disp.desc.DesktopCoordinates.left = unsafe { m.u1.s2().dmPosition.x };
@@ -676,98 +714,67 @@ impl Displays {
             disp.desc.AttachedToDesktop = 1;
             all.push(disp);
         }
-        all
-    }
-
-    // No Adapter => Some(None)
-    // Non-Empty Adapter => Some(Some(OUTPUT))
-    // End of Adapter => None
-    fn read_and_invalidate(&mut self) -> Option<Option<Display>> {
-        // If there is no adapter, there is nothing left for us to do.
-
-        if self.adapter.is_null() {
-            return Some(None);
-        }
-
-        // Otherwise, we get the next output of the current adapter.
-
-        let output = unsafe {
-            let mut output = ptr::null_mut();
-            (*self.adapter.0).EnumOutputs(self.ndisplay, &mut output);
-            ComPtr(output)
-        };
-
-        // If the current adapter is done, we free it.
-        // We return None so the caller gets the next adapter and tries again.
-
-        if output.is_null() {
-            self.adapter = ComPtr(ptr::null_mut());
-            return None;
-        }
-
-        // Advance to the next display.
-
-        self.ndisplay += 1;
-
-        // We get the display's details.
-
-        let desc = unsafe {
-            let mut desc = mem::zeroed();
-            (*output.0).GetDesc(&mut desc);
-            desc
-        };
-
-        // We cast it up to the version needed for desktop duplication.
-
-        let mut inner: *mut IDXGIOutput1 = ptr::null_mut();
-        unsafe {
-            (*output.0).QueryInterface(&IID_IDXGIOutput1, &mut inner as *mut *mut _ as *mut *mut _);
-        }
-
-        // If it's null, we have an error.
-        // So we act like the adapter is done.
-
-        if inner.is_null() {
-            self.adapter = ComPtr(ptr::null_mut());
-            return None;
-        }
-
-        unsafe {
-            (*self.adapter.0).AddRef();
-        }
-
-        Some(Some(Display {
-            inner: ComPtr(inner),
-            adapter: ComPtr(self.adapter.0),
-            desc,
-            gdi: false,
-        }))
+        (all, excluded)
     }
 }
 
 impl Iterator for Displays {
     type Item = Display;
+
     fn next(&mut self) -> Option<Display> {
-        if let Some(res) = self.read_and_invalidate() {
-            res
-        } else {
-            // We need to replace the adapter.
-
-            self.ndisplay = 0;
-            self.nadapter += 1;
-
-            self.adapter = unsafe {
+        loop {
+            if self.adapter.is_null() {
                 let mut adapter = ptr::null_mut();
-                (*self.factory.0).EnumAdapters1(self.nadapter, &mut adapter);
-                ComPtr(adapter)
-            };
-
-            if let Some(res) = self.read_and_invalidate() {
-                res
-            } else {
-                // All subsequent adapters will also be empty.
-                None
+                let result = unsafe { (*self.factory.0).EnumAdapters1(self.nadapter, &mut adapter) };
+                let adapter = ComPtr(adapter);
+                if result < 0 || adapter.is_null() {
+                    return None;
+                }
+                self.adapter = adapter;
+                self.nadapter += 1;
+                self.ndisplay = 0;
             }
+
+            let mut output = ptr::null_mut();
+            let result = unsafe { (*self.adapter.0).EnumOutputs(self.ndisplay, &mut output) };
+            let output = ComPtr(output);
+            if result < 0 || output.is_null() {
+                // Hybrid graphics and RDP can expose multiple output-less adapters.
+                self.adapter = ComPtr(ptr::null_mut());
+                continue;
+            }
+            self.ndisplay += 1;
+
+            let mut desc: DXGI_OUTPUT_DESC = unsafe { mem::zeroed() };
+            let result = unsafe { (*output.0).GetDesc(&mut desc) };
+            let bounds = desc.DesktopCoordinates;
+            if result < 0
+                || desc.AttachedToDesktop == FALSE
+                || bounds.right <= bounds.left
+                || bounds.bottom <= bounds.top
+            {
+                continue;
+            }
+
+            let mut inner: *mut IDXGIOutput1 = ptr::null_mut();
+            let result = unsafe {
+                (*output.0).QueryInterface(
+                    &IID_IDXGIOutput1,
+                    &mut inner as *mut *mut _ as *mut *mut _,
+                )
+            };
+            let inner = ComPtr(inner);
+            if result < 0 || inner.is_null() {
+                continue;
+            }
+            unsafe { (*self.adapter.0).AddRef() };
+
+            return Some(Display {
+                inner,
+                adapter: ComPtr(self.adapter.0),
+                desc,
+                gdi: false,
+            });
         }
     }
 }
@@ -821,6 +828,10 @@ impl Display {
 
     pub fn is_online(&self) -> bool {
         self.desc.AttachedToDesktop != 0
+    }
+
+    pub(crate) fn is_gdi_only(&self) -> bool {
+        self.gdi
     }
 
     pub fn origin(&self) -> (LONG, LONG) {

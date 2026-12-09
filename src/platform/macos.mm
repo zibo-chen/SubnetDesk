@@ -1,6 +1,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <AppKit/AppKit.h>
 #import <IOKit/hidsystem/IOHIDLib.h>
+#import <UserNotifications/UserNotifications.h>
 #include <Security/Authorization.h>
 #include <Security/AuthorizationTags.h>
 
@@ -10,6 +11,131 @@
 #include <set>
 #include <mutex>
 #include <string>
+
+@interface SubnetDeskNotificationDelegate : NSObject<UNUserNotificationCenterDelegate>
+@end
+
+@implementation SubnetDeskNotificationDelegate
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center
+       willPresentNotification:(UNNotification *)notification
+         withCompletionHandler:(void (^)(UNNotificationPresentationOptions))completionHandler {
+    if (@available(macOS 11.0, *)) {
+        completionHandler(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionList);
+    } else {
+        completionHandler(UNNotificationPresentationOptionAlert);
+    }
+}
+@end
+
+static dispatch_queue_t host_notification_queue() {
+    static dispatch_queue_t queue =
+        dispatch_queue_create("com.subnetdesk.host-notifications", DISPATCH_QUEUE_SERIAL);
+    return queue;
+}
+
+// Accessed only on the host notification queue.
+static NSMutableArray<UNNotificationRequest *> *pending_notifications;
+static BOOL processing_notifications;
+static BOOL sharing_announced;
+
+static BOOL notification_reports_active_sharing(UNNotificationRequest *request) {
+    return [request.content.userInfo[@"sharingActive"] boolValue];
+}
+
+static void enqueue_pending(UNNotificationRequest *request) {
+    // The first authorization prompt can outlive multiple sharing sessions.
+    // Preserve the first undelivered transition and the latest sharing state.
+    if (pending_notifications.count == 2) {
+        [pending_notifications removeLastObject];
+    }
+    if (pending_notifications.count == 0 ||
+        notification_reports_active_sharing(pending_notifications.lastObject) !=
+            notification_reports_active_sharing(request)) {
+        [pending_notifications addObject:request];
+    }
+}
+
+static void deliver_pending(UNUserNotificationCenter *center) {
+    if (sharing_announced && notification_reports_active_sharing(pending_notifications.lastObject)) {
+        // The host is sharing again and the earlier stop was never submitted.
+        [pending_notifications removeAllObjects];
+    } else if (sharing_announced && notification_reports_active_sharing(pending_notifications.firstObject)) {
+        [pending_notifications removeObjectAtIndex:0];
+    }
+    if (pending_notifications.count == 0) {
+        processing_notifications = NO;
+        return;
+    }
+
+    UNNotificationRequest *request = [[pending_notifications.firstObject retain] autorelease];
+    const BOOL active = notification_reports_active_sharing(request);
+    [pending_notifications removeObjectAtIndex:0];
+    [center addNotificationRequest:request withCompletionHandler:^(NSError *error) {
+        dispatch_async(host_notification_queue(), ^{
+            @autoreleasepool {
+                if (error != nil) {
+                    NSLog(@"Could not show screen sharing notification: %@", error);
+                } else {
+                    sharing_announced = active;
+                }
+                deliver_pending(center);
+            }
+        });
+    }];
+}
+
+extern "C" void MacShowHostNotification(const char* title, const char* body, bool active) {
+    // The headless connection manager occupies the main thread while it serves IPC.
+    // UserNotifications supports background callers. Serialize permission and
+    // delivery so a fast disconnect cannot overtake its connection notification.
+    NSString *notificationTitle = [[NSString alloc] initWithUTF8String:title];
+    NSString *notificationBody = [[NSString alloc] initWithUTF8String:body];
+    dispatch_async(host_notification_queue(), ^{
+        @autoreleasepool {
+            if ([NSBundle mainBundle].bundleIdentifier.length == 0) {
+                return;
+            }
+            UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
+            if (center.delegate == nil) {
+                static SubnetDeskNotificationDelegate *delegate = [SubnetDeskNotificationDelegate new];
+                center.delegate = delegate;
+            }
+            UNMutableNotificationContent *content = [[[UNMutableNotificationContent alloc] init] autorelease];
+            content.title = notificationTitle;
+            content.body = notificationBody;
+            content.userInfo = @{@"sharingActive": @(active)};
+            UNNotificationRequest *request = [UNNotificationRequest
+                requestWithIdentifier:[NSUUID UUID].UUIDString content:content trigger:nil];
+
+            if (pending_notifications == nil) {
+                pending_notifications = [NSMutableArray new];
+            }
+            enqueue_pending(request);
+            if (processing_notifications) {
+                return;
+            }
+            processing_notifications = YES;
+            [center requestAuthorizationWithOptions:UNAuthorizationOptionAlert
+                                  completionHandler:^(BOOL granted, NSError *error) {
+                dispatch_async(host_notification_queue(), ^{
+                    @autoreleasepool {
+                        if (error != nil) {
+                            NSLog(@"Could not request screen sharing notification permission: %@", error);
+                        }
+                        if (granted) {
+                            deliver_pending(center);
+                        } else {
+                            [pending_notifications removeAllObjects];
+                            processing_notifications = NO;
+                        }
+                    }
+                });
+            }];
+        }
+    });
+    [notificationTitle release];
+    [notificationBody release];
+}
 
 extern "C" bool CanUseNewApiForScreenCaptureCheck() {
     #ifdef NO_InputMonitoringAuthStatus
