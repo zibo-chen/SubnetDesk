@@ -129,12 +129,18 @@ jobs:
         try {
           git -C $hwcodec apply --ignore-space-change $patch
           if ($LASTEXITCODE -ne 0) { throw "Could not apply the QSV benchmark patch" }
+          cargo clean --release --package hwcodec
+          if ($LASTEXITCODE -ne 0) { throw "Could not invalidate the cached hwcodec build" }
           cargo build --locked --release --lib --features hwcodec,vram,flutter,software-update
           if ($LASTEXITCODE -ne 0) { throw "Native Windows build failed" }
         } finally {
           [IO.File]::WriteAllBytes($encoderSource, $originalEncoder)
         }
         $dll = 'target/release/librustdesk.dll'
+        $diagnosticBinary = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Resolve-Path $dll).Path))
+        if (!$diagnosticBinary.Contains('SUBNETDESK_QSV_TEST_PRESET')) {
+          throw "Diagnostic DLL was linked without the QSV preset instrumentation"
+        }
         $hash = (Get-FileHash $dll -Algorithm SHA256).Hash
         "$hash  librustdesk.dll" | Set-Content target/release/SHA256SUMS -Encoding ascii
     - name: Upload diagnostic library
