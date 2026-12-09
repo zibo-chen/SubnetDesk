@@ -3,6 +3,17 @@ fn build_windows() {
     let file = "src/platform/windows.cc";
     let file2 = "src/platform/windows_delete_test_cert.cc";
     cc::Build::new().file(file).file(file2).compile("windows");
+    if cfg!(feature = "flutter") {
+        let drag_out = "src/platform/windows_file_drag_out.cc";
+        cc::Build::new()
+            .cpp(true)
+            .file(drag_out)
+            .compile("windows_file_drag_out");
+        println!("cargo:rustc-link-lib=Ole32");
+        println!("cargo:rustc-link-lib=Shell32");
+        println!("cargo:rustc-link-lib=Advapi32");
+        println!("cargo:rerun-if-changed={drag_out}");
+    }
     println!("cargo:rustc-link-lib=WtsApi32");
     println!("cargo:rerun-if-changed={}", file);
     println!("cargo:rerun-if-changed={}", file2);

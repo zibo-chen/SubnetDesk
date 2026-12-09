@@ -141,6 +141,44 @@ message DesktopFileDrop {
   repeated DesktopFileDropItem items = 1;
 }
 
+message FileDragOutRequest {
+  uint32 id = 1;
+  oneof action {
+    bool probe = 2;
+    uint64 read_offset = 3;
+    bool close = 4;
+  }
+  uint32 file_index = 5;
+  uint32 max_files = 6;
+}
+
+message FileDragOutFile {
+  string name = 1;
+  uint64 size = 2;
+}
+
+message FileDragOutOffer {
+  // Kept for the single-file experiment. A zero max_files means one file.
+  string name = 1;
+  uint64 size = 2;
+  repeated FileDragOutFile files = 3;
+}
+
+message FileDragOutBlock {
+  uint64 offset = 1;
+  bytes data = 2;
+  uint32 file_index = 3;
+}
+
+message FileDragOutResponse {
+  uint32 id = 1;
+  oneof result {
+    FileDragOutOffer offer = 2;
+    FileDragOutBlock block = 3;
+    string error = 4;
+  }
+}
+
 message Features {
   bool privacy_mode = 1;
   bool terminal = 2;
@@ -925,6 +963,8 @@ message Misc {
     VirtualDisplayModeRequest virtual_display_mode_request = 39;
     VirtualDisplayModeResult virtual_display_mode_result = 40;
     DesktopFileDrop desktop_file_drop = 41;
+    FileDragOutRequest file_drag_out_request = 42;
+    FileDragOutResponse file_drag_out_response = 43;
   }
 }
 

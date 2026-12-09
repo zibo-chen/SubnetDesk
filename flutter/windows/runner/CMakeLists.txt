@@ -1,6 +1,15 @@
 cmake_minimum_required(VERSION 3.14)
 project(runner LANGUAGES CXX)
 
+set(runner_manifest "${CMAKE_CURRENT_SOURCE_DIR}/runner.exe.manifest")
+if("$ENV{SUBNETDESK_EXPERIMENTAL_DRAG_OUT}" STREQUAL "1")
+  # An elevated drop target cannot receive a drag from ordinary Explorer.
+  file(READ "${runner_manifest}" runner_manifest_xml)
+  string(REPLACE "requireAdministrator" "asInvoker" runner_manifest_xml "${runner_manifest_xml}")
+  set(runner_manifest "${CMAKE_CURRENT_BINARY_DIR}/drag-out.exe.manifest")
+  file(WRITE "${runner_manifest}" "${runner_manifest_xml}")
+endif()
+
 # Define the application target. To change its name, change BINARY_NAME in the
 # top-level CMakeLists.txt, not the value here, or `flutter run` will no longer
 # work.
@@ -14,13 +23,13 @@ add_executable(${BINARY_NAME} WIN32
   "win32_window.cpp"
   "${FLUTTER_MANAGED_DIR}/generated_plugin_registrant.cc"
   "Runner.rc"
-  "runner.exe.manifest"
+  "${runner_manifest}"
 )
 
 add_executable(subnetdesk_portable_launcher WIN32
   "portable_main.cpp"
   "Runner.rc"
-  "runner.exe.manifest"
+  "${runner_manifest}"
 )
 apply_standard_settings(subnetdesk_portable_launcher)
 set_target_properties(subnetdesk_portable_launcher PROPERTIES OUTPUT_NAME "SubnetDeskLauncher")
@@ -29,7 +38,7 @@ set_target_properties(subnetdesk_portable_launcher PROPERTIES OUTPUT_NAME "Subne
 # that need different build settings.
 apply_standard_settings(${BINARY_NAME})
 
-# runner.exe.manifest supplies the UAC level for both executables.
+# The selected manifest supplies the UAC level for both executables.
 target_link_options(${BINARY_NAME} PRIVATE "/MANIFESTUAC:NO")
 target_link_options(subnetdesk_portable_launcher PRIVATE "/MANIFESTUAC:NO")
 

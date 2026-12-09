@@ -227,6 +227,10 @@ struct MouseButtonHolds {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+static MOUSE_BUTTON_HOLDS: std::sync::OnceLock<Mutex<MouseButtonHolds>> =
+    std::sync::OnceLock::new();
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 impl MouseButtonHolds {
     const BUTTONS: [i32; 5] = [
         MOUSE_BUTTON_LEFT,
@@ -539,6 +543,10 @@ pub struct Connection {
     file_transferred: bool,
     #[cfg(windows)]
     portable: PortableState,
+    #[cfg(all(windows, feature = "flutter"))]
+    drag_out_export: Option<crate::windows_file_drag_out::Export>,
+    #[cfg(all(windows, feature = "flutter"))]
+    drag_out_probed: bool,
     voice_call_request_timestamp: Option<NonZeroI64>,
     voice_calling: bool,
     options_in_login: Option<OptionMessage>,
@@ -718,6 +726,10 @@ impl Connection {
             file_transferred: false,
             #[cfg(windows)]
             portable: Default::default(),
+            #[cfg(all(windows, feature = "flutter"))]
+            drag_out_export: None,
+            #[cfg(all(windows, feature = "flutter"))]
+            drag_out_probed: true,
             audio_sender: None,
             voice_call_request_timestamp: None,
             voice_calling: false,
@@ -1069,6 +1081,10 @@ impl Connection {
                     }
                     #[cfg(windows)]
                     conn.portable_check();
+                    #[cfg(all(windows, feature = "flutter"))]
+                    if conn.drag_out_export.as_ref().is_some_and(|drag| drag.expired()) {
+                        conn.drag_out_export = None;
+                    }
                     raii::AuthedConnID::check_wake_lock_on_setting_changed();
                     if let Some((instant, minute)) = conn.auto_disconnect_timer.as_ref() {
                         if instant.elapsed().as_secs() > minute * 60 {
@@ -1156,8 +1172,6 @@ impl Connection {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn handle_input(id: i32, receiver: std_mpsc::Receiver<MessageInput>, tx: Sender) {
         static KEY_HOLDS: std::sync::OnceLock<Mutex<HashMap<HeldKeyCode, usize>>> =
-            std::sync::OnceLock::new();
-        static MOUSE_BUTTON_HOLDS: std::sync::OnceLock<Mutex<MouseButtonHolds>> =
             std::sync::OnceLock::new();
         let holds = KEY_HOLDS.get_or_init(Mutex::default);
         let mouse_holds = MOUSE_BUTTON_HOLDS.get_or_init(Mutex::default);
@@ -1474,13 +1488,6 @@ impl Connection {
             self.inner.id(),
             auth_conn_type,
             self.session_key(),
-            #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
-            (auth_conn_type == AuthConnType::Remote
-                && self.file
-                && self.lr.receive_desktop_file_drop
-                && !self.web_client)
-                .then(|| self.inner.tx.as_ref().map(|tx| (self.ip.clone(), tx.clone())))
-                .flatten(),
         ));
         self.session_last_recv_time = SESSIONS
             .lock()
@@ -1526,6 +1533,10 @@ impl Connection {
         }
         #[cfg(target_os = "windows")]
         {
+            #[cfg(feature = "flutter")]
+            if self.can_drag_out_file() {
+                platform_additions.insert("experimental_file_drag_out".into(), json!(true));
+            }
             platform_additions.insert(
                 "user_session_display_recovery".into(),
                 json!(crate::desktop_runtime::is_host()),
@@ -2407,6 +2418,14 @@ impl Connection {
                     }
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     if self.peer_keyboard_enabled() {
+                        #[cfg(all(windows, feature = "flutter"))]
+                        if me.mask >> 3 == MOUSE_BUTTON_LEFT {
+                            match me.mask & MOUSE_TYPE_MASK {
+                                MOUSE_TYPE_DOWN => self.drag_out_probed = false,
+                                MOUSE_TYPE_UP => self.drag_out_probed = true,
+                                _ => {}
+                            }
+                        }
                         if is_left_up(&me) {
                             CLICK_TIME.store(get_time(), Ordering::SeqCst);
                         } else {
@@ -2962,6 +2981,10 @@ impl Connection {
                     _ => {}
                 },
                 Some(message::Union::Misc(misc)) => match misc.union {
+                    #[cfg(all(windows, feature = "flutter"))]
+                    Some(misc::Union::FileDragOutRequest(request)) => {
+                        self.handle_file_drag_out(request).await;
+                    }
                     Some(misc::Union::SwitchDisplay(s)) => {
                         self.handle_switch_display(s).await;
                     }
@@ -4901,6 +4924,114 @@ impl Connection {
         }
     }
 
+    #[cfg(all(windows, feature = "flutter"))]
+    fn can_drag_out_file(&self) -> bool {
+        self.is_authed_remote_conn()
+            && !self.web_client
+            && self.peer_keyboard_enabled()
+            && self.file
+            && crate::get_builtin_option(keys::OPTION_ONE_WAY_FILE_TRANSFER) != "Y"
+            && crate::windows_file_drag_out::enabled()
+    }
+
+    #[cfg(all(windows, feature = "flutter"))]
+    async fn handle_file_drag_out(&mut self, request: FileDragOutRequest) {
+        use crate::windows_file_drag_out::Export;
+        use file_drag_out_request::Action;
+
+        let id = request.id;
+        if id == 0 || !self.can_drag_out_file() {
+            self.drag_out_export = None;
+            return;
+        }
+        let mut response = FileDragOutResponse { id, ..Default::default() };
+        match request.action {
+            Some(Action::Probe(true)) => {
+                let conn_id = self.inner.id();
+                let owns_button = MOUSE_BUTTON_HOLDS.get().is_some_and(|holds| {
+                    let Ok(holds) = holds.lock() else { return false };
+                    let left = &holds.owners[0];
+                    left.len() == 1 && left.contains(&conn_id)
+                });
+                if self.drag_out_probed || !owns_button || self.drag_out_export.is_some() {
+                    response.set_error("No eligible Explorer drag".to_owned());
+                } else {
+                    self.drag_out_probed = true;
+                    let max_files = request.max_files;
+                    match hbb_common::tokio::task::spawn_blocking(move || Export::capture(id, max_files)).await {
+                        Ok(Ok((export, offer))) => {
+                            // AppKit may consume the physical mouse-up after the handoff.
+                            // End this connection's hold through the ordinary input queue.
+                            self.input_mouse(
+                                MouseEvent {
+                                    mask: MOUSE_TYPE_UP | (MOUSE_BUTTON_LEFT << 3),
+                                    ..Default::default()
+                                },
+                                conn_id,
+                                self.lr.my_name.clone(),
+                                self.peer_argb,
+                                true,
+                                self.show_my_cursor,
+                            );
+                            self.drag_out_export = Some(export);
+                            response.set_offer(offer);
+                        }
+                        Ok(Err(error)) => {
+                            log::debug!("Explorer drag probe did not capture the selection: {error}");
+                            response.set_error("No supported Explorer file selection".to_owned());
+                        }
+                        Err(error) => {
+                            log::warn!("Explorer drag probe failed: {error}");
+                            response.set_error("Explorer drag probe failed".to_owned());
+                        }
+                    }
+                }
+            }
+            Some(Action::ReadOffset(offset)) => {
+                match self.drag_out_export.take() {
+                    Some(mut export) if export.id == id => {
+                        let file_index = request.file_index;
+                        match hbb_common::tokio::task::spawn_blocking(move || {
+                            let block = export.read(file_index, offset);
+                            (export, block)
+                        }).await {
+                            Ok((export, block)) => {
+                                self.drag_out_export = Some(export);
+                                match block {
+                                    Ok(block) => response.set_block(block),
+                                    Err(error) => {
+                                        log::warn!("Explorer drag file {file_index} could not be read: {error}");
+                                        response.set_error("Could not read the dragged file".to_owned());
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                log::warn!("Explorer drag read worker failed: {error}");
+                                response.set_error("Explorer drag read failed".to_owned());
+                            }
+                        }
+                    }
+                    other => {
+                        self.drag_out_export = other;
+                        response.set_error("Explorer drag expired".to_owned());
+                    }
+                }
+            }
+            Some(Action::Close(true)) => {
+                if self.drag_out_export.as_ref().is_some_and(|export| export.id == id) {
+                    self.drag_out_export = None;
+                }
+                return;
+            }
+            _ => return,
+        }
+        let mut misc = Misc::new();
+        misc.set_file_drag_out_response(response);
+        let mut message = Message::new();
+        message.set_misc(misc);
+        self.send(message).await;
+    }
+
     fn is_authed_remote_conn(&self) -> bool {
         if let Some(id) = self.authed_conn_id.as_ref() {
             return id.conn_type() == AuthConnType::Remote;
@@ -5998,50 +6129,6 @@ pub struct AuthedConn {
     pub conn_id: i32,
     pub conn_type: AuthConnType,
     pub session_key: SessionKey,
-    #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
-    pub(crate) desktop_file_drop: Option<(String, Sender)>,
-}
-
-#[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
-pub(crate) fn desktop_file_drop_targets() -> Vec<Value> {
-    let Ok(connections) = AUTHED_CONNS.lock() else {
-        return Vec::new();
-    };
-    connections
-        .iter()
-        .filter_map(|connection| {
-            let (address, sender) = connection.desktop_file_drop.as_ref()?;
-            (!sender.is_closed()).then(|| {
-                json!({
-                    "id": connection.conn_id,
-                    "name": connection.session_key.name,
-                    "address": address,
-                })
-            })
-        })
-        .collect()
-}
-
-#[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
-pub(crate) fn send_desktop_file_drop(
-    conn_id: i32,
-    drop: DesktopFileDrop,
-) -> hbb_common::ResultType<()> {
-    let mut misc = Misc::new();
-    misc.set_desktop_file_drop(drop);
-    let mut message = Message::new();
-    message.set_misc(misc);
-    let connections = AUTHED_CONNS.lock().map_err(|_| {
-        hbb_common::anyhow::anyhow!("Unable to read the current desktop connections")
-    })?;
-    let (_, sender) = connections
-        .iter()
-        .find(|connection| connection.conn_id == conn_id)
-        .and_then(|connection| connection.desktop_file_drop.as_ref())
-        .ok_or_else(|| hbb_common::anyhow::anyhow!("The desktop connection is no longer available"))?;
-    sender
-        .send((Instant::now(), Arc::new(message)))
-        .map_err(|_| hbb_common::anyhow::anyhow!("The desktop connection is no longer available"))
 }
 
 mod raii {
@@ -6087,15 +6174,11 @@ mod raii {
             conn_id: i32,
             conn_type: AuthConnType,
             session_key: SessionKey,
-            #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
-            desktop_file_drop: Option<(String, Sender)>,
         ) -> Self {
             AUTHED_CONNS.lock().unwrap().push(AuthedConn {
                 conn_id,
                 conn_type,
                 session_key,
-                #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
-                desktop_file_drop,
             });
             Self::check_wake_lock();
             use std::sync::Once;
@@ -6929,8 +7012,6 @@ mod test {
             conn_id,
             conn_type,
             session_key,
-            #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
-            desktop_file_drop: None,
         };
         let mine = key(7, "peer");
         let remote = AuthConnType::Remote;
@@ -6949,51 +7030,5 @@ mod test {
         // is all three fields, and either of those is someone else's screen to lock.
         assert!(!replaced_by(&conn(3, remote, key(8, "peer")), 2, &mine));
         assert!(!replaced_by(&conn(3, remote, key(7, "other")), 2, &mine));
-    }
-
-    #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
-    #[test]
-    fn desktop_file_offer_goes_only_to_the_selected_connection() {
-        let (selected_tx, mut selected_rx) = mpsc::unbounded_channel();
-        let (other_tx, mut other_rx) = mpsc::unbounded_channel();
-        let selected = i32::MAX - 10;
-        let other = selected - 1;
-        let entries = [(selected, selected_tx), (other, other_tx)];
-        AUTHED_CONNS.lock().unwrap().extend(entries.into_iter().map(
-            |(conn_id, sender)| AuthedConn {
-                conn_id,
-                conn_type: AuthConnType::Remote,
-                session_key: SessionKey {
-                    peer_id: conn_id.to_string(),
-                    name: "Controller".into(),
-                    session_id: conn_id as u64,
-                },
-                desktop_file_drop: Some(("127.0.0.1".into(), sender)),
-            },
-        ));
-        let drop = DesktopFileDrop {
-            items: vec![DesktopFileDropItem {
-                path: "/example/report.txt".into(),
-                name: "report.txt".into(),
-                size: 5,
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let delivery = send_desktop_file_drop(selected, drop.clone());
-        let received = selected_rx.try_recv();
-        let unselected = other_rx.try_recv();
-        AUTHED_CONNS
-            .lock()
-            .unwrap()
-            .retain(|entry| entry.conn_id != selected && entry.conn_id != other);
-
-        assert!(delivery.is_ok());
-        assert_eq!(
-            received.unwrap().1.misc().desktop_file_drop(),
-            &drop,
-        );
-        assert!(unselected.is_err());
-        assert!(send_desktop_file_drop(selected, drop).is_err());
     }
 }

@@ -5,7 +5,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/consts.dart';
-import 'package:flutter_hbb/desktop/pages/file_manager_page.dart';
 import 'package:flutter_hbb/desktop/widgets/file_transfer_drop.dart';
 import 'package:flutter_hbb/models/file_model.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -157,20 +156,18 @@ Future<void> _nativeDrop(
 }
 
 void main() {
-  testWidgets('a full file window refuses new offers and dismisses one batch',
+  testWidgets('hands uploaded files from the remote window to the main window',
       (tester) async {
     const peerId = 'peer';
+    const files = ['/local/report.txt'];
     const channel = MethodChannel('mixin.one/flutter_multi_window_channel');
-    final page = FileManagerPage(id: peerId, password: null);
     final messenger = tester.binding.defaultBinaryMessenger;
+    final requests = <Map>[];
     messenger.setMockMethodCallHandler(channel, (call) async {
       expect(call.method, kWindowConnect);
       final args = call.arguments as Map;
       expect(args['targetWindowId'], kMainWindowId);
-      final request = args['arguments'] as Map;
-      expect(request['id'], peerId);
-      expect(request['isFileTransfer'], isTrue);
-      return page.queueOfferedFiles(request['offeredFiles'] as String?);
+      requests.add(args['arguments'] as Map);
     });
     addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
 
@@ -178,61 +175,13 @@ void main() {
     desktopType = DesktopType.remote;
     addTearDown(() => desktopType = previousDesktopType);
     await tester.pumpWidget(_window(const SizedBox()));
-    final context = tester.element(find.byType(Scaffold));
-    String offer(int batch) => '[{"path":"/file-$batch","name":"file-$batch"}]';
-    Future<bool?> handOff(int batch) => connect(
-          context,
-          peerId,
-          isFileTransfer: true,
-          offeredFiles: offer(batch),
-        );
+    await connect(tester.element(find.byType(Scaffold)), peerId,
+        isFileTransfer: true, droppedFiles: files);
 
-    for (var batch = 0; batch < 8; batch++) {
-      expect(await handOff(batch), isTrue);
-    }
-    expect(await handOff(8), isFalse);
-    expect(await handOff(0), isTrue);
-
-    // Dismissing the displayed offer frees one slot and preserves the rest.
-    page.dismissFileOffer(offer(0));
-    expect(await handOff(8), isTrue);
-    expect(await handOff(9), isFalse);
-    expect(await handOff(1), isTrue);
-  });
-
-  test('reads Windows offers using the source path rules', () {
-    const offer = r'''[
-      {"path":"C:\\Users\\Public\\share","name":"share","directory":true,"size":0},
-      {"path":"D:\\read me.txt","name":"read me.txt","directory":false,"size":12},
-      {"path":"D:\\read me.txt","name":"read me.txt","directory":false,"size":12},
-      {"path":"C:\\Users\\Public\\report.txt","name":"another.txt","size":1},
-      {"path":"relative.txt","name":"relative.txt","size":1}
-    ]''';
-    final accepted = receivedDesktopFiles(offer, isWindows: true);
-    expect(accepted.isLocal, isFalse);
-    expect(accepted.items.map((item) => item.name), ['share', 'read me.txt']);
-    expect(accepted.items.first.isDirectory, isTrue);
-    expect(accepted.items.last.size, 12);
-    expect(receivedDesktopFiles(offer, isWindows: false).items, isEmpty);
-  });
-
-  test('keeps unsent items from a partially accepted remote drop', () {
-    const offer = r'''[
-      {"path":"C:\\Source\\sent.txt","name":"sent.txt","size":12},
-      {"path":"C:\\Source\\待保存","name":"待保存","directory":true,"size":0}
-    ]''';
-    final items = receivedDesktopFiles(offer, isWindows: true);
-    final remaining = remainingDesktopFileOffer(items, {r'C:\Source\sent.txt'});
-
-    final folder =
-        receivedDesktopFiles(remaining!, isWindows: true).items.single;
-    expect(folder.path, r'C:\Source\待保存');
-    expect(folder.name, '待保存');
-    expect(folder.isDirectory, isTrue);
-    expect(folder.size, 0);
-    expect(
-        remainingDesktopFileOffer(items, items.items.map((e) => e.path).toSet()),
-        isNull);
+    final request = requests.single;
+    expect(request['id'], peerId);
+    expect(request['isFileTransfer'], isTrue);
+    expect(request['droppedFiles'], files);
   });
 
   testWidgets('remote desktop stages each native file once while enabled', (

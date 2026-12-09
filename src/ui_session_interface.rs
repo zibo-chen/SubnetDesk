@@ -1693,8 +1693,8 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn job_done(&self, id: i32, file_num: i32);
     fn clear_all_jobs(&self);
     fn new_message(&self, msg: String);
-    #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
-    fn desktop_file_drop(&self, _items: String) {}
+    #[cfg(all(target_os = "macos", feature = "flutter"))]
+    fn file_drag_out_response(&self, _response: FileDragOutResponse) {}
     fn update_transfer_list(&self);
     fn load_last_job(&self, cnt: i32, job_json: &str, auto_start: bool);
     fn update_folder_files(

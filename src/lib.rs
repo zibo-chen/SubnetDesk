@@ -74,9 +74,10 @@ pub(crate) fn mark_wayland_greeter() {
     WAYLAND_GREETER.store(true, std::sync::atomic::Ordering::Release);
 }
 
-#[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
-mod desktop_file_drop;
 mod lang;
+#[cfg(all(windows, feature = "flutter"))]
+#[path = "platform/windows_file_drag_out.rs"]
+mod windows_file_drag_out;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod port_forward;
 

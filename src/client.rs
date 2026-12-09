@@ -2294,10 +2294,6 @@ impl LoginConfigHandler {
             .into(),
             hwid,
             avatar,
-            receive_desktop_file_drop: cfg!(all(
-                feature = "flutter",
-                not(any(target_os = "android", target_os = "ios"))
-            )) && self.conn_type == ConnType::DEFAULT_CONN,
             ..Default::default()
         };
         match self.conn_type {

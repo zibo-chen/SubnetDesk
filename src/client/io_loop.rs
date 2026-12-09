@@ -1892,14 +1892,11 @@ impl<T: InvokeUiSession> Remote<T> {
                     Some(misc::Union::ChatMessage(c)) => {
                         self.handler.new_message(c.text);
                     }
-                    #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
-                    Some(misc::Union::DesktopFileDrop(drop))
-                        if self.handler.is_default()
-                            && self.handler.lc.read().unwrap().peer_info.is_some() =>
+                    #[cfg(all(target_os = "macos", feature = "flutter"))]
+                    Some(misc::Union::FileDragOutResponse(response))
+                        if self.handler.is_default() && response.id != 0 =>
                     {
-                        if let Some(items) = crate::desktop_file_drop::event_payload(drop) {
-                            self.handler.desktop_file_drop(items);
-                        }
+                        self.handler.file_drag_out_response(response);
                     }
                     Some(misc::Union::PermissionInfo(_)) => {
                         log::debug!("Ignoring obsolete server permission bitmap in LAN-only mode");

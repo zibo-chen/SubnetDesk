@@ -942,8 +942,11 @@ def build_flutter_dmg(version, features):
     # so the universal-by-default ARCHS_STANDARD doesn't try to link a missing slice.
     # FLUTTER_XCODE_* env vars are forwarded to xcodebuild as build settings.
     mac_arch = 'arm64' if platform.machine().lower() in ('arm64', 'aarch64') else 'x86_64'
+    drag_out = ''
+    if os.environ.get('SUBNETDESK_EXPERIMENTAL_DRAG_OUT') == '1':
+        drag_out = ' --dart-define=SUBNETDESK_EXPERIMENTAL_DRAG_OUT=1'
     system2(
-        f'FLUTTER_XCODE_ARCHS={mac_arch} FLUTTER_XCODE_ONLY_ACTIVE_ARCH=YES flutter build macos --release')
+        f'FLUTTER_XCODE_ARCHS={mac_arch} FLUTTER_XCODE_ONLY_ACTIVE_ARCH=YES flutter build macos --release{drag_out}')
     app_path = './build/macos/Build/Products/Release/SubnetDesk.app'
     system2(
         f'codesign --force --sign - --options runtime '

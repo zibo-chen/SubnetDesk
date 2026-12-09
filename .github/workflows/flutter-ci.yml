@@ -2,6 +2,11 @@ name: SubnetDesk Installers CI
 
 on:
   workflow_dispatch:
+    inputs:
+      drag-out-experiment:
+        description: Build macOS and Windows packages with remote file drag-out enabled
+        type: boolean
+        default: false
   pull_request:
     paths-ignore:
     - "docs/**"
@@ -21,3 +26,4 @@ jobs:
       upload-artifact: true
       publish-release: false
       build-mobile: false
+      drag-out-experiment: ${{ inputs.drag-out-experiment == true }}

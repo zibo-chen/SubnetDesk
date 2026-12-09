@@ -13,6 +13,7 @@ import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/desktop/pages/remote_page.dart';
 import 'package:flutter_hbb/desktop/widgets/file_transfer_drop.dart';
+import 'package:flutter_hbb/desktop/widgets/remote_file_drag_out.dart';
 import 'package:flutter_hbb/desktop/widgets/remote_screen_wall.dart';
 import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
@@ -50,7 +51,6 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
   final contentKey = UniqueKey();
   final _showScreenWall = false.obs;
   final _wallInputSession = Rxn<FFI>();
-  final _openingFileOffer = false.obs;
   static const IconData selectedIcon = Icons.desktop_windows_sharp;
   static const IconData unselectedIcon = Icons.desktop_windows_outlined;
 
@@ -297,99 +297,14 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
               }
             }
           },
-          child: Stack(
-            fit: StackFit.passthrough,
-            children: [
-              wall,
-              if (recipient != null)
-                Positioned(
-                  bottom: 20,
-                  left: 20,
-                  right: 20,
-                  child: _incomingFileOffer(recipient.session),
-                ),
-            ],
-          ),
+          child: isMacOS && RemoteFileDragOut.enabled
+              ? RemoteFileDragOut(
+                  session: recipient?.session,
+                  child: wall,
+                )
+              : wall,
         );
       });
-
-  Widget _incomingFileOffer(FFI ffi) {
-    final offers = ffi.ffiModel.desktopFileDrops;
-    if (offers.isEmpty) return const SizedBox.shrink();
-    final offer = offers.first;
-    final items = receivedDesktopFiles(
-      offer,
-      isWindows: ffi.ffiModel.pi.platform == kPeerPlatformWindows,
-    ).items;
-    final opened = _openingFileOffer.value;
-    final names = items.map((item) => item.name).join(', ');
-    String label(String zh, String en) => subnetText(context, zh, en);
-    return Align(
-      alignment: Alignment.bottomCenter,
-      child: Material(
-        color: Theme.of(context).colorScheme.secondaryContainer,
-        borderRadius: BorderRadius.circular(8),
-        child: Padding(
-          padding: const EdgeInsets.all(12),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(items.isEmpty
-                  ? label('无法读取对方提供的文件', 'The offered files could not be read')
-                  : label('对方发送了 ${items.length} 项文件', '${items.length} items offered')),
-              if (names.isNotEmpty)
-                Text(names, maxLines: 2, overflow: TextOverflow.ellipsis),
-              Wrap(
-                spacing: 8,
-                children: [
-                  TextButton(
-                    onPressed: opened ? null : () => offers.remove(offer),
-                    child: Text(label('忽略', 'Dismiss')),
-                  ),
-                  FilledButton(
-                    onPressed: opened || items.isEmpty
-                        ? null
-                        : () => _openFileOffer(ffi, offer),
-                    child: Text(label('选择保存位置', 'Choose where to save')),
-                  ),
-                ],
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  Future<void> _openFileOffer(FFI ffi, String offer) async {
-    final recipient = _desktopFileRecipient();
-    if (_openingFileOffer.value ||
-        recipient == null ||
-        recipient.session != ffi) {
-      return;
-    }
-    _openingFileOffer.value = true;
-    try {
-      final accepted = await connect(context, recipient.fingerprint,
-          isFileTransfer: true, offeredFiles: offer);
-      if (accepted == true) {
-        ffi.ffiModel.desktopFileDrops.remove(offer);
-      } else if (mounted) {
-        showToast(subnetText(
-            context,
-            '文件传输窗口暂时无法接收，请稍后重试',
-            'File transfer could not accept these files. Try again shortly.'));
-      }
-    } catch (e) {
-      debugPrint('Could not open file transfer for offered files: $e');
-      if (mounted) {
-        showToast(subnetText(
-            context, '无法打开文件传输窗口', 'Could not open file transfer'));
-      }
-    } finally {
-      if (mounted) _openingFileOffer.value = false;
-    }
-  }
 
   ({FFI session, String fingerprint})? _desktopFileRecipient() {
     final state = tabController.state.value;
@@ -398,6 +313,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
     final ffi = page.mountedFfi;
     if (ffi == null ||
         ffi.closed ||
+        ffi.ffiModel.connectionInterrupted ||
         !ffi.ffiModel.pi.isSet.value ||
         ffi.ffiModel.waitForFirstImage.value ||
         ffi.ffiModel.viewOnly ||

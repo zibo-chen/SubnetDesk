@@ -1087,9 +1087,42 @@ impl InvokeUiSession for FlutterHandler {
         self.push_event("chat_client_mode", &[("text", &msg)], &[]);
     }
 
-    #[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
-    fn desktop_file_drop(&self, items: String) {
-        self.push_event("desktop_file_drop", &[("items", &items)], &[]);
+    #[cfg(target_os = "macos")]
+    fn file_drag_out_response(&self, response: FileDragOutResponse) {
+        use file_drag_out_response::Result;
+
+        let id = response.id.to_string();
+        let event = "file_drag_out_response";
+        match response.result {
+            Some(Result::Offer(offer)) => {
+                let files = if offer.files.is_empty() && !offer.name.is_empty() {
+                    vec![FileDragOutFile { name: offer.name, size: offer.size, ..Default::default() }]
+                } else {
+                    offer.files
+                };
+                if files.is_empty() || files.len() > 32 || files.iter().any(|file| file.name.len() > 1024) {
+                    return;
+                }
+                let entries: Vec<_> = files.into_iter()
+                    .map(|file| json!({"name": file.name, "size": file.size}))
+                    .collect();
+                self.push_event(event, &[("id", &id), ("files", &json!(entries).to_string())], &[]);
+            }
+            Some(Result::Block(block)) if block.data.len() <= 512 * 1024 => self.push_event(
+                event,
+                &[
+                    ("id", &id),
+                    ("file_index", &block.file_index.to_string()),
+                    ("offset", &block.offset.to_string()),
+                    ("data", &crate::common::encode64(&block.data)),
+                ],
+                &[],
+            ),
+            Some(Result::Error(error)) if error.len() <= 1024 => {
+                self.push_event(event, &[("id", &id), ("error", &error)], &[]);
+            }
+            _ => {}
+        }
     }
 
     fn switch_display(&self, display: &SwitchDisplay) {

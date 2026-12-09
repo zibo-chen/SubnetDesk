@@ -2730,7 +2730,7 @@ List<String>? urlLinkToCmdArgs(Uri uri) {
   return null;
 }
 
-Future<bool?> connectMainDesktop(
+Future<void> connectMainDesktop(
   String id, {
   required bool isFileTransfer,
   required bool isViewCamera,
@@ -2739,16 +2739,13 @@ Future<bool?> connectMainDesktop(
   required bool isRDP,
   String? password,
   List<String> droppedFiles = const [],
-  String? offeredFiles,
 }) async {
   if (isFileTransfer) {
-    final result = await rustDeskWinManager.newFileTransfer(
+    await rustDeskWinManager.newFileTransfer(
       id,
       password: password,
       droppedFiles: droppedFiles,
-      offeredFiles: offeredFiles,
     );
-    return offeredFiles == null ? null : result.result == true;
   } else if (isViewCamera) {
     await rustDeskWinManager.newViewCamera(id, password: password);
   } else if (isTcpTunneling || isRDP) {
@@ -2758,7 +2755,6 @@ Future<bool?> connectMainDesktop(
   } else {
     await rustDeskWinManager.newRemoteDesktop(id, password: password);
   }
-  return null;
 }
 
 /// Connect to a peer with [id].
@@ -2766,8 +2762,7 @@ Future<bool?> connectMainDesktop(
 /// If [isViewCamera], starts a session only for view camera.
 /// If [isTcpTunneling], starts a session only for tcp tunneling.
 /// If [isRDP], starts a session only for rdp.
-/// If [offeredFiles] is supplied on desktop, returns whether they were queued.
-Future<bool?> connect(
+Future<void> connect(
   BuildContext context,
   String id, {
   bool isFileTransfer = false,
@@ -2778,9 +2773,8 @@ Future<bool?> connect(
   String? password,
   String? username,
   List<String> droppedFiles = const [],
-  String? offeredFiles,
 }) async {
-  if (id == '') return null;
+  if (id == '') return;
   if (!isDesktop || desktopType == DesktopType.main) {
     try {
       if (Get.isRegistered<IDTextEditingController>()) {
@@ -2799,10 +2793,9 @@ Future<bool?> connect(
     "more than one connect type",
   );
 
-  bool? offerAccepted;
   if (isDesktop) {
     if (desktopType == DesktopType.main) {
-      offerAccepted = await connectMainDesktop(
+      await connectMainDesktop(
         id,
         isFileTransfer: isFileTransfer,
         isViewCamera: isViewCamera,
@@ -2811,29 +2804,25 @@ Future<bool?> connect(
         isRDP: isRDP,
         password: password,
         droppedFiles: droppedFiles,
-        offeredFiles: offeredFiles,
       );
     } else {
-      final result =
-          await rustDeskWinManager.call(WindowType.Main, kWindowConnect, {
-            'id': id,
-            'isFileTransfer': isFileTransfer,
-            'isViewCamera': isViewCamera,
-            'isTerminal': isTerminal,
-            'isTcpTunneling': isTcpTunneling,
-            'isRDP': isRDP,
-            'password': password,
-            if (droppedFiles.isNotEmpty) 'droppedFiles': droppedFiles,
-            if (offeredFiles != null) 'offeredFiles': offeredFiles,
-          });
-      if (offeredFiles != null) offerAccepted = result.result == true;
+      await rustDeskWinManager.call(WindowType.Main, kWindowConnect, {
+        'id': id,
+        'isFileTransfer': isFileTransfer,
+        'isViewCamera': isViewCamera,
+        'isTerminal': isTerminal,
+        'isTcpTunneling': isTcpTunneling,
+        'isRDP': isRDP,
+        'password': password,
+        if (droppedFiles.isNotEmpty) 'droppedFiles': droppedFiles,
+      });
     }
   } else {
     if (isFileTransfer) {
       if (isAndroid) {
         if (!await AndroidPermissionManager.check(kManageExternalStorage)) {
           if (!await AndroidPermissionManager.request(kManageExternalStorage)) {
-            return null;
+          return;
           }
         }
       }
@@ -2920,7 +2909,6 @@ Future<bool?> connect(
       currentFocus.unfocus();
     }
   }
-  return offerAccepted;
 }
 
 // Simple wrapper of built-in types for reference use.

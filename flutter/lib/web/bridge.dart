@@ -1029,13 +1029,14 @@ class RustdeskImpl {
   @override
   String mainGetLanProxy({dynamic hint}) => '{}';
 
-  Future<String> mainGetDesktopFileDropTargets({dynamic hint}) async => '[]';
-
-  Future<String> mainOfferDesktopFiles({
-    required int connId,
-    required List<String> paths,
+  Future<bool> sessionFileDragOut({
+    required SessionID sessionId,
+    required int id,
+    required String action,
+    required int fileIndex,
+    required int offset,
     dynamic hint,
-  }) async => 'Desktop drag and drop is unavailable';
+  }) async => false;
 
   @override
   Future<String> mainSaveLanProxy({

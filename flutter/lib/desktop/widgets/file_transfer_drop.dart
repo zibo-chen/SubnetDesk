@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:desktop_drop/desktop_drop.dart';
@@ -9,58 +8,6 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter_hbb/common/widgets/subnet_ui.dart';
 import 'package:flutter_hbb/models/file_model.dart';
 import 'package:path/path.dart' as path;
-
-SelectedItems receivedDesktopFiles(String offer, {required bool isWindows}) {
-  final selected = SelectedItems(isLocal: false);
-  final filePaths = isWindows ? PathUtil.windowsContext : PathUtil.posixContext;
-  final Set<String> seen = {};
-  try {
-    final rows = jsonDecode(offer);
-    if (rows is! List || rows.length > 64) return selected;
-    for (final row in rows) {
-      if (row is! Map) continue;
-      final source = row['path'];
-      final name = row['name'];
-      final size = row['size'];
-      if (source is! String ||
-          name is! String ||
-          size is! int ||
-          size < 0 ||
-          !filePaths.isAbsolute(source) ||
-          source.contains('\u0000') ||
-          filePaths.basename(source) != name ||
-          !PathUtil.validName(name, isWindows) ||
-          !seen.add(source)) {
-        continue;
-      }
-      selected.add(
-        Entry()
-          ..path = source
-          ..name = name
-          ..size = size
-          ..entryType = row['directory'] == true ? 0 : 4,
-      );
-    }
-  } on FormatException {
-    return selected;
-  }
-  return selected;
-}
-
-String? remainingDesktopFileOffer(
-    SelectedItems files, Set<String> submittedPaths) {
-  final remaining = [
-    for (final item in files.items)
-      if (!submittedPaths.contains(item.path))
-        {
-          'path': item.path,
-          'name': item.name,
-          'directory': item.isDirectory,
-          'size': item.size,
-        },
-  ];
-  return remaining.isEmpty ? null : jsonEncode(remaining);
-}
 
 List<String> nativeFileDropPaths(Iterable<String> paths) => paths
     .where((file) => path.isAbsolute(file) && path.basename(file).isNotEmpty)
@@ -91,14 +38,12 @@ class RemoteDesktopFileDrop extends StatefulWidget {
     required this.onDrop,
     required this.child,
     required this.recipient,
-    this.hoverLabel,
   }) : assert(!enabled || recipient != null);
 
   final bool enabled;
   final Object? recipient;
   final ValueChanged<List<String>> onDrop;
   final Widget child;
-  final String? hoverLabel;
 
   @override
   State<RemoteDesktopFileDrop> createState() => _RemoteDesktopFileDropState();
@@ -159,12 +104,11 @@ class _RemoteDesktopFileDropState extends State<RemoteDesktopFileDrop> {
                     child: Chip(
                       avatar: const Icon(Icons.upload_file_outlined),
                       label: Text(
-                        widget.hoverLabel ??
-                            subnetText(
-                              context,
-                              '松开后选择远端文件夹',
-                              'Drop to choose a remote folder',
-                            ),
+                        subnetText(
+                          context,
+                          '松开后选择远端文件夹',
+                          'Drop to choose a remote folder',
+                        ),
                       ),
                     ),
                   ),

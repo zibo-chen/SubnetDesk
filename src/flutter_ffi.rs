@@ -1943,29 +1943,6 @@ pub fn main_get_lan_server_info() -> String {
     crate::lan_ui::lan_server_info()
 }
 
-pub fn main_get_desktop_file_drop_targets() -> String {
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    {
-        let targets = crate::server::desktop_file_drop_targets();
-        return serde_json::Value::Array(targets).to_string();
-    }
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    "[]".to_owned()
-}
-
-pub fn main_offer_desktop_files(conn_id: i32, paths: Vec<String>) -> String {
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    return crate::desktop_file_drop::offer(conn_id, paths)
-        .err()
-        .map(|error| error.to_string())
-        .unwrap_or_default();
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    {
-        let _ = (conn_id, paths);
-        "Desktop drag and drop is unavailable".to_owned()
-    }
-}
-
 pub fn main_request_host_permissions() -> String {
     crate::host_permissions::request()
         .err()
@@ -2114,6 +2091,39 @@ pub fn session_send_pointer(session_id: SessionID, msg: String) {
 /// legitimate mouse events may be silently dropped by the early-return logic below.
 pub fn session_send_mouse(session_id: SessionID, msg: String) {
     send_mouse_with_position(session_id, msg, None);
+}
+
+pub fn session_file_drag_out(
+    session_id: SessionID,
+    id: u32,
+    action: String,
+    file_index: u32,
+    offset: i64,
+) -> bool {
+    #[cfg(target_os = "macos")]
+    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+        use base::message_proto::{FileDragOutRequest, Message, Misc};
+        if id == 0 || !session.is_default() {
+            return false;
+        }
+        let mut request = FileDragOutRequest { id, file_index, ..Default::default() };
+        match action.as_str() {
+            "probe" => {
+                request.max_files = 32;
+                request.set_probe(true);
+            }
+            "read" if offset >= 0 => request.set_read_offset(offset as u64),
+            "close" => request.set_close(true),
+            _ => return false,
+        }
+        let mut misc = Misc::new();
+        misc.set_file_drag_out_request(request);
+        let mut message = Message::new();
+        message.set_misc(misc);
+        return session.try_send(Data::Message(message));
+    }
+    let _ = (session_id, id, action, file_index, offset);
+    false
 }
 
 pub fn session_send_mouse_at(

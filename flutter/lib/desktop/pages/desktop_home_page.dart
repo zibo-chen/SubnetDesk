@@ -26,7 +26,6 @@ import 'package:url_launcher/url_launcher.dart';
 import 'package:window_manager/window_manager.dart';
 import 'package:window_size/window_size.dart' as window_size;
 import '../widgets/button.dart';
-import '../widgets/desktop_file_offer_dialog.dart';
 import '../widgets/local_host_view.dart';
 
 class DesktopHomePage extends StatefulWidget {
@@ -303,27 +302,11 @@ class _LanServerInfoPanelState extends State<LanServerInfoPanel> {
         ],
         additionalActions: offerRemoteActivation ||
                 offerPortableInstall ||
-                webAccessEnabled ||
-                (isDesktop && running)
+                webAccessEnabled
             ? Wrap(
                 alignment: WrapAlignment.center,
                 spacing: 8,
                 children: [
-                  if (isDesktop && running)
-                    TextButton.icon(
-                      onPressed: () async {
-                        final sent = await showDialog<bool>(
-                          context: context,
-                          builder: (_) => const DesktopFileOfferDialog(),
-                        );
-                        if (sent == true && mounted) {
-                          showToast(t('已通知控制端选择保存位置',
-                              'The controller can now choose where to save'));
-                        }
-                      },
-                      icon: const Icon(Icons.upload_file_outlined, size: 16),
-                      label: Text(t('向控制端发送文件', 'Send files to the controller')),
-                    ),
                   if (offerRemoteActivation || offerPortableInstall)
                     _buildRemoteActions(
                       windowsPortable: windowsPortable,
@@ -2804,7 +2787,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       } else if (call.method == kWindowEventHide) {
         await rustDeskWinManager.unregisterActiveWindow(call.arguments['id']);
       } else if (call.method == kWindowConnect) {
-        return connectMainDesktop(
+        await connectMainDesktop(
           call.arguments['id'],
           isFileTransfer: call.arguments['isFileTransfer'],
           isViewCamera: call.arguments['isViewCamera'],
@@ -2816,7 +2799,6 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                   ?.whereType<String>()
                   .toList() ??
               const [],
-          offeredFiles: call.arguments['offeredFiles'] as String?,
         );
       } else if (call.method == kWindowBumpMouse) {
         return RdPlatformChannel.instance.bumpMouse(

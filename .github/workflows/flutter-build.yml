@@ -12,6 +12,9 @@ on:
       build-mobile:
         type: boolean
         default: true
+      drag-out-experiment:
+        type: boolean
+        default: false
       upload-tag:
         type: string
         default: "nightly"
@@ -25,13 +28,13 @@ on:
 
 env:
   SCITER_RUST_VERSION: "1.75" # https://github.com/rustdesk/rustdesk/discussions/7503, also 1.78 has ABI change which causes our sciter version not working, https://blog.rust-lang.org/2024/03/30/i128-layout-update.html
-  RUST_VERSION: "1.82" # axum-server 0.7.3 requires Rust 1.82; legacy Sciter keeps its separate toolchain above.
-  MAC_RUST_VERSION: "1.82"
+  RUST_VERSION: "${{ inputs.drag-out-experiment && '1.97.1' || '1.82' }}"
+  MAC_RUST_VERSION: "${{ inputs.drag-out-experiment && '1.97.1' || '1.82' }}"
   CARGO_NDK_VERSION: "3.1.2"
   SCITER_ARMV7_CMAKE_VERSION: "3.29.7"
   SCITER_NASM_DEBVERSION: "2.15.05-1"
   LLVM_VERSION: "15.0.6"
-  FLUTTER_VERSION: "3.44.1"
+  FLUTTER_VERSION: "${{ inputs.drag-out-experiment && '3.44.6' || '3.44.1' }}"
   DART_VERSION: "3.12.1"
   ANDROID_FLUTTER_VERSION: "3.44.1"
   TAG_NAME: "${{ inputs.upload-tag }}"
@@ -60,6 +63,7 @@ jobs:
     uses: ./.github/workflows/bridge.yml
 
   build-for-windows-win7:
+    if: ${{ !inputs.drag-out-experiment }}
     needs: generate-bridge
     uses: ./.github/workflows/windows-win7-flutter.yml
     with:
@@ -111,6 +115,8 @@ jobs:
     name: ${{ matrix.job.target }}
     needs: [build-RustDeskTempTopMostWindow, generate-bridge]
     runs-on: ${{ matrix.job.os }}
+    env:
+      SUBNETDESK_EXPERIMENTAL_DRAG_OUT: ${{ inputs.drag-out-experiment && '1' || '0' }}
     strategy:
       fail-fast: false
       matrix:
@@ -533,6 +539,8 @@ jobs:
     name: ${{ matrix.job.target }}
     runs-on: ${{ matrix.job.os }}
     needs: [generate-bridge]
+    env:
+      SUBNETDESK_EXPERIMENTAL_DRAG_OUT: ${{ inputs.drag-out-experiment && '1' || '0' }}
     strategy:
       fail-fast: false
       matrix:
@@ -1320,6 +1328,7 @@ jobs:
             ${{steps.sign-rustdesk.outputs.signedReleaseFile}}
 
   build-rustdesk-linux:
+    if: ${{ !inputs.drag-out-experiment }}
     needs: [generate-bridge]
     name: Build SubnetDesk linux ${{ matrix.job.target }}
     runs-on: ${{ matrix.job.on }}
@@ -1658,6 +1667,7 @@ jobs:
   # old for it. A separate job rather than a matrix entry of build-rustdesk-linux: appimage and
   # flatpak need that job, and a failure here must not skip them.
   build-rustdesk-linux-drm:
+    if: ${{ !inputs.drag-out-experiment }}
     needs: [generate-bridge]
     name: build subnetdesk linux drm x86_64
     runs-on: ubuntu-22.04

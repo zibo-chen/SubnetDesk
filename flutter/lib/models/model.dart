@@ -171,7 +171,7 @@ class FfiModel with ChangeNotifier {
   RxBool waitForImageDialogShow = true.obs;
   Timer? waitForImageTimer;
   RxBool waitForFirstImage = true.obs;
-  final desktopFileDrops = <String>[].obs;
+  void Function(Map<String, dynamic>)? onFileDragOutResponse;
   bool isRefreshing = false;
   bool _hasConnectionResponse = false;
   final _connectionInterrupted = false.obs;
@@ -765,14 +765,8 @@ class FfiModel with ChangeNotifier {
         parent.target?.serverModel.updateVoiceCallState(evt);
       } else if (name == 'fingerprint') {
         FingerprintState.find(peerId).value = evt['fingerprint'] ?? '';
-      } else if (name == 'desktop_file_drop') {
-        final offer = evt['items'];
-        if (desktopType == DesktopType.remote &&
-            offer is String &&
-            desktopFileDrops.length < 8 &&
-            !desktopFileDrops.contains(offer)) {
-          desktopFileDrops.add(offer);
-        }
+      } else if (name == 'file_drag_out_response') {
+        onFileDragOutResponse?.call(evt);
       } else if (name == 'plugin_manager') {
         pluginManager.handleEvent(evt);
       } else if (name == 'plugin_event') {
@@ -1468,7 +1462,6 @@ class FfiModel with ChangeNotifier {
     parent.target?.inputModel.setRelativeMouseMode(false);
     cancelPendingMonitorRestore();
     _clearVirtualDisplayRequest();
-    desktopFileDrops.clear();
     bind.sessionReconnect(sessionId: sessionId);
     clearPermissions();
     dialogManager.dismissAll();

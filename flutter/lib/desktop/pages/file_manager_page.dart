@@ -62,26 +62,11 @@ class FileManagerPage extends StatefulWidget {
   final DesktopTabController? tabController;
   final SimpleWrapper<State<FileManagerPage>?> _lastState = SimpleWrapper(null);
   final _droppedFiles = ValueNotifier<List<String>>([]);
-  final _offeredFiles = ValueNotifier<List<String>>([]);
 
   void queueDroppedFiles(Iterable<String> paths) {
     final files = nativeFileDropPaths(paths);
     if (files.isEmpty) return;
     _droppedFiles.value = {..._droppedFiles.value, ...files}.toList();
-  }
-
-  bool queueOfferedFiles(String? offer) {
-    final pending = _offeredFiles.value;
-    if (offer == null || pending.contains(offer)) return true;
-    if (pending.length >= 8) return false;
-    _offeredFiles.value = [...pending, offer];
-    return true;
-  }
-
-  void dismissFileOffer(String offer) {
-    _offeredFiles.value = _offeredFiles.value
-        .where((pending) => pending != offer)
-        .toList();
   }
 
   FFI get ffi => (_lastState.value! as _FileManagerPageState)._ffi;
@@ -135,7 +120,6 @@ class _FileManagerPageState extends State<FileManagerPage>
   @override
   void dispose() {
     widget._droppedFiles.dispose();
-    widget._offeredFiles.dispose();
     model.close().whenComplete(() {
       _ffi.close();
       _ffi.dialogManager.dismissAll();
@@ -183,21 +167,14 @@ class _FileManagerPageState extends State<FileManagerPage>
               if (!isWeb)
                 Flexible(
                   flex: 3,
-                  child: Column(
-                    children: [
-                      _queuedTransfer(upload: false),
-                      Expanded(
-                        child: dropArea(FileManagerView(
-                            model.localController, _ffi, _mouseFocusScope)),
-                      ),
-                    ],
-                  ),
+                  child: dropArea(FileManagerView(
+                      model.localController, _ffi, _mouseFocusScope)),
                 ),
               Flexible(
                   flex: 3,
                   child: Column(
                     children: [
-                      if (!isWeb) _queuedTransfer(upload: true),
+                      if (!isWeb) _queuedUpload(),
                       Expanded(
                         child: dropArea(FileManagerView(
                             model.remoteController, _ffi, _mouseFocusScope)),
@@ -212,18 +189,15 @@ class _FileManagerPageState extends State<FileManagerPage>
     ]);
   }
 
-  Widget _queuedTransfer({required bool upload}) =>
-      ValueListenableBuilder<List<String>>(
-    valueListenable: upload ? widget._droppedFiles : widget._offeredFiles,
+  Widget _queuedUpload() => ValueListenableBuilder<List<String>>(
+    valueListenable: widget._droppedFiles,
     builder: (context, files, _) {
       if (files.isEmpty) return const SizedBox.shrink();
       return Obx(() {
-        final controller = upload ? model.remoteController : model.localController;
-        final data = controller.directoryData();
+        final data = model.remoteController.directoryData();
         final destination = data.directory.path;
         final canTransfer = data.canReceiveFiles(destination) &&
             _ffi.ffiModel.pi.isSet.value &&
-            (upload || model.remoteController.directory.value.path.isNotEmpty) &&
             !_ffi.closed;
         final sending = _sendingDrop.value;
         String label(String zh, String en) => subnetText(context, zh, en);
@@ -234,17 +208,12 @@ class _FileManagerPageState extends State<FileManagerPage>
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Text(upload
-                    ? label('${files.length} 项等待上传',
-                        '${files.length} items to upload')
-                    : label('收到文件，可选择本机保存位置',
-                        'Files offered. Choose a folder on this device.')),
+                Text(label('${files.length} 项等待上传',
+                    '${files.length} items to upload')),
                 Text(
                   canTransfer
                       ? destination
-                      : upload
-                          ? label('请选择远端文件夹', 'Choose a remote folder')
-                          : label('请选择本机文件夹', 'Choose a local folder'),
+                      : label('请选择远端文件夹', 'Choose a remote folder'),
                   overflow: TextOverflow.ellipsis,
                 ),
                 Wrap(
@@ -254,25 +223,14 @@ class _FileManagerPageState extends State<FileManagerPage>
                     TextButton(
                       onPressed: sending
                           ? null
-                          : () {
-                              if (upload) {
-                                widget._droppedFiles.value = [];
-                              } else {
-                                widget.dismissFileOffer(files.first);
-                              }
-                            },
+                          : () => widget._droppedFiles.value = [],
                       child: Text(translate('Cancel')),
                     ),
                     FilledButton(
                       onPressed: sending || !canTransfer
                           ? null
-                          : () => _transferDroppedFiles(
-                                upload: upload,
-                                files: upload ? files : [files.first],
-                              ),
-                      child: Text(upload
-                          ? label('上传到此文件夹', 'Upload here')
-                          : label('保存到此文件夹', 'Save here')),
+                          : () => _uploadDroppedFiles(files),
+                      child: Text(label('上传到此文件夹', 'Upload here')),
                     ),
                   ],
                 ),
@@ -284,19 +242,13 @@ class _FileManagerPageState extends State<FileManagerPage>
     },
   );
 
-  Future<void> _transferDroppedFiles({
-    required bool upload,
-    required List<String> files,
-  }) async {
-    final queue = upload ? widget._droppedFiles : widget._offeredFiles;
-    final source = upload ? model.localController : model.remoteController;
-    final destination = (upload ? model.remoteController : model.localController)
-        .directoryData();
+  Future<void> _uploadDroppedFiles(List<String> files) async {
+    final queue = widget._droppedFiles;
+    final destination = model.remoteController.directoryData();
     final destinationPath = destination.directory.path;
     if (_sendingDrop.value ||
         _ffi.closed ||
         !_ffi.ffiModel.pi.isSet.value ||
-        (!upload && source.directory.value.path.isEmpty) ||
         files.isEmpty ||
         !files.every(queue.value.contains) ||
         !destination.canReceiveFiles(destinationPath)) {
@@ -304,32 +256,18 @@ class _FileManagerPageState extends State<FileManagerPage>
     }
     _sendingDrop.value = true;
     try {
-      final items = upload
-          ? await readNativeFileDrop(files)
-          : receivedDesktopFiles(files.single, isWindows: source.options.value.isWindows);
+      final items = await readNativeFileDrop(files);
       if (!mounted || _ffi.closed) return;
       if (items.items.isEmpty) {
         showToast(subnetText(
             context, '无法读取拖入的文件', 'Could not read the dropped files'));
         return;
       }
-      final submittedPaths = await source.sendFiles(items, destination,
-          destinationPath: destinationPath);
+      final submittedPaths = await model.localController.sendFiles(
+          items, destination, destinationPath: destinationPath);
       if (!mounted || submittedPaths.isEmpty) return;
-      if (upload) {
-        queue.value = queue.value
-            .where((file) => !submittedPaths.contains(file))
-            .toList();
-      } else {
-        final remaining = remainingDesktopFileOffer(items, submittedPaths);
-        queue.value = {
-          for (final offer in queue.value)
-            if (offer != files.single)
-              offer
-            else if (remaining != null)
-              remaining,
-        }.toList();
-      }
+      queue.value =
+          queue.value.where((file) => !submittedPaths.contains(file)).toList();
     } catch (e) {
       debugPrint('Could not transfer dropped files: $e');
       if (mounted) {
