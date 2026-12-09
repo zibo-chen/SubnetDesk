@@ -797,6 +797,11 @@ impl Connection {
             (_tx_clip, rx_clip) = mpsc::unbounded_channel::<i32>();
         }
 
+        let measure_video = video_service::frame_timing_enabled();
+        let mut queue_samples = video_service::FrameStageSamples::default();
+        let mut socket_samples = video_service::FrameStageSamples::default();
+        let mut queue_window = Instant::now();
+
         loop {
             tokio::select! {
                 // biased; // video has higher priority // causing test_delay_timer failed while transferring big file
@@ -985,6 +990,10 @@ impl Connection {
                     }
                 }
                 Some((instant, value)) = rx_video.recv() => {
+                    let dequeued_at = Instant::now();
+                    if measure_video {
+                        queue_samples.push(dequeued_at.saturating_duration_since(instant));
+                    }
                     if !conn.video_ack_required {
                         if let Some(message::Union::VideoFrame(vf)) = &value.union {
                             video_service::notify_video_frame_fetched(
@@ -992,9 +1001,22 @@ impl Connection {
                             );
                         }
                     }
+                    let send_start = Instant::now();
                     if let Err(err) = conn.stream.send(&value as &Message).await {
                         conn.on_close(&err.to_string(), false).await;
                         break;
+                    }
+                    if measure_video {
+                        socket_samples.push(send_start.elapsed());
+                        let elapsed = queue_window.elapsed();
+                        if elapsed >= Duration::from_secs(2) {
+                            log::info!(
+                                "video send timing connection={} window_ms={} queue={} socket={}",
+                                id, elapsed.as_millis(),
+                                queue_samples.report_and_clear(), socket_samples.report_and_clear(),
+                            );
+                            queue_window = Instant::now();
+                        }
                     }
                 },
                 Some((instant, value)) = rx.recv() => {

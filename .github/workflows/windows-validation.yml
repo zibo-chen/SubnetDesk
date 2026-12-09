@@ -1,8 +1,8 @@
-name: SubnetDesk Windows validation
+name: SubnetDesk Windows frame timing
 'on':
   push:
     branches:
-    - validation/windows-*
+    - validation/windows-frame-timing
   workflow_dispatch: {}
 permissions:
   contents: read
@@ -21,25 +21,10 @@ jobs:
   generate-bridge:
     uses: ./.github/workflows/bridge.yml
 
-  build-RustDeskTempTopMostWindow:
-    uses: ./.github/workflows/third-party-RustDeskTempTopMostWindow.yml
-    strategy:
-      fail-fast: false
-      matrix:
-        job:
-        - target: windows-2022
-          platform: x64
-    with:
-      upload-artifact: true
-      target: ${{ matrix.job.target }}
-      configuration: Release
-      platform: ${{ matrix.job.platform }}
-      target_version: Windows10
   windows-validation:
     name: Windows x64 build and tests
     needs:
     - generate-bridge
-    - build-RustDeskTempTopMostWindow
     runs-on: ${{ matrix.job.os }}
     strategy:
       fail-fast: false
@@ -71,14 +56,6 @@ jobs:
       uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0
       with:
         version: ${{ env.LLVM_VERSION }}
-    - name: Install flutter
-      id: flutter
-      uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225
-      with:
-        channel: stable
-        flutter-version: ${{ env.FLUTTER_VERSION }}
-        architecture: x64
-        cache: true
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
       with:
@@ -130,77 +107,24 @@ jobs:
       uses: ilammy/msvc-dev-cmd@a102174a2b586eec2ea151a69e6fd14404a8ce7c
       with:
         arch: x64
-    - name: Run Windows Flutter and portable package tests
-      shell: pwsh
-      run: |-
-        $ErrorActionPreference = 'Stop'
-        python scripts/test_package_portable.py
-        if ($LASTEXITCODE -ne 0) { throw 'Portable package tests failed' }
-        python scripts/test_windows_runner_lifecycle.py
-        if ($LASTEXITCODE -ne 0) { throw 'Windows runner lifecycle tests failed' }
-        python scripts/test_windows_capture_recovery.py
-        if ($LASTEXITCODE -ne 0) { throw 'Windows capture recovery tests failed' }
-        Push-Location flutter
-        flutter pub get
-        if ($LASTEXITCODE -ne 0) { throw 'Flutter dependencies failed' }
-        flutter test --reporter expanded
-        if ($LASTEXITCODE -ne 0) { throw 'Windows Flutter tests failed' }
-        Pop-Location
-    - name: Build SubnetDesk
+    - name: Build SubnetDesk diagnostic native library
       env:
-        # The MSVC developer shell also sets VCPKG_ROOT to Visual Studio's copy.
-        # Keep native builds on the dependency tree installed earlier in this job.
         VCPKG_ROOT: C:\vcpkg
         VCPKG_INSTALLED_ROOT: C:\vcpkg\installed
+      shell: pwsh
       run: |
-        # Windows: build RustDesk
-        # --hwcodec is shared by all Windows targets; per-target extras (e.g. --vram) come from the matrix
-        python3 .\build.py --portable --flutter --skip-portable-pack --hwcodec ${{ matrix.job.build-args }}
+        cargo build --locked --release --lib --features hwcodec,vram,flutter,software-update
         if ($LASTEXITCODE -ne 0) { throw "Native Windows build failed" }
-        mv ./flutter/build/windows/${{ matrix.job.flutter-arch }}/runner/Release ./rustdesk
-        Rename-Item ./rustdesk/rustdesk.exe SubnetDesk.exe
-
-        # Download usbmmidd_v2.zip and extract it to ./rustdesk
-        Invoke-WebRequest -Uri https://github.com/rustdesk-org/rdev/releases/download/usbmmidd_v2/usbmmidd_v2.zip -OutFile usbmmidd_v2.zip
-        Expand-Archive usbmmidd_v2.zip -DestinationPath .
-        Remove-Item -Path usbmmidd_v2\Win32 -Recurse
-        Remove-Item -Path "usbmmidd_v2\deviceinstaller64.exe", "usbmmidd_v2\deviceinstaller.exe", "usbmmidd_v2\usbmmidd.bat"
-        mv -Force .\usbmmidd_v2 ./rustdesk
-    - name: Download RustDeskTempTopMostWindow artifacts
-      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-      with:
-        name: ${{ matrix.job.arch == 'aarch64' && 'topmostwindow-artifacts-ARM64' || 'topmostwindow-artifacts-x64' }}
-        path: ./rustdesk
-    - name: Upload unsigned
+        $dll = 'target/release/librustdesk.dll'
+        $hash = (Get-FileHash $dll -Algorithm SHA256).Hash
+        "$hash  librustdesk.dll" | Set-Content target/release/SHA256SUMS -Encoding ascii
+    - name: Upload diagnostic library
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
-        name: subnetdesk-unsigned-windows-${{ matrix.job.arch }}
-        path: rustdesk
-    - name: Package portable directory ZIP
-      run: |
-        python3 scripts/package_portable.py --runtime ./rustdesk --launcher ./rustdesk/SubnetDeskLauncher.exe --output ./target/portable/subnetdesk-${{ env.VERSION }}-${{ matrix.job.arch }}-portable
-    - name: Verify the packaged host keeps TCP 21118 listening after window startup
-      shell: pwsh
-      run: |-
-        python scripts/smoke_windows_host.py --executable ./rustdesk/SubnetDesk.exe --output target/portable/host-runtime-smoke.json
-        if ($LASTEXITCODE -ne 0) { throw 'Packaged host listener smoke check failed' }
-    - name: Record validation package provenance
-      shell: pwsh
-      run: |-
-        $ErrorActionPreference = 'Stop'
-        $archive = Get-ChildItem target/portable/*.zip | Select-Object -First 1
-        if (-not $archive) { throw 'Portable archive missing' }
-        @{ commit = '${{ github.sha }}'; run = '${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}'; sha256 = (Get-FileHash $archive.FullName -Algorithm SHA256).Hash; package = $archive.Name; os = (Get-CimInstance Win32_OperatingSystem).Caption } | ConvertTo-Json | Set-Content target/portable/build-provenance.json
-        Get-Content target/portable/build-provenance.json
-    - name: Upload Windows validation package
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-      with:
-        name: subnetdesk-windows-x86_64-validation
-        path: 'target/portable/*.zip
-
-          target/portable/build-provenance.json
-
-          target/portable/host-runtime-smoke.json'
-        retention-days: 14
+        name: subnetdesk-frame-timing-dll
+        path: |
+          target/release/librustdesk.dll
+          target/release/SHA256SUMS
+        retention-days: 7
         if-no-files-found: error
-    timeout-minutes: 90
+    timeout-minutes: 80

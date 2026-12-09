@@ -114,6 +114,44 @@ fn capture_pacing_absorbs_jitter_but_resets_after_a_missed_frame() {
 
 pub const OPTION_REFRESH: &'static str = "refresh";
 
+pub(super) fn frame_timing_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("SUBNETDESK_VIDEO_TIMING").is_some())
+}
+
+#[derive(Default)]
+pub(super) struct FrameStageSamples(Vec<u64>);
+
+impl FrameStageSamples {
+    pub(super) fn push(&mut self, duration: Duration) {
+        self.0.push(duration.as_micros() as u64);
+    }
+
+    pub(super) fn report_and_clear(&mut self) -> String {
+        let n = self.0.len();
+        if n == 0 {
+            return "0:-:-:-".to_string();
+        }
+        self.0.sort_unstable();
+        let average = self.0.iter().sum::<u64>() / n as u64;
+        let p95 = self.0[(n * 95).div_ceil(100) - 1];
+        let max = self.0[n - 1];
+        self.0.clear();
+        format!("{n}:{average}:{p95}:{max}")
+    }
+}
+
+#[derive(Default)]
+struct CaptureTimings {
+    captured: FrameStageSamples,
+    no_frame: FrameStageSamples,
+    prepare: FrameStageSamples,
+    encode: FrameStageSamples,
+    handoff: FrameStageSamples,
+    cadence: FrameStageSamples,
+}
+
+
 type VideoSourceKey = (VideoSource, usize);
 type FrameFetched = (i32, Option<Instant>);
 
@@ -858,6 +896,8 @@ fn run(vs: VideoService) -> ResultType<()> {
     let (mut second_instant, mut send_counter) = (Instant::now(), 0);
     let mut next_frame_at = Instant::now();
     let mut frame_period = spf;
+    let mut timings = frame_timing_enabled().then(CaptureTimings::default);
+    let mut timing_window = Instant::now();
 
     while sp.ok() {
         #[cfg(windows)]
@@ -941,7 +981,16 @@ fn run(vs: VideoService) -> ResultType<()> {
 
         let time = now - start;
         let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
-        let res = match c.frame(spf) {
+        let capture_start = Instant::now();
+        let captured = c.frame(spf);
+        if let Some(timing) = timings.as_mut() {
+            let samples = match &captured {
+                Ok(frame) if frame.valid() => &mut timing.captured,
+                _ => &mut timing.no_frame,
+            };
+            samples.push(capture_start.elapsed());
+        }
+        let res = match captured {
             Ok(frame) => {
                 repeat_encode_counter = 0;
                 let valid = frame.valid();
@@ -993,7 +1042,11 @@ fn run(vs: VideoService) -> ResultType<()> {
                         }
                     }
 
+                    let prepare_start = Instant::now();
                     let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
+                    if let Some(timing) = timings.as_mut() {
+                        timing.prepare.push(prepare_start.elapsed());
+                    }
                     handle_one_frame(
                         &mut frame_controller,
                         &sp,
@@ -1005,6 +1058,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                         &mut first_frame,
                         capture_width,
                         capture_height,
+                        timings.as_mut().map(|timing| &mut timing.encode),
                     )?;
                     send_counter += 1;
                 }
@@ -1053,6 +1107,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                             &mut first_frame,
                             capture_width,
                             capture_height,
+                            timings.as_mut().map(|timing| &mut timing.encode),
                         )?;
                         send_counter += 1;
                     }
@@ -1101,6 +1156,29 @@ fn run(vs: VideoService) -> ResultType<()> {
         next_frame_at = next_capture_deadline(next_frame_at, frame_period, finished);
         if let Some(wait) = next_frame_at.checked_duration_since(finished) {
             std::thread::sleep(wait);
+        }
+        if let Some(timing) = timings.as_mut() {
+            if !fetched_conn_ids.is_empty() {
+                timing.handoff.push(finished - wait_begin);
+            }
+            timing.cadence.push(finished.elapsed());
+            let elapsed = timing_window.elapsed();
+            if elapsed >= Duration::from_secs(2) {
+                log::info!(
+                    "video timing {} window_ms={} period_us={} texture={} capture={} no_frame={} prepare={} encode={} handoff={} cadence={}",
+                    sp.name(),
+                    elapsed.as_millis(),
+                    spf.as_micros(),
+                    encoder.input_texture(),
+                    timing.captured.report_and_clear(),
+                    timing.no_frame.report_and_clear(),
+                    timing.prepare.report_and_clear(),
+                    timing.encode.report_and_clear(),
+                    timing.handoff.report_and_clear(),
+                    timing.cadence.report_and_clear(),
+                );
+                timing_window = Instant::now();
+            }
         }
     }
 
@@ -1349,6 +1427,7 @@ fn handle_one_frame(
     first_frame: &mut bool,
     width: usize,
     height: usize,
+    encode_samples: Option<&mut FrameStageSamples>,
 ) -> ResultType<()> {
     sp.snapshot(|sps| {
         // so that new sub and old sub share the same encoder after switch
@@ -1361,7 +1440,12 @@ fn handle_one_frame(
 
     let first = *first_frame;
     *first_frame = false;
-    match encoder.encode_to_message(frame, ms) {
+    let started = Instant::now();
+    let encoded = encoder.encode_to_message(frame, ms);
+    if let Some(samples) = encode_samples {
+        samples.push(started.elapsed());
+    }
+    match encoded {
         Ok(mut vf) => {
             *encode_fail_counter = 0;
             vf.display = frame_controller.source.1 as _;
