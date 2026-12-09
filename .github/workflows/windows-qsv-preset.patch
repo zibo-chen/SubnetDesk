@@ -1,0 +1,34 @@
+--- a/cpp/ffmpeg_vram/ffmpeg_vram_encode.cpp
++++ b/cpp/ffmpeg_vram/ffmpeg_vram_encode.cpp
+@@ -179,7 +179,30 @@
+       return false;
+     }
+ 
+-    if ((ret = avcodec_open2(c_, codec, NULL)) < 0) {
++    char qsvTestPreset[16] = {};
++    const DWORD presetLength = encoder_->name_ == "h264_qsv"
++        ? GetEnvironmentVariableA("SUBNETDESK_QSV_TEST_PRESET", qsvTestPreset,
++                                  sizeof(qsvTestPreset))
++        : 0;
++    const bool qsvPresetTest = presetLength > 0 && presetLength < sizeof(qsvTestPreset);
++    if (qsvPresetTest && strcmp(qsvTestPreset, "veryfast") == 0) {
++      ret = av_opt_set(c_->priv_data, "preset", "veryfast", 0);
++      if (ret < 0) {
++        LOG_ERROR(std::string("Could not select QSV veryfast: ") + av_err2str(ret));
++        return false;
++      }
++    }
++    const int previousLogLevel = av_log_get_level();
++    if (qsvPresetTest) {
++      LOG_INFO(std::string("QSV preset trial: ") + qsvTestPreset +
++               ", width=" + std::to_string(width_) + ", height=" +
++               std::to_string(height_) + ", fps=" + std::to_string(framerate_));
++      av_log_set_level(AV_LOG_VERBOSE);
++    }
++    ret = avcodec_open2(c_, codec, NULL);
++    if (qsvPresetTest)
++      av_log_set_level(previousLogLevel);
++    if (ret < 0) {
+       LOG_ERROR(std::string("avcodec_open2 failed, ret = ") + av_err2str(ret) +
+                 ", name: " + encoder_->name_);
+       return false;

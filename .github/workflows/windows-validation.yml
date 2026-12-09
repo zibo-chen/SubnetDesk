@@ -113,8 +113,26 @@ jobs:
         VCPKG_INSTALLED_ROOT: C:\vcpkg\installed
       shell: pwsh
       run: |
-        cargo build --locked --release --lib --features hwcodec,vram,flutter,software-update
-        if ($LASTEXITCODE -ne 0) { throw "Native Windows build failed" }
+        cargo fetch --locked --target ${{ matrix.job.target }}
+        if ($LASTEXITCODE -ne 0) { throw "Cargo fetch failed" }
+        $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+        $checkouts = @(Get-ChildItem "$cargoHome/git/checkouts/hwcodec-*/778df1f" -Directory)
+        if ($checkouts.Count -ne 1) { throw "Expected exactly one checkout of pinned hwcodec" }
+        $hwcodec = $checkouts[0].FullName
+        $revision = git -C $hwcodec rev-parse HEAD
+        if ($revision -ne '778df1f99597722473b29443bac22ae6c23946fe') {
+          throw "Unexpected hwcodec revision $revision"
+        }
+        $patch = (Resolve-Path '.github/workflows/windows-qsv-preset.patch').Path
+        git -C $hwcodec apply $patch
+        if ($LASTEXITCODE -ne 0) { throw "Could not apply the QSV benchmark patch" }
+        try {
+          cargo build --locked --release --lib --features hwcodec,vram,flutter,software-update
+          if ($LASTEXITCODE -ne 0) { throw "Native Windows build failed" }
+        } finally {
+          git -C $hwcodec apply --reverse $patch
+          if ($LASTEXITCODE -ne 0) { throw "Could not remove the benchmark patch from the Cargo cache" }
+        }
         $dll = 'target/release/librustdesk.dll'
         $hash = (Get-FileHash $dll -Algorithm SHA256).Hash
         "$hash  librustdesk.dll" | Set-Content target/release/SHA256SUMS -Encoding ascii
