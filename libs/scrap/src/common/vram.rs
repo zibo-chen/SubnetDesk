@@ -207,8 +207,12 @@ impl EncoderApi for VRamEncoder {
 }
 
 impl VRamEncoder {
-    pub fn try_get(device: &AdapterDevice, format: CodecFormat) -> Option<FeatureContext> {
-        let v: Vec<_> = Self::available(format)
+    pub fn try_get(
+        device: &AdapterDevice,
+        format: CodecFormat,
+        service_name: &str,
+    ) -> Option<FeatureContext> {
+        let v: Vec<_> = Self::available_for(format, Some(service_name))
             .drain(..)
             .filter(|e| e.luid == device.luid)
             .collect();
@@ -224,16 +228,32 @@ impl VRamEncoder {
     }
 
     pub fn available(format: CodecFormat) -> Vec<FeatureContext> {
-        let fallbacks = FALLBACK_GDI_DISPLAYS.lock().unwrap().clone();
-        if !fallbacks.is_empty() {
+        Self::available_for(format, None)
+    }
+
+    fn available_for(format: CodecFormat, service_name: Option<&str>) -> Vec<FeatureContext> {
+        let has_ram_encoder = crate::hwcodec::HwRamEncoder::try_get(format).is_some();
+        // A display that requires a RAM encoder can share the negotiated codec
+        // with a texture-backed display only when the RAM encoder is available.
+        let service_name = service_name.filter(|_| has_ram_encoder);
+        let fallbacks = FALLBACK_GDI_DISPLAYS.lock().unwrap();
+        if fallbacks
+            .iter()
+            .any(|name| service_name.map_or(true, |service| service == name))
+        {
             log::info!("fallback gdi displays not empty: {fallbacks:?}");
             return vec![];
         }
-        let not_use = ENOCDE_NOT_USE.lock().unwrap().clone();
-        if not_use.values().any(|not_use| *not_use) {
+        drop(fallbacks);
+        let not_use = ENOCDE_NOT_USE.lock().unwrap();
+        if not_use
+            .iter()
+            .any(|(name, blocked)| *blocked && service_name.map_or(true, |service| service == name))
+        {
             log::info!("currently not use vram encoders: {not_use:?}");
             return vec![];
         }
+        drop(not_use);
         let data_format = match format {
             CodecFormat::H264 => DataFormat::H264,
             CodecFormat::H265 => DataFormat::H265,
@@ -244,7 +264,7 @@ impl VRamEncoder {
             .drain(..)
             .filter(|c| c.data_format == data_format)
             .collect();
-        if crate::hwcodec::HwRamEncoder::try_get(format).is_some() {
+        if has_ram_encoder {
             // has fallback, no need to require all adapters support
             v
         } else {

@@ -824,7 +824,6 @@ fn run(vs: VideoService) -> ResultType<()> {
         requested_fps,
         client_record,
         record_incoming,
-        last_portable_service_running,
         vs.source,
         display_idx,
     ) {
@@ -845,7 +844,6 @@ fn run(vs: VideoService) -> ResultType<()> {
                 requested_fps,
                 client_record,
                 record_incoming,
-                last_portable_service_running,
                 vs.source,
                 display_idx,
             )?
@@ -1223,7 +1221,6 @@ fn setup_encoder(
     fps: u32,
     client_record: bool,
     record_incoming: bool,
-    last_portable_service_running: bool,
     source: VideoSource,
     display_idx: usize,
 ) -> ResultType<(
@@ -1239,7 +1236,6 @@ fn setup_encoder(
         quality,
         fps,
         client_record || record_incoming,
-        last_portable_service_running,
         source,
     );
     Encoder::set_fallback(&encoder_cfg);
@@ -1256,13 +1252,13 @@ fn get_encoder_config(
     quality: f32,
     _fps: u32,
     record: bool,
-    _portable_service: bool,
     _source: VideoSource,
 ) -> EncoderCfg {
     #[cfg(all(windows, feature = "vram"))]
-    if _portable_service || c.is_gdi() || _source == VideoSource::Camera {
-        log::info!("gdi:{}, portable:{}", c.is_gdi(), _portable_service);
-        VRamEncoder::set_not_use(_name, true);
+    if c.is_gdi() || _source == VideoSource::Camera {
+        // Shared-memory capture reports itself as GDI. The agent can also run
+        // while a secondary display is captured directly into a DXGI texture.
+        VRamEncoder::set_not_use(_name.clone(), true);
     }
     #[cfg(feature = "vram")]
     Encoder::update(scrap::codec::EncodingUpdate::Check);
@@ -1272,7 +1268,7 @@ fn get_encoder_config(
     match negotiated_codec {
         CodecFormat::H264 | CodecFormat::H265 => {
             #[cfg(feature = "vram")]
-            if let Some(feature) = VRamEncoder::try_get(&c.device(), negotiated_codec) {
+            if let Some(feature) = VRamEncoder::try_get(&c.device(), negotiated_codec, &_name) {
                 return EncoderCfg::VRAM(VRamEncoderConfig {
                     device: c.device(),
                     width: c.width,
