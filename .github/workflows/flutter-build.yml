@@ -9,6 +9,10 @@ on:
       publish-release:
         type: boolean
         default: false
+      desktop-preview:
+        description: Build the Windows x64 and Apple Silicon preview installers
+        type: boolean
+        default: false
       build-mobile:
         type: boolean
         default: true
@@ -47,7 +51,7 @@ env:
   # 2. Update the `VCPKG_COMMIT_ID` in `ci.yml` and `playground.yml`.
   VCPKG_COMMIT_ID: "120deac3062162151622ca4860575a33844ba10b"
   ARMV7_VCPKG_COMMIT_ID: "6f29f12e82a8293156836ad81cc9bf5af41fe836" # 2025.01.13, got "/opt/artifacts/vcpkg/vcpkg: No such file or directory" with latest version
-  VERSION: "2.0.0"
+  VERSION: "2.0.1"
   NDK_VERSION: "r28c"
   #signing keys env variable checks
   ANDROID_SIGNING_KEY: "${{ secrets.ANDROID_SIGNING_KEY }}"
@@ -63,7 +67,7 @@ jobs:
     uses: ./.github/workflows/bridge.yml
 
   build-for-windows-win7:
-    if: ${{ !inputs.drag-out-experiment }}
+    if: ${{ !inputs.drag-out-experiment && !inputs.desktop-preview }}
     needs: generate-bridge
     uses: ./.github/workflows/windows-win7-flutter.yml
     with:
@@ -100,10 +104,14 @@ jobs:
               target: windows-2022,
               platform: x64,
             }
-          - {
+          - &topmost_arm {
               target: windows-11-arm,
               platform: ARM64,
             }
+        channel: [ "${{ inputs.desktop-preview && 'preview' || 'all' }}" ]
+        exclude:
+          - channel: preview
+            job: *topmost_arm
     with:
       upload-artifact: ${{ inputs.upload-artifact }}
       target: ${{ matrix.job.target }}
@@ -133,7 +141,7 @@ jobs:
               vcpkg-triplet: x64-windows-static,
               build-args: "--vram",
             }
-          - {
+          - &windows_arm {
               target: aarch64-pc-windows-msvc,
               os: windows-11-arm,
               arch: aarch64,
@@ -143,6 +151,10 @@ jobs:
               # no NV/Intel/AMD hardware exists on Windows-on-ARM, so vram stays disabled here.
               build-args: "",
             }
+        channel: [ "${{ inputs.desktop-preview && 'preview' || 'all' }}" ]
+        exclude:
+          - channel: preview
+            job: *windows_arm
     steps:
       - name: Export GitHub Actions cache environment variables
         uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6
@@ -320,7 +332,7 @@ jobs:
 
       - name: Build self-extracted executable
         shell: bash
-        if: env.UPLOAD_ARTIFACT == 'true'
+        if: env.UPLOAD_ARTIFACT == 'true' && !inputs.desktop-preview
         run: |
           sed -i '/dpiAware/d' res/manifest.xml
           pushd ./libs/portable
@@ -333,6 +345,10 @@ jobs:
 
       - name: Add MSBuild to PATH
         uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2
+
+      - name: Prepare Windows preview output
+        if: inputs.desktop-preview
+        run: New-Item -ItemType Directory -Path SignOutput
 
       - name: Build msi
         # Builds the MSI for the matrix arch. res/msi (WiX v4 + native CustomActions) carries
@@ -357,7 +373,7 @@ jobs:
           BASE_URL=${{ env.SIGN_BASE_URL }} SECRET_KEY=${{ secrets.SIGN_SECRET_KEY }} python3 res/job.py sign_files ./SignOutput
 
       - name: Package portable directory ZIP
-        if: env.UPLOAD_ARTIFACT == 'true'
+        if: env.UPLOAD_ARTIFACT == 'true' && !inputs.desktop-preview
         run: |
           python3 scripts/package_portable.py --runtime ./rustdesk --launcher ./rustdesk/SubnetDeskLauncher.exe --output ./target/portable/subnetdesk-${{ env.VERSION }}-${{ matrix.job.arch }}-portable
           $suffix = if ('${{ matrix.job.arch }}' -eq 'x86_64') { '-win10-portable.zip' } else { '-portable.zip' }
@@ -560,7 +576,7 @@ jobs:
       fail-fast: false
       matrix:
         job:
-          - {
+          - &mac_intel {
               target: x86_64-apple-darwin,
               os: macos-15-intel, #macos-latest or macos-14 use M1 now, https://docs.github.com/en/actions/using-github-hosted-runners/about-github-hosted-runners/about-github-hosted-runners#:~:text=14%20GB-,macos%2Dlatest%20or%20macos%2D14,-The%20macos%2Dlatestlabel
               extra-build-args: "",
@@ -575,6 +591,10 @@ jobs:
               arch: aarch64,
               vcpkg-triplet: arm64-osx,
             }
+        channel: [ "${{ inputs.desktop-preview && 'preview' || 'all' }}" ]
+        exclude:
+          - channel: preview
+            job: *mac_intel
     steps:
       - name: Export GitHub Actions cache environment variables
         uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6
@@ -1343,7 +1363,7 @@ jobs:
             ${{steps.sign-rustdesk.outputs.signedReleaseFile}}
 
   build-rustdesk-linux:
-    if: ${{ !inputs.drag-out-experiment }}
+    if: ${{ !inputs.drag-out-experiment && !inputs.desktop-preview }}
     needs: [generate-bridge]
     name: Build SubnetDesk linux ${{ matrix.job.target }}
     runs-on: ${{ matrix.job.on }}
@@ -1682,7 +1702,7 @@ jobs:
   # old for it. A separate job rather than a matrix entry of build-rustdesk-linux: appimage and
   # flatpak need that job, and a failure here must not skip them.
   build-rustdesk-linux-drm:
-    if: ${{ !inputs.drag-out-experiment }}
+    if: ${{ !inputs.drag-out-experiment && !inputs.desktop-preview }}
     needs: [generate-bridge]
     name: build subnetdesk linux drm x86_64
     runs-on: ubuntu-22.04

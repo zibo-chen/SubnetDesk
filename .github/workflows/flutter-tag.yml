@@ -20,6 +20,7 @@ jobs:
         run: test "$GITHUB_REF_TYPE" = tag
 
   run-flutter-tag-build:
+    if: ${{ !contains(github.ref_name, '-desktop.') }}
     needs: validate-release-ref
     uses: ./.github/workflows/flutter-build.yml
     secrets: inherit
@@ -28,7 +29,45 @@ jobs:
       publish-release: true
       upload-tag: ${{ github.ref_name }}
 
+  build-desktop-preview:
+    if: contains(github.ref_name, '-desktop.')
+    needs: validate-release-ref
+    uses: ./.github/workflows/flutter-build.yml
+    secrets: inherit
+    with:
+      desktop-preview: true
+      build-mobile: false
+      publish-release: false
+      upload-tag: ${{ github.ref_name }}
+
+  publish-desktop-preview:
+    if: contains(github.ref_name, '-desktop.')
+    needs: build-desktop-preview
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: subnetdesk-macos-aarch64
+          path: packages
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: subnetdesk-windows-x86_64
+          path: packages
+      - name: Publish both installers together
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          prefix="packages/subnetdesk-${version%%-*}"
+          test -s "$prefix-aarch64.dmg"
+          test -s "$prefix-x86_64.msi"
+          gh release create "$GITHUB_REF_NAME" "$prefix-aarch64.dmg" "$prefix-x86_64.msi" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --latest=false \
+            --title "SubnetDesk $version" \
+            --notes "Desktop preview for Apple Silicon and Windows x64. Incoming access runs through a system service. New defaults are TCP 22118 and UDP 22119. EasyTier integration has been removed. Windows users moving from a portable host should set an access password and check the new device fingerprint."
+
   verify-release:
+    if: ${{ !contains(github.ref_name, '-desktop.') }}
     needs: run-flutter-tag-build
     runs-on: ubuntu-24.04
     steps:
