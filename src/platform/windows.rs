@@ -863,7 +863,7 @@ pub fn launch_privileged_process(session_id: DWORD, cmd: &str) -> ResultType<HAN
 }
 
 pub fn run_as_user(arg: Vec<&str>) -> ResultType<Option<std::process::Child>> {
-    run_exe_in_cur_session(std::env::current_exe()?.display(), arg, false)
+    run_exe_in_cur_session(&std::env::current_exe()?.to_string_lossy(), arg, false)
 }
 
 pub fn run_exe_direct(
@@ -2226,7 +2226,7 @@ pub fn create_shortcut(id: &str) -> ResultType<()> {
         bail!("Invalid peer id for shortcut");
     }
 
-    let exe = std::env::current_exe()?.display().to_owned();
+    let exe = std::env::current_exe()?.display().to_string();
     // https://github.com/rustdesk/rustdesk/issues/13735
     // Replace ':' with '_' for filename since ':' is not allowed in Windows filenames
     // https://github.com/rustdesk/hbb_common/blob/8b0e25867375ba9e6bff548acf44fe6d6ffa7c0e/src/config.rs#L1384
