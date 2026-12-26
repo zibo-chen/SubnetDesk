@@ -31,7 +31,36 @@ use std::{
 mod discovery_cache;
 pub(crate) use discovery_cache::{load as load_discovered_peers, update as update_discovery_cache};
 
-const LAN_DISCOVERY_PORT: u16 = 21_119;
+pub(crate) const DEFAULT_PORT: u16 = 22_118;
+const LAN_DISCOVERY_PORT: u16 = 22_119;
+
+// The shared parser also serves older clients. Only supply our port for bare addresses.
+pub(crate) fn parse_endpoint(input: &str) -> ResultType<hbb_common::lan::Endpoint> {
+    use hbb_common::lan::Endpoint;
+    let parsed = Endpoint::parse(input)?;
+    if input == parsed.host() || input.ends_with(']') {
+        let host = if parsed.host().contains(':') {
+            format!("[{}]", parsed.host())
+        } else {
+            parsed.host().to_owned()
+        };
+        return Endpoint::parse(&format!("{host}:{DEFAULT_PORT}"));
+    }
+    Ok(parsed)
+}
+
+#[test]
+fn subnetdesk_default_port_preserves_explicit_ports() {
+    for input in ["host.local", "192.0.2.3", "fd00::1", "[fd00::1]"] {
+        assert_eq!(parse_endpoint(input).unwrap().port(), 22118);
+    }
+    for input in ["host.local:21118", "[fd00::1]:21118", "192.0.2.3:21118"] {
+        assert_eq!(parse_endpoint(input).unwrap().authority(), input);
+    }
+    assert!(parse_endpoint("host:").is_err());
+    assert!(parse_endpoint("bad name").is_err());
+}
+
 pub(crate) const LAN_DEVICE_NAME_OPTION: &str = "lan-device-name";
 
 type DiscoveryOutcome = Option<std::result::Result<(), String>>;
@@ -307,6 +336,13 @@ async fn scan_discovery() -> ResultType<()> {
     let started_at = hbb_common::get_time();
     let (tx, rx) = unbounded_channel::<_>();
     let mut worker_started = false;
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let local_fingerprint = crate::ui_interface::get_lan_server_runtime_status()
+        .host_info
+        .and_then(|info| serde_json::from_str::<serde_json::Value>(&info).ok())
+        .and_then(|info| info["fingerprint"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| crate::lan_protocol::fingerprint(&Config::get_key_pair().1));
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     let local_fingerprint = crate::lan_protocol::fingerprint(&Config::get_key_pair().1);
     match send_query(&local_fingerprint) {
         Ok(sockets) if !sockets.is_empty() => {
@@ -317,7 +353,7 @@ async fn scan_discovery() -> ResultType<()> {
         Err(err) => log::warn!("UDP LAN discovery unavailable: {err}"),
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    match crate::lan_mdns::spawn_browse(tx.clone()) {
+    match crate::lan_mdns::spawn_browse(tx.clone(), local_fingerprint) {
         Ok(()) => worker_started = true,
         Err(err) => log::warn!("mDNS discovery unavailable: {err}"),
     }
@@ -404,7 +440,7 @@ fn connection_candidates_with_identity(
     peers: &[config::DiscoveryPeer],
     expected: Option<&str>,
 ) -> (Option<String>, Vec<String>) {
-    let Ok(requested) = hbb_common::lan::Endpoint::parse(endpoint) else {
+    let Ok(requested) = crate::lan::parse_endpoint(endpoint) else {
         return (None, vec![endpoint.to_owned()]);
     };
     let valid_fingerprint = crate::lan_devices::valid_fingerprint;
@@ -436,9 +472,9 @@ fn connection_candidates_with_identity(
             .filter(|peer| peer.fingerprint.eq_ignore_ascii_case(fingerprint))
         {
             push_unique(&mut candidates, peer.endpoint.clone());
-            let port = hbb_common::lan::Endpoint::parse(&peer.endpoint)
+            let port = crate::lan::parse_endpoint(&peer.endpoint)
                 .map(|endpoint| endpoint.port())
-                .unwrap_or(hbb_common::lan::DEFAULT_PORT);
+                .unwrap_or(crate::lan::DEFAULT_PORT);
             let mut addresses = peer.ip_mac.keys().collect::<Vec<_>>();
             addresses.sort();
             for address in addresses {
@@ -481,7 +517,7 @@ pub(crate) fn discovery_advertises_alternate_address(
     endpoint: &hbb_common::lan::Endpoint,
 ) -> bool {
     peer.ip_mac.contains_key(endpoint.host())
-        && hbb_common::lan::Endpoint::parse(&peer.endpoint)
+        && crate::lan::parse_endpoint(&peer.endpoint)
             .is_ok_and(|advertised| advertised.port() == endpoint.port())
 }
 
@@ -657,7 +693,7 @@ fn wait_response(
             .and_then(|value| value.as_u64())
             .and_then(|value| u16::try_from(value).ok())
             .filter(|value| *value > 0)
-            .unwrap_or(hbb_common::lan::DEFAULT_PORT);
+            .unwrap_or(crate::lan::DEFAULT_PORT);
         let endpoint = SocketAddr::new(addr.ip(), port).to_string();
         let device_type = misc.get("device_type").and_then(|value| value.as_str());
         // Multiple peers can use the same network adapter. Keep the MAC for
@@ -967,7 +1003,7 @@ mod tests {
     }
 
     fn discovery_sighting(endpoint: &str, fingerprint: &str, mac: &str) -> config::DiscoveryPeer {
-        let host = hbb_common::lan::Endpoint::parse(endpoint)
+        let host = crate::lan::parse_endpoint(endpoint)
             .unwrap()
             .host()
             .to_owned();

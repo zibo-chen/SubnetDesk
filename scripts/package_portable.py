@@ -20,7 +20,7 @@ def package(runtime: Path, launcher: Path, output: Path) -> Path:
     if not any((runtime / name).is_file() for name in ("rustdesk.exe", "SubnetDesk.exe")) or not launcher.is_file():
         raise ValueError("Missing Windows host or portable launcher")
     output.mkdir(parents=True)
-    excluded = {"service.exe", "RuntimeBroker_rustdesk.exe"}
+    excluded = {"service.exe", "RuntimeBroker_subnetdesk.exe"}
     if launcher.parent == runtime:
         excluded.add(launcher.name)
     shutil.copytree(runtime, output / "app", ignore=shutil.ignore_patterns(*excluded))

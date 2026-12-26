@@ -142,12 +142,14 @@ fn update_announcement(
     Ok(())
 }
 
-pub(super) fn spawn_browse(tx: UnboundedSender<DiscoveryPeer>) -> ResultType<()> {
+pub(super) fn spawn_browse(
+    tx: UnboundedSender<DiscoveryPeer>,
+    local_fingerprint: String,
+) -> ResultType<()> {
     let daemon = ServiceDaemon::new().map_err(|err| anyhow!("Failed to start mDNS: {err}"))?;
     let receiver = daemon
         .browse(SERVICE_TYPE)
         .map_err(|err| anyhow!("Failed to browse for SubnetDesk peers: {err}"))?;
-    let local_fingerprint = device_fingerprint(&Config::get_key_pair().1);
 
     thread::spawn(move || {
         let deadline = Instant::now() + BROWSE_DURATION;

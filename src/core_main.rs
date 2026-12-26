@@ -145,7 +145,7 @@ pub fn core_main() -> Option<Vec<String>> {
                 i += 1;
                 continue;
             }
-            if matches!(arg.as_str(), "--background" | "--tray" | "--server") {
+            if matches!(arg.as_str(), "--background" | "--tray") {
                 background = true;
                 i += 1;
                 continue;
@@ -177,7 +177,7 @@ pub fn core_main() -> Option<Vec<String>> {
             } else if arg == "--quick_support" {
                 _is_quick_support = true;
             } else if arg == "--no-server" {
-                // Obsolete supervisor argument; the interactive process owns the host.
+                // UI processes never start an incoming listener.
             } else {
                 args.push(arg);
             }
@@ -251,10 +251,6 @@ pub fn core_main() -> Option<Vec<String>> {
         crate::platform::elevate_or_run_as_system(click_setup, _is_elevate, _is_run_as_system);
         return None;
     }
-    if args.first().is_some_and(|arg| matches!(arg.as_str(), "--silent-install" | "--silent-update" | "--service" | "--install-service")) {
-        log::error!("System installation commands are unavailable in the user-session runtime");
-        return None;
-    }
     #[cfg(all(feature = "flutter", feature = "plugin_framework"))]
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     init_plugins(&args);
@@ -266,7 +262,7 @@ pub fn core_main() -> Option<Vec<String>> {
 
         #[cfg(windows)]
         hbb_common::config::PeerConfig::preload_peers();
-        match crate::desktop_runtime::claim() {
+        match crate::desktop_runtime::claim_ui() {
             Ok(true) => {},
             Ok(false) => {
                 #[cfg(windows)]
@@ -286,25 +282,7 @@ pub fn core_main() -> Option<Vec<String>> {
             },
             Err(err) => { log::error!("Cannot start desktop runtime: {err:#}"); return None; },
         }
-        #[cfg(target_os = "linux")]
-        {
-            scrap::wayland::pipewire::use_remote_desktop_portal();
-            if let Err(err) = std::thread::Builder::new()
-                .name("wayland-portal-restore".into())
-                .spawn(crate::host_permissions::maintain_wayland_authorization)
-            {
-                log::warn!("Could not start Wayland authorization restoration: {err}");
-            }
-        }
-        std::thread::spawn(|| crate::start_server(true, false));
-        #[cfg(windows)]
-        std::thread::spawn(|| {
-            if let Err(err) = crate::portable_service::client::start_portable_service(
-                crate::portable_service::client::StartPara::Direct,
-            ) {
-                log::error!("Secure desktop agent is unavailable: {err:#}");
-            }
-        });
+        crate::ui_interface::start_option_status_sync();
     } else {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         // Root CLI management commands must talk to the user `--server` main IPC;
@@ -460,8 +438,61 @@ pub fn core_main() -> Option<Vec<String>> {
                 std::fs::remove_file(&args[1]).ok();
                 return None;
             }
-        } else if ["--service", "--install-service", "--uninstall-service"].contains(&args[0].as_str()) {
-            log::error!("System services are no longer supported. Start SubnetDesk in the user session.");
+        } else if args[0] == "--install-service" {
+            #[cfg(windows)]
+            let installed = crate::platform::windows::installed_runtime();
+            #[cfg(not(windows))]
+            let installed = crate::platform::is_installed();
+            if installed {
+                crate::platform::install_service();
+            } else {
+                log::error!("Install SubnetDesk before registering its system service");
+            }
+            return None;
+        } else if args[0] == "--uninstall-service" {
+            crate::platform::uninstall_service(false, true);
+            return None;
+        } else if args[0] == "--service" {
+            #[cfg(target_os = "linux")]
+            // A per-session worker must resolve the active user's own profile.
+            std::env::remove_var("SUBNETDESK_DATA_DIR");
+            crate::start_os_service();
+            return None;
+        } else if args[0] == "--server" {
+            #[cfg(windows)]
+            {
+                if !crate::platform::is_root() {
+                    log::error!("The Windows host must be launched by the SubnetDesk service");
+                    return None;
+                }
+                crate::privacy_mode::restore_reg_connectivity(true, false);
+            }
+            #[cfg(target_os = "linux")]
+            {
+                scrap::wayland::pipewire::use_remote_desktop_portal();
+                if let Err(err) = std::thread::Builder::new()
+                    .name("wayland-portal-restore".into())
+                    .spawn(crate::host_permissions::maintain_wayland_authorization)
+                {
+                    log::warn!("Could not start Wayland authorization restoration: {err}");
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            crate::start_server(true, false);
+            #[cfg(target_os = "macos")]
+            {
+                use tao::event_loop::{ControlFlow, EventLoopBuilder};
+                use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
+                // Input dispatch requires the main run loop, even for a hidden LaunchAgent.
+                let mut events = EventLoopBuilder::new().build();
+                events.set_activation_policy(ActivationPolicy::Accessory);
+                std::thread::spawn(|| {
+                    crate::start_server(true, false);
+                    std::process::exit(0);
+                });
+                events.run(|_, _, control| *control = ControlFlow::Wait);
+            }
+            #[cfg(not(target_os = "macos"))]
             return None;
         } else if args[0] == "--import-config" || args[0] == "--import-config-force" {
             if args.len() == 2 {
@@ -583,6 +614,17 @@ fn initialize_app_paths() -> std::io::Result<&'static hbb_common::app_paths::App
     {
         use std::{env, path::PathBuf};
 
+        if crate::platform::windows::installed_runtime() {
+            // Keep the UI and LocalSystem profiles private to their respective accounts.
+            // Do not trust a portable launcher's inherited directory in an installed copy.
+            env::remove_var("SUBNETDESK_PORTABLE_ROOT");
+            let profile = hbb_common::directories_next::BaseDirs::new()
+                .ok_or_else(|| std::io::Error::other("Missing local application data directory"))?
+                .data_local_dir()
+                .join("SubnetDesk");
+            env::set_var("SUBNETDESK_DATA_DIR", profile);
+            return hbb_common::app_paths::initialize(&crate::get_app_name(), "com.zibochen");
+        }
         let executable = env::current_exe()?;
         let directory = executable
             .parent()

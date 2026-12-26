@@ -206,7 +206,7 @@ impl<T: InvokeUiSession> Remote<T> {
         };
 
         match Client::start(&self.handler.get_id(), conn_type, self.handler.clone()).await {
-            Ok((mut peer, device_public_key, connected_endpoint, proxy, previous_fingerprint)) => {
+            Ok((mut peer, device_public_key, connected_endpoint, direct, previous_fingerprint)) => {
                 if device_public_key.is_empty()
                     || !client::confirm_lan_device(
                         &self.handler,
@@ -239,8 +239,8 @@ impl<T: InvokeUiSession> Remote<T> {
                     .unwrap()
                     .set_connected();
                 let is_secured = peer.is_secured();
-                let transport = proxy.as_ref().map_or("TCP", |proxy| proxy.transport());
-                self.handler.set_connection_type(is_secured, proxy.is_none(), transport);
+                let transport = if direct { "TCP" } else { "SOCKS5" };
+                self.handler.set_connection_type(is_secured, direct, transport);
                 if conn_type == ConnType::DEFAULT_CONN || conn_type == ConnType::VIEW_CAMERA {
                     self.handler.set_fingerprint(fingerprint);
                 }

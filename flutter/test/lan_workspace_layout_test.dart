@@ -8,7 +8,7 @@ import 'package:flutter_hbb/common.dart' show mainWindowSizeForWorkArea;
 import 'package:flutter_hbb/desktop/host_access_state.dart';
 
 const device = WorkspaceDevice(
-  id: '192.168.31.20:21118',
+  id: '192.168.31.20:22118',
   name: 'A long workstation name for scaled interfaces',
   platform: 'macOS',
   online: true,
@@ -304,7 +304,7 @@ void main() {
       final peers = List.generate(
         30,
         (i) => WorkspaceDevice(
-          id: '10.1.1.${i + 10}:${i == 29 ? 22000 : 21118}',
+          id: '10.1.1.${i + 10}:${i == 29 ? 22000 : 22118}',
           name: 'Workstation ${i.toString().padLeft(2, '0')}',
           online: i == 0 ? null : i != 1,
         ),
@@ -371,18 +371,18 @@ void main() {
     await tester.binding.setSurfaceSize(const Size(966, 677));
     addTearDown(() => tester.binding.setSurfaceSize(null));
     const nearby = WorkspaceDevice(
-      id: 'nearby.local:21118',
+      id: 'nearby.local:22118',
       name: 'Current desktop',
       online: true,
     );
     const stale = WorkspaceDevice(
-      id: 'nearby.local:21118',
+      id: 'nearby.local:22118',
       name: 'Old desktop',
       online: false,
     );
     const history = WorkspaceDevice(id: 'history.local:22000', name: 'History');
     const favorite = WorkspaceDevice(
-      id: 'favorite.local:21118',
+      id: 'favorite.local:22118',
       name: 'Favorite',
     );
     final connected = <String>[];
@@ -441,7 +441,7 @@ void main() {
           final peers = List.generate(
             30,
             (i) => WorkspaceDevice(
-              id: '10.1.1.${i + 10}:21118',
+              id: '10.1.1.${i + 10}:22118',
               name: 'Workstation $i',
               online: true,
             ),
@@ -504,10 +504,10 @@ void main() {
   test('address validation preserves LAN hostnames, IPv6 and port bounds', () {
     for (final address in [
       '192.168.31.20',
-      'studio.local:21118',
-      '[fd00::20]:21118',
+      'studio.local:22118',
+      '[fd00::20]:22118',
       'fd00::20',
-      '[fe80::1%en0]:21118',
+      '[fe80::1%en0]:22118',
     ]) {
       expect(validLanWorkspaceAddress(address), isTrue, reason: address);
     }
@@ -519,7 +519,7 @@ void main() {
       'host:65536',
       'host name',
       'host:abc',
-      '[::::]:21118',
+      '[::::]:22118',
     ]) {
       expect(validLanWorkspaceAddress(address), isFalse, reason: address);
     }
@@ -527,10 +527,10 @@ void main() {
 
   test('device addresses hide only the default port for display', () {
     for (final entry in {
-      '192.168.31.20:21118': '192.168.31.20',
-      'studio.local:21118': 'studio.local',
-      '[fd00::20]:21118': '[fd00::20]',
-      '[fe80::1%en0]:21118': '[fe80::1%en0]',
+      '192.168.31.20:22118': '192.168.31.20',
+      'studio.local:22118': 'studio.local',
+      '[fd00::20]:22118': '[fd00::20]',
+      '[fe80::1%en0]:22118': '[fe80::1%en0]',
       '192.168.31.20:22000': '192.168.31.20:22000',
       '[fd00::20]:22000': '[fd00::20]:22000',
       'fd00::20': 'fd00::20',

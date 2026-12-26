@@ -51,7 +51,16 @@ pub(crate) fn valid_fingerprint(value: &str) -> bool {
 }
 
 pub(crate) fn normalize_address(value: &str) -> ResultType<String> {
-    let endpoint = Endpoint::parse(value.trim()).map_err(|_| anyhow!("invalid_address"))?;
+    let endpoint = crate::lan::parse_endpoint(value.trim()).map_err(|_| anyhow!("invalid_address"))?;
+    canonical_address(&endpoint)
+}
+
+// Old favorites stored bare hosts with the original port. Preserve their owner.
+fn legacy_address(value: &str) -> ResultType<String> {
+    canonical_address(&Endpoint::parse(value.trim())?)
+}
+
+fn canonical_address(endpoint: &Endpoint) -> ResultType<String> {
     let host = endpoint.host();
     let host = if let Ok(ip) = host.parse::<IpAddr>() {
         ip.to_string()
@@ -118,7 +127,7 @@ pub(crate) fn preserve_legacy_favorites(endpoint: &str, previous_fingerprint: &s
     let endpoint = normalize_address(endpoint)?;
     Registry::access(|registry| {
         if registry.favorites.iter().any(|id| {
-            !valid_fingerprint(id) && normalize_address(id).ok().as_deref() == Some(&endpoint)
+            !valid_fingerprint(id) && legacy_address(id).ok().as_deref() == Some(&endpoint)
         }) {
             synchronize(registry, &[], hbb_common::get_time(), |address| {
                 if address == endpoint {
@@ -350,11 +359,11 @@ impl Registry {
         if let Some(owner) = self.unique_legacy_owner_matching(|id| id == legacy)? {
             return Ok(Some(owner));
         }
-        let Ok(endpoint) = normalize_address(legacy) else {
+        let Ok(endpoint) = legacy_address(legacy) else {
             return Ok(None);
         };
         self.unique_legacy_owner_matching(|id| {
-            normalize_address(id).is_ok_and(|address| address == endpoint)
+            legacy_address(id).is_ok_and(|address| address == endpoint)
         })
     }
 
@@ -387,7 +396,7 @@ impl Registry {
             saved
                 .legacy_ids
                 .iter()
-                .any(|id| normalize_address(id).is_ok_and(|address| address == endpoint))
+                .any(|id| legacy_address(id).is_ok_and(|address| address == endpoint))
         });
         let Some(owner) = owners.next() else {
             return false;
@@ -404,7 +413,7 @@ impl Registry {
             if valid_fingerprint(&legacy) {
                 continue;
             }
-            if let Ok(endpoint) = normalize_address(&legacy) {
+            if let Ok(endpoint) = legacy_address(&legacy) {
                 self.record_legacy_owner(&legacy, &endpoint);
             }
         }
@@ -655,7 +664,7 @@ fn synchronize(
         }
         // Only a previously verified endpoint binding can recover a legacy identity.
         // A new advertisement at the same IP is not evidence of its previous owner.
-        let endpoint = match normalize_address(&legacy) {
+        let endpoint = match legacy_address(&legacy) {
             Ok(value) => value,
             Err(_) => continue,
         };
@@ -698,7 +707,7 @@ fn synchronize(
     for legacy in pending_aliases {
         // A rename can outlive its favorite. Resolve equivalent spellings
         // using the verified connection records even after it was unfavorited.
-        if let Ok(endpoint) = normalize_address(&legacy) {
+        if let Ok(endpoint) = legacy_address(&legacy) {
             registry.record_legacy_owner(&legacy, &endpoint);
         }
         if let Some(owner) = registry.legacy_owner(&legacy) {
@@ -1979,7 +1988,7 @@ mod tests {
         let previous = registry.update(&id, "10.0.0.2", true, 0, 100_000).unwrap();
         assert_eq!(previous.endpoint, "10.0.0.1:21118");
         registry.discover(&[discovered("a", "10.0.0.1:21118", 99_999)], 100_000);
-        assert_eq!(registry.devices[&id].endpoint, "10.0.0.2:21118");
+        assert_eq!(registry.devices[&id].endpoint, "10.0.0.2:22118");
         registry.discover(&[discovered("a", "10.0.0.3:21118", 101_000)], 101_000);
         assert_eq!(registry.devices[&id].endpoint, "10.0.0.3:21118");
         assert_eq!(registry.devices[&id].source, "discovery");
@@ -1995,10 +2004,10 @@ mod tests {
         let id = registry.register(peer("a", "10.0.0.1:21118")).unwrap();
         registry.update(&id, "10.0.0.2", false, 0, 100_000).unwrap();
         registry.discover(&[discovered("a", "10.0.0.3:21118", 101_000)], 101_000);
-        assert_eq!(registry.devices[&id].endpoint, "10.0.0.2:21118");
+        assert_eq!(registry.devices[&id].endpoint, "10.0.0.2:22118");
         registry.update(&id, "10.0.0.2", true, 1, 102_000).unwrap();
         registry.discover(&[discovered("b", "10.0.0.4:21118", 103_000)], 103_000);
-        assert_eq!(registry.devices[&id].endpoint, "10.0.0.2:21118");
+        assert_eq!(registry.devices[&id].endpoint, "10.0.0.2:22118");
     }
 
     #[test]
@@ -2101,7 +2110,7 @@ mod tests {
     fn reassigned_addresses_stay_separate_and_invalid_updates_do_not_change_records() {
         let mut registry = Registry::default();
         let id = registry.register(peer("a", "10.0.0.1:21118")).unwrap();
-        registry.register(peer("b", "10.0.0.2:21118"));
+        registry.register(peer("b", "10.0.0.2:22118"));
         registry.update(&id, "10.0.0.2", true, 0, 1).unwrap();
         assert_eq!(registry.devices.len(), 2);
         assert_eq!(
@@ -2115,6 +2124,6 @@ mod tests {
             normalize_address("[2001:0db8::1]:22000").unwrap(),
             "[2001:db8::1]:22000"
         );
-        assert_eq!(normalize_address("HOST.local").unwrap(), "host.local:21118");
+        assert_eq!(normalize_address("HOST.local").unwrap(), "host.local:22118");
     }
 }

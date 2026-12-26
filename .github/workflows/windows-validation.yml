@@ -179,7 +179,7 @@ jobs:
     - name: Package portable directory ZIP
       run: |
         python3 scripts/package_portable.py --runtime ./rustdesk --launcher ./rustdesk/SubnetDeskLauncher.exe --output ./target/portable/subnetdesk-${{ env.VERSION }}-${{ matrix.job.arch }}-portable
-    - name: Verify the packaged host keeps TCP 21118 listening after window startup
+    - name: Verify the packaged host keeps TCP 22118 listening after window startup
       shell: pwsh
       run: |-
         python scripts/smoke_windows_host.py --executable ./rustdesk/SubnetDesk.exe --output target/portable/host-runtime-smoke.json

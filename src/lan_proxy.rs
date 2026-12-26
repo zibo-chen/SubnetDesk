@@ -18,9 +18,6 @@ use tokio_socks::tcp::Socks5Stream;
 use url::Url;
 use zeroize::Zeroizing;
 
-#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-mod easytier;
-
 const ROUTE_FILE: &str = "lan-proxy.json";
 
 #[derive(Default, Deserialize, Serialize)]
@@ -29,28 +26,11 @@ pub(crate) struct ProxySettings {
     username: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     encrypted_password: String,
-    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    easytier: Option<easytier::Settings>,
 }
 
-pub(crate) struct ActiveProxy {
-    settings: ProxySettings,
-    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-    easytier: Option<std::sync::Arc<easytier::Process>>,
-}
-
-impl ActiveProxy {
-    pub(crate) fn transport(&self) -> &'static str {
-        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-        if self.easytier.is_some() {
-            return "EasyTier";
-        }
-        "SOCKS5"
-    }
-
+impl ProxySettings {
     pub(crate) async fn connect_lan(
-        proxy: Option<&mut Self>,
+        proxy: Option<&Self>,
         target: &Endpoint,
         timeout_ms: u64,
     ) -> ResultType<(Stream, LanPeerIdentity)> {
@@ -60,26 +40,7 @@ impl ActiveProxy {
         let Some(proxy) = proxy else {
             return connect_direct_lan(target, deadline).await;
         };
-        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-        if let Some(core) = &mut proxy.easytier {
-            if core.running()? {
-                let result = proxy.settings.connect_managed_lan(core, target, deadline).await;
-                if result.is_ok() || core.running()? {
-                    return result;
-                }
-            }
-
-            // A replacement core gets the same startup window as a cold launch.
-            let restarted = core
-                .restart()
-                .await
-                .context("Restarting the EasyTier core")?;
-            proxy.settings.endpoint = restarted.endpoint()?.to_string();
-            *core = restarted;
-            let deadline = tokio::time::Instant::now() + attempt_budget;
-            return proxy.settings.connect_managed_lan(core, target, deadline).await;
-        }
-        proxy.settings.connect_external(target, deadline).await
+        proxy.connect_external(target, deadline).await
     }
 }
 
@@ -253,82 +214,6 @@ impl ProxySettings {
         }
     }
 
-    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-    async fn connect_managed_lan(
-        &self,
-        core: &easytier::Process,
-        target: &Endpoint,
-        deadline: tokio::time::Instant,
-    ) -> ResultType<(Stream, LanPeerIdentity)> {
-        let connect = || async {
-            let stream = self.connect_easytier(target, deadline).await?;
-            secure_lan_stream(stream, target, deadline).await
-        };
-        let result = connect().await;
-        if !result.as_ref().is_err_and(is_proxy_transport_error) || !core.running()? {
-            return result;
-        }
-
-        // A socket can close before the process reports exit, or while its
-        // listener is still usable. Retry a transient error on the same core.
-        let retry_at = tokio::time::Instant::now() + Duration::from_millis(100);
-        tokio::time::sleep_until(deadline.min(retry_at)).await;
-        if tokio::time::Instant::now() >= deadline || !core.running()? {
-            return result;
-        }
-
-        let result = connect().await;
-        if result.as_ref().is_err_and(is_proxy_transport_error) {
-            // EasyTier can close its listener before the supervisor reports its
-            // exit. Give shutdown time to finish without replacing a live core.
-            let exit_deadline =
-                deadline.min(tokio::time::Instant::now() + Duration::from_millis(500));
-            while tokio::time::Instant::now() < exit_deadline && core.running()? {
-                let recheck = tokio::time::Instant::now() + Duration::from_millis(25);
-                tokio::time::sleep_until(exit_deadline.min(recheck)).await;
-            }
-        }
-        result
-    }
-
-    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-    async fn connect_easytier(
-        &self,
-        target: &Endpoint,
-        deadline: tokio::time::Instant,
-    ) -> ResultType<Stream> {
-        // The SOCKS5 listener can start before EasyTier has installed its peer routes.
-        let delay = Duration::from_millis(200);
-        let mut timed_out_attempts = 0;
-        loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            // Leave enough time for a slow connection after two stalled attempts.
-            let attempt = if timed_out_attempts < 2 {
-                remaining.min(Duration::from_secs(2))
-            } else {
-                remaining
-            };
-            let error = match Self::connect(Some(self), target, attempt.as_millis() as u64).await {
-                Ok(stream) => return Ok(stream),
-                Err(error) => error,
-            };
-            let timed_out = error.is::<tokio::time::error::Elapsed>();
-            use tokio_socks::Error as SocksError;
-            let route_unreachable = is_proxy_route_unreachable(&error)
-                || matches!(
-                    error.downcast_ref::<SocksError>(),
-                    Some(SocksError::ConnectionRefused | SocksError::GeneralSocksServerFailure)
-                );
-            if !(route_unreachable || timed_out)
-                || deadline.saturating_duration_since(tokio::time::Instant::now()) <= delay
-            {
-                return Err(error);
-            }
-            timed_out_attempts += u32::from(timed_out);
-            tokio::time::sleep(delay).await;
-        }
-    }
-
     fn read_file(path: &Path) -> ResultType<Option<Self>> {
         match fs::read(path) {
             Ok(data) => Ok(Some(
@@ -368,10 +253,6 @@ impl ProxySettings {
             }
         };
         if settings.endpoint.is_empty() {
-            #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-            if settings.easytier.is_some() {
-                return Ok(Some(settings));
-            }
             return Ok(None);
         }
         Ok(Some(settings))
@@ -395,32 +276,9 @@ impl ProxySettings {
         }
     }
 
-    pub(crate) async fn activate(mut self) -> ResultType<ActiveProxy> {
-        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-        let easytier = if let Some(settings) = self.easytier.take() {
-            let process = settings.activate().await?;
-            self = Self {
-                endpoint: process.endpoint()?.to_string(),
-                ..Default::default()
-            };
-            Some(process)
-        } else {
-            None
-        };
-        Ok(ActiveProxy {
-            settings: self,
-            #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-            easytier,
-        })
-    }
-
     #[cfg(feature = "flutter")]
     pub(crate) fn summary() -> ResultType<serde_json::Value> {
         let settings = Self::load()?.unwrap_or_default();
-        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-        if let Some(easytier) = settings.easytier {
-            return Ok(serde_json::json!({ "easytier": easytier.summary() }));
-        }
         Ok(serde_json::json!({
             "endpoint": settings.endpoint,
             "username": settings.username,
@@ -462,33 +320,6 @@ impl ProxySettings {
                 endpoint,
                 username: username.to_owned(),
                 encrypted_password,
-                ..Default::default()
-            })
-        })
-    }
-
-    #[cfg(all(
-        feature = "flutter",
-        any(target_os = "windows", target_os = "macos", target_os = "linux")
-    ))]
-    pub(crate) fn save_easytier(
-        executable: String,
-        peer: String,
-        network: String,
-        ipv4: String,
-        secret: &str,
-    ) -> ResultType<()> {
-        Self::write(|path| {
-            let previous = if secret.is_empty() {
-                Self::existing(path)?.and_then(|settings| settings.easytier)
-            } else {
-                None
-            };
-            Ok(Self {
-                easytier: Some(easytier::Settings::new(
-                    executable, peer, network, ipv4, secret, previous,
-                )?),
-                ..Default::default()
             })
         })
     }
@@ -688,7 +519,7 @@ mod tests {
         drop(listener);
         let target = Endpoint::parse(&address.to_string()).unwrap();
 
-        let error = ActiveProxy::connect_lan(None, &target, 3_000)
+        let error = ProxySettings::connect_lan(None, &target, 3_000)
             .await
             .err()
             .unwrap();
@@ -725,7 +556,7 @@ mod tests {
             assert!(stream.is_secured());
         });
 
-        let (stream, identity) = ActiveProxy::connect_lan(None, &target, 2_000).await.unwrap();
+        let (stream, identity) = ProxySettings::connect_lan(None, &target, 2_000).await.unwrap();
         assert!(stream.is_secured());
         assert_eq!(identity.fingerprint, fingerprint);
         server.await.unwrap();
@@ -745,7 +576,7 @@ mod tests {
                 .is_err());
         });
 
-        let error = ActiveProxy::connect_lan(None, &target, 2_000).await.err().unwrap();
+        let error = ProxySettings::connect_lan(None, &target, 2_000).await.err().unwrap();
         assert!(error.is::<crate::lan_protocol::SourceNetworkRejected>());
         server.await.unwrap();
     }
@@ -811,10 +642,9 @@ mod tests {
         });
 
         let stale = Endpoint::parse("192.0.2.100:21118").unwrap();
-        let mut route = settings.activate().await.unwrap();
         let error = tokio::time::timeout(
             Duration::from_secs(2),
-            ActiveProxy::connect_lan(Some(&mut route), &stale, 300),
+            ProxySettings::connect_lan(Some(&settings), &stale, 300),
         )
         .await
         .expect("The stale address held up the next connection attempt")
@@ -823,7 +653,7 @@ mod tests {
         assert!(error.to_string().contains("LAN handshake"), "{error:#}");
 
         let peer = Endpoint::parse(&format!("peer.invalid:{}", host_addr.port())).unwrap();
-        let (mut stream, identity) = ActiveProxy::connect_lan(Some(&mut route), &peer, 2_000)
+        let (mut stream, identity) = ProxySettings::connect_lan(Some(&settings), &peer, 2_000)
             .await
             .unwrap();
         assert!(stream.is_secured());
@@ -881,8 +711,7 @@ mod tests {
         });
 
         let target = Endpoint::parse("192.0.2.100:21118").unwrap();
-        let mut route = settings.activate().await.unwrap();
-        let (stream, identity) = ActiveProxy::connect_lan(Some(&mut route), &target, 2_000)
+        let (stream, identity) = ProxySettings::connect_lan(Some(&settings), &target, 2_000)
             .await
             .unwrap();
         assert!(stream.is_secured());
@@ -933,8 +762,7 @@ mod tests {
         });
 
         let target = Endpoint::parse("192.0.2.100:21118").unwrap();
-        let mut route = settings.activate().await.unwrap();
-        let (stream, identity) = ActiveProxy::connect_lan(Some(&mut route), &target, 3_000)
+        let (stream, identity) = ProxySettings::connect_lan(Some(&settings), &target, 3_000)
             .await
             .unwrap();
         assert!(stream.is_secured());
@@ -985,8 +813,7 @@ mod tests {
             });
 
             let target = Endpoint::parse("192.0.2.100:21118").unwrap();
-            let mut route = settings.activate().await.unwrap();
-            let (stream, identity) = ActiveProxy::connect_lan(Some(&mut route), &target, 3_000)
+            let (stream, identity) = ProxySettings::connect_lan(Some(&settings), &target, 3_000)
                 .await
                 .unwrap();
             assert!(stream.is_secured());
@@ -1029,8 +856,7 @@ mod tests {
         });
 
         let target = Endpoint::parse("192.0.2.100:21118").unwrap();
-        let mut route = settings.activate().await.unwrap();
-        let (stream, identity) = ActiveProxy::connect_lan(Some(&mut route), &target, 3_000)
+        let (stream, identity) = ProxySettings::connect_lan(Some(&settings), &target, 3_000)
             .await
             .unwrap();
         assert!(stream.is_secured());
@@ -1048,7 +874,6 @@ mod tests {
             endpoint: listener.local_addr().unwrap().to_string(),
             username: "lan".to_owned(),
             encrypted_password: hex::encode(symmetric_crypt(b"test", true).unwrap()),
-            ..Default::default()
         };
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
@@ -1101,51 +926,5 @@ mod tests {
             assert!(!is_proxy_route_unreachable(&error));
             assert!(!is_proxy_transport_error(&error));
         }
-    }
-
-    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-    #[tokio::test]
-    async fn managed_proxy_waits_for_a_route_after_immediate_refusals() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let settings = ProxySettings {
-            endpoint: listener.local_addr().unwrap().to_string(),
-            ..Default::default()
-        };
-        let target = Endpoint::parse("10.50.0.5:21118").unwrap();
-        let server = tokio::spawn(async move {
-            for reply in [4, 4, 5, 4, 0, 2] {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut greeting = [0; 3];
-                socket.read_exact(&mut greeting).await.unwrap();
-                assert_eq!(greeting, [5, 1, 0]);
-                socket.write_all(&[5, 0]).await.unwrap();
-                let mut request = [0; 10];
-                socket.read_exact(&mut request).await.unwrap();
-                assert_eq!(&request[..8], &[5, 1, 0, 1, 10, 50, 0, 5]);
-                assert_eq!(u16::from_be_bytes([request[8], request[9]]), 21118);
-                socket
-                    .write_all(&[5, reply, 0, 1, 127, 0, 0, 1, 0, 0])
-                    .await
-                    .unwrap();
-            }
-            assert!(
-                tokio::time::timeout(Duration::from_millis(400), listener.accept())
-                    .await
-                    .is_err()
-            );
-        });
-
-        let deadline = || tokio::time::Instant::now() + Duration::from_secs(2);
-        assert!(settings.connect_easytier(&target, deadline()).await.is_ok());
-        let error = settings
-            .connect_easytier(&target, deadline())
-            .await
-            .err()
-            .unwrap();
-        assert!(matches!(
-            error.downcast_ref::<tokio_socks::Error>(),
-            Some(tokio_socks::Error::ConnectionNotAllowedByRuleset)
-        ));
-        server.await.unwrap();
     }
 }

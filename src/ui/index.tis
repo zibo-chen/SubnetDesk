@@ -46,7 +46,7 @@ class App: Reactor.Component {
             <p .muted>{translate("Your Desktop")} · {translate("Current address")}</p>
             <div .field-row>{field("username","Username",info.username || "")}{field("password","Password","",true)}</div>
             <p .hint>{translate("A password is required when creating or renaming the LAN account")}</p>
-            <div .field-row>{field("listen_addresses","Current address",info.listen_addresses || "")}{field("port","Port",(info.port || 21118).toString())}</div>
+            <div .field-row>{field("listen_addresses","Current address",info.listen_addresses || "")}{field("port","Port",(info.port || 22118).toString())}</div>
             {field("allowed_networks","Network",info.allowed_networks || "")}
             <p .hint>{translate("IP Whitelisting")} · CIDR · {translate("Default")}: LAN / VPN</p>
             <div .setting-switch><button|checkbox name="discovery_enabled" {info.discovery_enabled ? {checked:true} : {}}>{translate("Enable LAN discovery")}</button></div>
@@ -68,7 +68,7 @@ class App: Reactor.Component {
         if(error) { this.error=error; this.update(); }
     }
     function showAdd() {
-        this.openDialog("Add",<div>{field("endpoint","Current address",handler.get_remote_id())}<p .hint>LAN / VPN · IPv4 / IPv6 · {translate("Port")}: 21118</p></div>,function(values) {
+        this.openDialog("Add",<div>{field("endpoint","Current address",handler.get_remote_id())}<p .hint>LAN / VPN · IPv4 / IPv6 · {translate("Port")}: 22118</p></div>,function(values) {
             var error=handler.connect_lan(values.endpoint || "","");
             if(!error) handler.set_remote_id(values.endpoint);
             return error;
@@ -97,7 +97,7 @@ class App: Reactor.Component {
             <div .host-heading>{lanIcon("desktop")}<strong>{translate("Your Desktop")}</strong><span class={"status "+(ready ? "ready" : "warning")}>{translate(ready ? "Ready" : info.configured ? "Service is not running" : "Password Required")}</span><button .icon-button #lan-settings>{lanIcon("tune")}</button></div>
             <div .host-row>{lanIcon("desktop")}<div><small>{translate("Name")}</small><strong>{info.device_name || "SubnetDesk"}</strong></div><button .icon-button #rename>{lanIcon("edit")}</button></div>
             <div .host-row>{lanIcon("person")}<div><small>{translate("Username")}</small><strong>{info.username || "-"}</strong></div></div>
-            <div .host-row>{lanIcon("network")}<div><small>{translate("Current address")}</small>{visible.map(function(address) { return <p>{endpoint(address,info.port || 21118)}</p>; })}</div>{addresses.length>1 ? <button .text-button #addresses>{this.showAddresses ? translate("Hide") : "+"+(addresses.length-1)}</button> : ""}</div>
+            <div .host-row>{lanIcon("network")}<div><small>{translate("Current address")}</small>{visible.map(function(address) { return <p>{endpoint(address,info.port || 22118)}</p>; })}</div>{addresses.length>1 ? <button .text-button #addresses>{this.showAddresses ? translate("Hide") : "+"+(addresses.length-1)}</button> : ""}</div>
             {!info.configured ? <button .primary #configure><span>{translate("Set Password")}</span></button> : ""}
             {info.runtime_error ? <p .error>{info.runtime_error}</p> : ""}
             {is_win && !handler.is_installed() ? <div .host-actions><button .text-button #install>{translate("Install")}</button><button .text-button #activate>{translate("Start service")}</button></div> : ""}

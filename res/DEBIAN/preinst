@@ -8,7 +8,6 @@ case $1 in
 		if [ "systemd" == "${INITSYS}" ]; then
 			systemctl stop subnetdesk || true
 			sleep 1
-      rm -rf /usr/bin/libsciter-gtk.so
 		fi
         ;;
 esac

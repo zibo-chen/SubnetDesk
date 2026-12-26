@@ -1,4 +1,4 @@
-//! The interactive application owns the host runtime. No OS service is required.
+//! UI instance ownership is separate from the service-managed host.
 #[cfg(windows)]
 use hbb_common::anyhow::anyhow;
 use hbb_common::{
@@ -31,6 +31,14 @@ pub fn is_stopping() -> bool {
 }
 
 pub fn claim() -> ResultType<bool> {
+    if !claim_ui()? {
+        return Ok(false);
+    }
+    HOST.store(true, Ordering::Release);
+    Ok(true)
+}
+
+pub fn claim_ui() -> ResultType<bool> {
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
@@ -72,7 +80,6 @@ pub fn claim() -> ResultType<bool> {
             return Ok(false);
         }
     }
-    HOST.store(true, Ordering::Release);
     Ok(true)
 }
 
@@ -97,13 +104,24 @@ pub fn shutdown() {
     }
 }
 
+pub(crate) fn is_portable() -> bool {
+    #[cfg(windows)]
+    if crate::platform::windows::installed_runtime() {
+        return false;
+    }
+    hbb_common::app_paths::get().is_some_and(|paths| paths.portable)
+}
+
 pub fn state() -> String {
     let paths = hbb_common::app_paths::get();
+    let runtime = crate::ui_interface::get_lan_server_runtime_status();
+    let host = runtime.host_info.as_deref()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
     serde_json::json!({
-        "resident": is_host(),
-        "configured": Config::lan_credentials_configured(),
-        "listening": crate::lan_server::LanServer::is_running(),
-        "portable": paths.is_some_and(|paths| paths.portable),
+        "resident": host.is_some() || is_host(),
+        "configured": host.as_ref().is_some_and(|h| h["configured"] == true),
+        "listening": crate::lan_ui::lan_server_running_for_ui(&runtime.state),
+        "portable": is_portable(),
         "data_dir": paths.map(|paths| paths.root.to_string_lossy().into_owned()).unwrap_or_default(),
         "autostart": autostart_path().and_then(|path| Ok(fs::read(path)?))
             .and_then(|actual| Ok(actual == autostart_file_contents(&launch_arguments()?, &startup_user()?)))

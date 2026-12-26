@@ -1411,7 +1411,7 @@ pub fn session_add(
         if crate::lan_devices::connection(id).is_none() { bail!("Saved device address is unavailable"); }
         id.to_ascii_lowercase()
     } else {
-        hbb_common::lan::Endpoint::parse(id)?.authority().to_owned()
+        crate::lan::parse_endpoint(id)?.authority().to_owned()
     };
     let conn_type = if is_file_transfer {
         ConnType::FILE_TRANSFER

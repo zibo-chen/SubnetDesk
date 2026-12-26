@@ -518,19 +518,15 @@ impl UI {
 
     fn set_device_name(&self, name: String) -> String {
         let name = crate::lan::sanitize_lan_device_name(&name);
-        hbb_common::config::Config::set_option(crate::lan::LAN_DEVICE_NAME_OPTION.to_owned(), name);
-        crate::lan_server::LanServer::restart();
-        match crate::ipc::sync_current_config_to_server(2_000) {
-            Ok(()) => String::new(),
-            Err(err) => format!("Failed to update the background service: {err}"),
-        }
+        crate::ui_interface::set_option(crate::lan::LAN_DEVICE_NAME_OPTION.to_owned(), name);
+        String::new()
     }
 
     fn connect_lan(&self, endpoint: String, connection_type: String) -> String {
         let endpoint = if crate::lan_devices::connection(&endpoint).is_some() {
             endpoint.to_ascii_lowercase()
         } else {
-            match hbb_common::lan::Endpoint::parse(&endpoint) {
+            match crate::lan::parse_endpoint(&endpoint) {
                 Ok(endpoint) => endpoint.authority().to_owned(),
                 Err(err) => return err.to_string(),
             }

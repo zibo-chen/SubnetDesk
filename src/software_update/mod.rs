@@ -411,7 +411,7 @@ fn stream_package(
 }
 
 fn install_inner(file: &Path) -> ResultType<()> {
-    if hbb_common::app_paths::get().is_some_and(|paths| paths.portable) {
+    if crate::desktop_runtime::is_portable() {
         bail!("Replace the portable application directory to install this update");
     }
     let path = file
@@ -710,7 +710,7 @@ fn auto_download_enabled() -> bool {
 fn disabled_reason() -> Option<&'static str> {
     update_configuration_error(
         option_env!("SUBNETDESK_UPDATE_PUBLIC_KEY").unwrap_or_default(),
-        hbb_common::app_paths::get().is_some_and(|paths| paths.portable),
+        crate::desktop_runtime::is_portable(),
     )
 }
 

@@ -363,7 +363,7 @@ def assert_staged_deb_architecture(stage, architecture):
     bundle = stage / 'usr/share/subnetdesk'
     binaries = [bundle / 'subnetdesk']
     binaries += sorted((bundle / 'lib').glob('*.so*'))
-    binaries += sorted((stage / 'usr/lib/rustdesk').glob('libdrmtap.so.0.*'))
+    binaries += sorted((stage / 'usr/lib/subnetdesk').glob('libdrmtap.so.0.*'))
     for binary in binaries:
         with binary.open('rb') as f:
             header = f.read(20)
@@ -641,18 +641,18 @@ def assert_so_satisfies_the_runtime_abi_gate(so_path):
 
 def stage_libdrmtap_into_deb(so_path):
     # Put the built libdrmtap object plus its soname symlink into the staged deb. Only the soname
-    # symlink is needed: libdrmtap is resolved by ABSOLUTE path (/usr/lib/rustdesk/libdrmtap.so.0) at
-    # the in-process dlopen site (drmtap_dl.rs), so the deb does NOT drop /usr/lib/rustdesk into the
+    # symlink is needed: libdrmtap is resolved by ABSOLUTE path (/usr/lib/subnetdesk/libdrmtap.so.0) at
+    # the in-process dlopen site (drmtap_dl.rs), so the deb does NOT drop /usr/lib/subnetdesk into the
     # system-wide /etc/ld.so.conf.d search path, which would let this private library shadow a system
     # library for every binary on the host (Debian Policy 10.2 forbids that). No ld.so.conf.d drop-in
     # and no ldconfig trigger are shipped.
     assert_so_satisfies_the_runtime_abi_gate(so_path)
     so_basename = os.path.basename(so_path)
-    system2('mkdir -p tmpdeb/usr/lib/rustdesk')
+    system2('mkdir -p tmpdeb/usr/lib/subnetdesk')
     # Quoted: so_path comes from the repo root or from DRMTAP_PREBUILT_DIR, either of which can
     # contain a space, and an unquoted interpolation would split the argument and fail obscurely.
-    system2(f'cp "{so_path}" tmpdeb/usr/lib/rustdesk/')
-    system2(f'ln -sf "{so_basename}" tmpdeb/usr/lib/rustdesk/libdrmtap.so.0')
+    system2(f'cp "{so_path}" tmpdeb/usr/lib/subnetdesk/')
+    system2(f'ln -sf "{so_basename}" tmpdeb/usr/lib/subnetdesk/libdrmtap.so.0')
     system2('install -Dm644 ../res/subnetdesk-wayland-drm.service '
             'tmpdeb/lib/systemd/system/subnetdesk-wayland-drm.service')
     system2('install -Dm644 ../res/subnetdesk-wayland-greeter@.service '
@@ -677,7 +677,7 @@ def _max_glibc_minor(path):
 def measured_glibc_floor():
     # libdrmtap is built on a newer base than the rest of the deb, so the floor is whichever staged
     # object is higher -- and it moves whenever either base does.
-    paths = [p for p in glob.glob('tmpdeb/usr/lib/rustdesk/libdrmtap.so.0.*')
+    paths = [p for p in glob.glob('tmpdeb/usr/lib/subnetdesk/libdrmtap.so.0.*')
              + glob.glob('tmpdeb/usr/share/subnetdesk/lib/librustdesk.so')
              + glob.glob('tmpdeb/usr/share/subnetdesk/subnetdesk')
              if os.path.isfile(p) and not os.path.islink(p)]
@@ -740,6 +740,7 @@ def build_flutter_deb(version, features):
     system2('rm tmpdeb/usr/bin/subnetdesk || true')
     system2(
         f'cp -r {flutter_build_dir}/* tmpdeb/usr/share/subnetdesk/')
+    system2('cp ../res/subnetdesk.service tmpdeb/usr/share/subnetdesk/files/systemd/')
     system2(
         'cp ../res/128x128@2x.png tmpdeb/usr/share/icons/hicolor/256x256/apps/subnetdesk.png')
     system2(
@@ -785,7 +786,7 @@ def build_flutter_deb(version, features):
     os.chdir("..")
 
 
-DRMTAP_DLOPEN_MARKER = b'/usr/lib/rustdesk/libdrmtap.so.0'
+DRMTAP_DLOPEN_MARKER = b'/usr/lib/subnetdesk/libdrmtap.so.0'
 DRM_SERVICE_COMMANDS = (
     b'--wayland-drm-service',
     b'--wayland-greeter-host',
@@ -860,6 +861,7 @@ def build_deb_from_folder(version, binary_folder, want_drm=False):
     system2('rm tmpdeb/usr/bin/subnetdesk || true')
     system2(
         f'cp -r ../{binary_folder}/* tmpdeb/usr/share/subnetdesk/')
+    system2('cp ../res/subnetdesk.service tmpdeb/usr/share/subnetdesk/files/systemd/')
     system2(
         'cp ../res/128x128@2x.png tmpdeb/usr/share/icons/hicolor/256x256/apps/subnetdesk.png')
     system2(
@@ -933,7 +935,7 @@ def build_flutter_dmg(version, features):
     if not skip_cargo:
         # set minimum osx build target, now is 10.14, which is the same as the flutter xcode project
         system2(
-            f'MACOSX_DEPLOYMENT_TARGET=10.15 cargo build --locked --lib --features {features} --release')
+            f'MACOSX_DEPLOYMENT_TARGET=10.15 cargo build --locked --lib --bin service --features {features} --release')
     # copy dylib
     system2(
         "cp target/release/liblibrustdesk.dylib target/release/librustdesk.dylib")
@@ -948,6 +950,9 @@ def build_flutter_dmg(version, features):
     system2(
         f'FLUTTER_XCODE_ARCHS={mac_arch} FLUTTER_XCODE_ONLY_ACTIVE_ARCH=YES flutter build macos --release{drag_out}')
     app_path = './build/macos/Build/Products/Release/SubnetDesk.app'
+    service_path = f'{app_path}/Contents/MacOS/service'
+    system2(f'cp ../target/release/service "{service_path}"')
+    system2(f'codesign --force --sign - --options runtime "{service_path}"')
     system2(
         f'codesign --force --sign - --options runtime '
         f'--entitlements macos/Runner/UnsignedRelease.entitlements "{app_path}"')
@@ -1169,6 +1174,7 @@ def main():
                 system2('dpkg-deb -R rustdesk.deb tmpdeb')
                 system2("sed -i 's/^Package: .*/Package: subnetdesk/' tmpdeb/DEBIAN/control")
                 system2('mkdir -p tmpdeb/usr/share/subnetdesk/files/systemd/')
+                system2('cp res/subnetdesk.service tmpdeb/usr/share/subnetdesk/files/systemd/')
                 system2('mkdir -p tmpdeb/usr/share/icons/hicolor/256x256/apps/')
                 system2('mkdir -p tmpdeb/usr/share/icons/hicolor/scalable/apps/')
                 system2(

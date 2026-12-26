@@ -1026,11 +1026,10 @@ class RustdeskImpl {
     return js.context.callMethod('getByName', ['option:local', key]);
   }
 
-  @override
   String mainGetLanProxy({dynamic hint}) => '{}';
 
   Future<bool> sessionFileDragOut({
-    required SessionID sessionId,
+    required UuidValue sessionId,
     required int id,
     required String action,
     required int fileIndex,
@@ -1038,22 +1037,12 @@ class RustdeskImpl {
     dynamic hint,
   }) async => false;
 
-  @override
   Future<String> mainSaveLanProxy({
     required String endpoint,
     required String username,
     required String password,
     dynamic hint,
   }) async => 'SOCKS5 proxy settings are only available in the native client';
-
-  Future<String> mainSaveEasyTierProxy({
-    required String executable,
-    required String peer,
-    required String network,
-    required String ipv4,
-    required String secret,
-    dynamic hint,
-  }) async => 'EasyTier core is available for desktop only';
 
   // Do not return the real environment variables.
   // Use the global variable as the environment variable in web.

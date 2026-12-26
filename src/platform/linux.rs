@@ -1186,6 +1186,11 @@ fn track_drm_seat() -> ResultType<()> {
 }
 
 #[cfg(feature = "drm")]
+fn has_separate_drm_unit() -> bool {
+    std::path::Path::new("/lib/systemd/system/subnetdesk-wayland-drm.service").is_file()
+}
+
+#[cfg(feature = "drm")]
 pub(crate) fn run_wayland_drm_service() -> ResultType<()> {
     if !is_root() {
         bail!("The Wayland DRM service must run as root");
@@ -1200,7 +1205,8 @@ pub(crate) fn run_wayland_drm_service() -> ResultType<()> {
             }
         })?;
 
-    crate::ipc::start_drm(true)
+    // The packaged system service already owns the uinput endpoints.
+    crate::ipc::start_drm(!has_separate_drm_unit())
 }
 
 #[cfg(all(feature = "drm", feature = "flutter"))]
@@ -1269,16 +1275,8 @@ pub(crate) fn run_wayland_greeter_host() -> ResultType<()> {
     Ok(())
 }
 
-pub fn start_os_service() {
-    check_if_stop_service();
-    stop_rustdesk_servers();
-    stop_subprocess();
-    start_uinput_service(false);
-
-    std::thread::spawn(|| {
-        allow_err!(crate::ipc::start(crate::POSTFIX_SERVICE));
-    });
-
+#[cfg(feature = "drm")]
+fn start_integrated_drm_producer() {
     // DRM/KMS capture producer (opt-in `drm` feature): a dedicated thread + runtime that streams
     // scanout frames to the user `--server` over the `_drm` service-scoped channel. Runs here
     // because this process is the root service that already holds CAP_SYS_ADMIN for the in-process
@@ -1289,7 +1287,6 @@ pub fn start_os_service() {
     // unwind out of `start_os_service` -- taking down the root service itself, for a feature whose
     // failure should only cost DRM capture. Losing the producer leaves the consumer to fall back to
     // PipeWire/X11, which is the same path a host without the feature takes.
-    #[cfg(feature = "drm")]
     if let Err(err) = std::thread::Builder::new()
         .name("drm-producer".into())
         .spawn(|| {
@@ -1302,6 +1299,21 @@ pub fn start_os_service() {
             "failed to spawn the drm capture producer thread: {err}; DRM capture is off for \
              this boot and the consumer falls back to PipeWire/X11"
         );
+    }
+}
+
+pub fn start_os_service() {
+    stop_rustdesk_servers();
+    stop_subprocess();
+    start_uinput_service(false);
+
+    std::thread::spawn(|| {
+        allow_err!(crate::ipc::start(crate::POSTFIX_SERVICE));
+    });
+
+    #[cfg(feature = "drm")]
+    if !has_separate_drm_unit() {
+        start_integrated_drm_producer();
     }
 
     let running = Arc::new(AtomicBool::new(true));
@@ -2952,15 +2964,6 @@ pub fn install_service() -> bool {
         Config::set_option("stop-service".into(), "Y".into());
     }
     true
-}
-
-fn check_if_stop_service() {
-    if Config::get_option("stop-service".into()) == "Y" {
-        let app_name = crate::get_app_name().to_lowercase();
-        allow_err!(run_cmds(&format!(
-            "systemctl disable {app_name}; systemctl stop {app_name}"
-        )));
-    }
 }
 
 pub fn check_autostart_config() -> ResultType<()> {

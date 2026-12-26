@@ -4,6 +4,12 @@ SubnetDesk shows host-readiness warnings when the current Linux environment may
 prevent reliable incoming remote-control sessions. These warnings do not affect
 outgoing connections.
 
+## System service
+
+Install a package that provides `subnetdesk.service` and check it with
+`systemctl status subnetdesk.service`. The service launches a worker for the
+current desktop session. The graphical app alone cannot accept connections.
+
 ## SELinux
 
 When SELinux is enforcing, its policy may block screen capture, input injection,
@@ -21,7 +27,7 @@ You can dismiss this warning after the host policy has been configured.
 On a Wayland desktop that supports RemoteDesktop portal version 2, authorize
 screen sharing and input control once and allow the compositor to remember the
 choice. When incoming access is configured, SubnetDesk attempts to restore the
-grant at startup. Enable start on login to have SubnetDesk do this after sign-in.
+grant at startup. The service starts the session worker after sign-in.
 
 The compositor may ask for permission again if it cannot restore the session,
 for example after the grant is revoked or the selected display changes. Desktop
@@ -33,8 +39,8 @@ authorization after clearing it.
 
 ## Wayland login screen
 
-The standard package starts the host in the signed-in desktop session. It
-cannot accept incoming connections before sign-in or after logout.
+A running system service alone does not grant access to a Wayland login
+screen. The signed-in user's portal grant does not cover the greeter.
 
 SubnetDesk reports the login-screen warning separately from the current desktop
 session because the greeter and the signed-in desktop can use different display
@@ -45,7 +51,7 @@ servers.
 Install the experimental `subnetdesk-unattended-wayland-*-x86_64.deb` for this
 workflow. Local Debian builds select the same package with `--drm`. The package
 installs `subnetdesk-wayland-drm.service`, which administrators can enable with
-`sudo systemctl enable --now subnetdesk-wayland-drm.service`. The service provides
+`sudo systemctl enable --now subnetdesk-wayland-drm.service`. It depends on `subnetdesk.service` for input and provides
 a local capture source to SubnetDesk on the active seat. The separate greeter
 host below handles incoming connections before sign-in.
 
@@ -68,7 +74,7 @@ unset greeter_password
 sudo systemctl enable --now "subnetdesk-wayland-greeter@$greeter.service"
 ```
 
-Connect to the host address on port 21119 as `login`. The greeter host handles
+Connect to the host address on port 22120 as `login`. The greeter host handles
 screen, keyboard and pointer only. It stops accepting connections when the
 greeter stops owning seat0, so the signed-in desktop uses its own host and
 credentials. Restart the greeter unit after changing its credentials.

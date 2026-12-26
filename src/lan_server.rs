@@ -13,7 +13,6 @@ use std::sync::Arc;
 use cidr_utils::cidr::{IpCidr, Ipv4Cidr};
 use hbb_common::{
     config::{option2bool, Config},
-    lan::DEFAULT_PORT,
     log,
     tcp::listen_any,
     tokio::{self, sync::watch},
@@ -35,6 +34,8 @@ pub struct LanServerRuntimeStatus {
     pub state: String,
     pub last_error: String,
     pub(crate) listeners: Option<LanListenerConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) host_info: Option<String>,
 }
 
 impl LanServerRuntimeStatus {
@@ -43,6 +44,7 @@ impl LanServerRuntimeStatus {
             state: state.to_owned(),
             last_error,
             listeners: None,
+            host_info: None,
         }
     }
 }
@@ -293,13 +295,13 @@ fn service_ready() -> bool {
 
 fn listen_port() -> u16 {
     if crate::is_wayland_greeter() {
-        return 21119;
+        return 22120;
     }
     Config::get_option("lan-listen-port")
         .parse::<u16>()
         .ok()
         .filter(|port| *port > 0)
-        .unwrap_or(DEFAULT_PORT)
+        .unwrap_or(crate::lan::DEFAULT_PORT)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -420,6 +422,7 @@ impl ListenerTasks {
             state: RUNTIME_STATE_LISTENING.to_owned(),
             last_error: self.pending_errors(),
             listeners: Some(self.bound.clone()),
+            host_info: None,
         };
     }
 }

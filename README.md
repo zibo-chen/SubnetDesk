@@ -73,7 +73,7 @@ That makes it a good fit for home labs, offices, classrooms, on-site support, an
 | Capability | The 2.0 experience |
 | --- | --- |
 | New interface | A unified logo, device artwork, and light/dark themes, with dedicated Home, Devices, and This device views. |
-| Discovery and direct connections | Find nearby devices over mDNS, or connect by IPv4, IPv6, or hostname. The default TCP port is `21118`. |
+| Discovery and direct connections | Find nearby devices over mDNS, or connect by IPv4, IPv6, or hostname. The default TCP port is `22118`. |
 | Recents and favorites | Continue a connection from Home and organize favorite devices into groups. |
 | Local access controls | Control discovery and incoming remote access separately; see password, system permission, and access readiness in one place. |
 | Remote tools | Remote control, file transfer, terminal, clipboard, and audio, subject to platform support and host permissions. |
@@ -101,10 +101,14 @@ Choose a 2.0 package from **[GitHub Releases](https://github.com/zibo-chen/Subne
 
 ### Install and upgrade
 
-- **Windows**: Extract the complete portable ZIP and launch the top-level `SubnetDesk.exe`; keep the directory together. Exit from the tray before upgrading, and preserve a backup of `userdata/`, which contains configuration, device identity, and logs. Win10+ builds use the `-win10-portable.zip` suffix, MSI, or self-extracting EXE. See the [Win7 package notes](docs/win7/README.md) for scope and validation limits.
-- **macOS**: Open the DMG for your architecture and drag SubnetDesk into Applications. To receive remote connections, follow the screen recording and accessibility permission prompts in This device.
-- **Linux**: Choose the package for your distribution. 2.0 ships regular desktop packages; the separate DRM unattended/login-screen package is on hold. See [host readiness notes](docs/linux-host-readiness.md) for Wayland and login-screen limits.
+Desktop hosts use a system service. Closing the window leaves incoming access running. Turn off remote access on This device to stop accepting connections.
+
+- **Windows** hosts require the setup EXE or MSI. The installer registers SubnetDesk as a service that runs a LocalSystem worker in the active session. The UI and service use separate accounts, each with its own `%LOCALAPPDATA%\SubnetDesk` directory. Portable builds support outgoing connections only. Extract the complete ZIP, run the top-level `SubnetDesk.exe` and back up `userdata/` before upgrading. See the [Win7 package notes](docs/win7/README.md).
+- **macOS** users should drag SubnetDesk into Applications, install the background service from This device and grant screen recording and accessibility permissions.
+- **Linux** hosts require a distribution package containing `subnetdesk.service`. See [host readiness notes](docs/linux-host-readiness.md) for Wayland permissions and login-screen limits.
 - **Android**: Install the APK; choose `universal` if unsure of your architecture. Receiving remote connections also requires the screen-sharing and input permissions requested by the app.
+
+The Windows service does not import host credentials or identity from an old `userdata/` directory. Set the access password again and verify the new host fingerprint. New connections default to TCP `22118` and UDP discovery uses `22119`. Explicit ports are preserved. Change an old listener port if RustDesk already uses it. Enter `hostname:21118` to reach an older host on its original port.
 
 On Windows/macOS, check update status under **Settings → About**. If automatic updates are unavailable, upgrade from Releases manually; portable builds also use manual upgrades. See [automatic updates](docs/automatic-updates.md).
 
@@ -119,7 +123,7 @@ Install and open SubnetDesk on both devices. The steps below use the desktop int
 1. Open **This device → Set password** and save an access username and password in **LAN · Settings**. The action reads **Change password** when already configured.
 2. Complete the screen recording, input control, administrator access, or other prerequisites shown in This device.
 3. Return to Home and enable **Remote access**. Also enable **Discoverable** if you want other LAN devices to find this host automatically.
-4. Copy the connection address from This device. The default port is `21118`; LAN settings also let you change listen addresses, the port, and allowed source CIDRs.
+4. Copy the connection address from This device. The default port is `22118`; LAN settings also let you change listen addresses, the port, and allowed source CIDRs.
 
 <p align="center">
   <img src="assets/screenshots/local-device.png" alt="SubnetDesk 2.0 This device: connection address, system permissions, and access password readiness" width="960">
@@ -146,9 +150,9 @@ Example addresses:
 
 ```text
 192.168.1.20
-192.168.1.20:21118
-workstation.local:21118
-[fd00::20]:21118
+192.168.1.20:22118
+workstation.local:22118
+[fd00::20]:22118
 ```
 
 Across subnets or a VPN, enter the host's reachable address directly. mDNS usually does not cross routers or VPNs, so a device can be reachable without appearing in discovery.
@@ -168,7 +172,7 @@ Enable **Web remote access** in the desktop host's **LAN · Settings** and confi
 | Symptom | Check first |
 | --- | --- |
 | Device not listed | Enable Discoverable on the host and allow mDNS on the network, or enter the IP/hostname directly. |
-| Timeout or connection refused | Check routing, the host's Remote access toggle, and firewall access to TCP `21118` or your custom port. |
+| Timeout or connection refused | Check routing, the host's Remote access toggle, and firewall access to TCP `22118` or your custom port. |
 | Address reachable but access denied | Check the host's source CIDR allowlist and access username/password. A blank Network field uses built-in LAN/VPN ranges. |
 | Video or input does not work | Check permissions in This device; on Linux also check Wayland, SELinux, and the login session. |
 | Fingerprint changed | Independently verify the full fingerprint on the host before trusting it again. Reinstalling or clearing device identity can also change it. |

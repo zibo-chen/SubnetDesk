@@ -35,15 +35,7 @@ pub(crate) fn ready() -> bool {
         && crate::platform::macos::is_process_trusted(false);
 
     #[cfg(target_os = "windows")]
-    return crate::platform::is_root()
-        || crate::portable_service::client::running()
-        || match crate::platform::is_elevated(None) {
-            Ok(elevated) => elevated,
-            Err(err) => {
-                hbb_common::log::warn!("Cannot check administrator access: {err}");
-                false
-            }
-        };
+    return crate::platform::is_root() && crate::is_server();
 
     #[cfg(target_os = "linux")]
     {
@@ -68,18 +60,29 @@ pub(crate) fn ready() -> bool {
 
 /// Runs on the bridge worker pool, including blocking platform permission UI.
 pub(crate) fn request() -> ResultType<()> {
-    if ready() {
-        return Ok(());
+    #[cfg(target_os = "windows")]
+    if !crate::platform::windows::is_self_service_running() {
+        hbb_common::bail!("Install SubnetDesk and start its system service to allow remote access.");
     }
     #[cfg(target_os = "macos")]
     {
+        if !crate::platform::macos::is_installed() {
+            hbb_common::bail!("Move SubnetDesk to Applications before enabling remote access.");
+        }
+        if !crate::platform::macos::is_installed_daemon(false) {
+            crate::platform::macos::install_service();
+        }
         crate::platform::macos::is_can_screen_recording(true);
         crate::platform::macos::is_process_trusted(true);
     }
-    #[cfg(target_os = "windows")]
-    crate::portable_service::client::start_portable_service(
-        crate::portable_service::client::StartPara::Direct,
-    )?;
+    #[cfg(target_os = "linux")]
+    if !crate::is_server() {
+        return match crate::ipc::get_config("wayland-request-control")? {
+            Some(error) if error.is_empty() => Ok(()),
+            Some(error) => Err(hbb_common::anyhow::anyhow!(error)),
+            None => Err(hbb_common::anyhow::anyhow!("No permission response from service")),
+        };
+    }
     #[cfg(target_os = "linux")]
     if crate::platform::linux::current_is_wayland() {
         // The existing portal path requests screen selection and input consent.

@@ -4,13 +4,10 @@ on run {daemon_file, agent_file, user}
 
   set sh2 to "echo " & quoted form of agent_file & " > /Library/LaunchAgents/com.carriez.RustDesk_server.plist && chown root:wheel /Library/LaunchAgents/com.carriez.RustDesk_server.plist;"
 
-  set sh3 to "cp -rf /Users/" & user & "/Library/Preferences/com.carriez.RustDesk/RustDesk.toml /var/root/Library/Preferences/com.carriez.RustDesk/;"
-
-  set sh4 to "cp -rf /Users/" & user & "/Library/Preferences/com.carriez.RustDesk/RustDesk2.toml /var/root/Library/Preferences/com.carriez.RustDesk/;"
-
+  set protect_app to "chown -R root:wheel /Applications/RustDesk.app && chmod -R go-w /Applications/RustDesk.app || exit 1;"
   set sh5 to "launchctl load -w /Library/LaunchDaemons/com.carriez.RustDesk_service.plist;"
 
-  set sh to sh1 & sh2 & sh3 & sh4 & sh5
+  set sh to "set -e;" & protect_app & sh1 & sh2 & sh5
 
   do shell script sh with prompt "RustDesk wants to install daemon and agent" with administrator privileges
 end run

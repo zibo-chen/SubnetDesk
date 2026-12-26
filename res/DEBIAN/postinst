@@ -2,6 +2,12 @@
 set -e
 if [ "$1" = configure ]; then
     ln -f -s /usr/share/subnetdesk/subnetdesk /usr/bin/subnetdesk
+    if [ -d /run/systemd/system ]; then
+        install -Dm644 /usr/share/subnetdesk/files/systemd/subnetdesk.service /usr/lib/systemd/system/subnetdesk.service
+        systemctl daemon-reload
+        systemctl enable subnetdesk
+        systemctl start subnetdesk
+    fi
     if [ -d /run/systemd/system ] && [ -f /lib/systemd/system/subnetdesk-wayland-drm.service ]; then
         systemctl daemon-reload || true
         systemctl try-restart subnetdesk-wayland-drm.service || true

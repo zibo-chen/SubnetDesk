@@ -79,6 +79,14 @@ use windows::Win32::{
     },
 };
 
+use windows_service::{
+    define_windows_service,
+    service::{
+        ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus,
+        ServiceType,
+    },
+    service_control_handler::{self, ServiceControlHandlerResult},
+};
 use winreg::{enums::*, RegKey};
 
 mod acl;
@@ -89,7 +97,7 @@ pub use acl::{
     validate_path_for_portable_service_shmem_dir,
 };
 
-pub const FLUTTER_RUNNER_WIN32_WINDOW_CLASS: &'static str = "FLUTTER_RUNNER_WIN32_WINDOW"; // main window, install window
+pub const FLUTTER_RUNNER_WIN32_WINDOW_CLASS: &'static str = "SUBNETDESK_FLUTTER_RUNNER_WIN32_WINDOW"; // main window, install window
 pub const EXPLORER_EXE: &'static str = "explorer.exe";
 pub const SET_FOREGROUND_WINDOW: &'static str = "SET_FOREGROUND_WINDOW";
 
@@ -503,9 +511,23 @@ fn fix_cursor_mask(
     return true;
 }
 
-pub fn start_os_service() {
-    log::error!("System services are no longer supported; run the interactive application");
+define_windows_service!(ffi_service_main, service_main);
+
+fn service_main(arguments: Vec<OsString>) {
+    if let Err(e) = run_service(arguments) {
+        log::error!("run_service failed: {}", e);
+    }
 }
+
+pub fn start_os_service() {
+    if let Err(e) =
+        windows_service::service_dispatcher::start(crate::get_app_name(), ffi_service_main)
+    {
+        log::error!("start_service failed: {}", e);
+    }
+}
+
+const SERVICE_TYPE: ServiceType = ServiceType::OWN_PROCESS;
 
 extern "C" {
     fn get_current_session(rdp: BOOL) -> DWORD;
@@ -614,6 +636,211 @@ extern "system" {
     fn BlockInput(v: BOOL) -> BOOL;
 }
 
+#[tokio::main(flavor = "current_thread")]
+async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
+    let (stop, mut stopped) = tokio::sync::mpsc::unbounded_channel();
+    let event_handler = move |control_event| -> ServiceControlHandlerResult {
+        log::info!("Got service control event: {:?}", control_event);
+        match control_event {
+            ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
+            ServiceControl::Stop | ServiceControl::Preshutdown | ServiceControl::Shutdown => {
+                if stop.send(()).is_err() {
+                    log::debug!("Service is already stopping");
+                }
+                ServiceControlHandlerResult::NoError
+            }
+            _ => ServiceControlHandlerResult::NotImplemented,
+        }
+    };
+
+    // Register system service event handler
+    let status_handle = service_control_handler::register(crate::get_app_name(), event_handler)?;
+
+    let next_status = ServiceStatus {
+        // Should match the one from system service registry
+        service_type: SERVICE_TYPE,
+        // The new state
+        current_state: ServiceState::Running,
+        // Accept stop events when running
+        controls_accepted: ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
+        // Used to report an error when starting or stopping only, otherwise must be zero
+        exit_code: ServiceExitCode::Win32(0),
+        // Only used for pending states, otherwise must be zero
+        checkpoint: 0,
+        // Only used for pending states, otherwise must be zero
+        wait_hint: Duration::default(),
+        process_id: None,
+    };
+
+    // Tell the system that the service is running now
+    status_handle.set_service_status(next_status)?;
+
+    let mut session_id = unsafe { get_current_session(share_rdp()) };
+    log::info!("session id {}", session_id);
+    let mut incoming = ipc::new_listener(crate::POSTFIX_SERVICE).await?;
+    let mut h_process = launch_server(session_id, true).await.unwrap_or_else(|err| {
+        log::warn!("Cannot launch initial session host: {err}");
+        NULL
+    });
+    let mut stored_usid = None;
+    loop {
+        let sids: Vec<_> = get_available_sessions(false)
+            .iter()
+            .map(|e| e.sid)
+            .collect();
+        if !sids.contains(&session_id) || !is_share_rdp() {
+            let current_active_session = unsafe { get_current_session(share_rdp()) };
+            if session_id != current_active_session {
+                session_id = current_active_session;
+                // https://github.com/rustdesk/rustdesk/discussions/10039
+                let count = ipc::get_port_forward_session_count(1000).await.unwrap_or(0);
+                if count == 0 {
+                    h_process = replace_session_host(h_process, session_id).await;
+                }
+            }
+        }
+        let res = tokio::select! {
+            _ = stopped.recv() => break,
+            incoming = timeout(super::SERVICE_INTERVAL, incoming.next()) => incoming,
+        };
+        match res {
+            Ok(res) => match res {
+                Some(Ok(stream)) => {
+                    let mut stream = ipc::Connection::new(stream);
+                    // Keep IPC authorization consistent with the session we are currently serving.
+                    // Recompute expected session right before authorization to avoid using a stale
+                    // session_id after awaiting incoming.next().
+                    let expected_active_session_id =
+                        resolve_expected_active_session_id_for_service(session_id);
+                    if !authorize_service_scoped_ipc_connection(&stream, expected_active_session_id)
+                    {
+                        continue;
+                    }
+                    if let Ok(Some(data)) = stream.next_timeout(1000).await {
+                        match data {
+                            ipc::Data::Close => {
+                                log::info!("close received");
+                                break;
+                            }
+                            ipc::Data::SAS => {
+                                send_sas();
+                            }
+                            ipc::Data::UserSid(usid) => {
+                                if let Some(usid) = usid {
+                                    if session_id != usid {
+                                        log::info!(
+                                            "session changed from {} to {}",
+                                            session_id,
+                                            usid
+                                        );
+                                        session_id = usid;
+                                        stored_usid = Some(session_id);
+                                        h_process = replace_session_host(h_process, session_id).await;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Err(_) => {
+                // timeout
+                unsafe {
+                    let tmp = get_current_session(share_rdp());
+                    if tmp == 0xFFFFFFFF {
+                        continue;
+                    }
+                    let mut close_sent = false;
+                    if tmp != session_id && stored_usid != Some(session_id) {
+                        log::info!("session changed from {} to {}", session_id, tmp);
+                        session_id = tmp;
+                        let count = ipc::get_port_forward_session_count(1000).await.unwrap_or(0);
+                        if count == 0 {
+                            if let Err(err) = send_close_async("").await {
+                                log::debug!("No previous host to close: {err}");
+                            }
+                            close_sent = true;
+                        }
+                    }
+                    let mut exit_code: DWORD = 0;
+                    if h_process.is_null()
+                        || (GetExitCodeProcess(h_process, &mut exit_code) == TRUE
+                            && exit_code != STILL_ACTIVE
+                            && CloseHandle(h_process) == TRUE)
+                    {
+                        match launch_server(session_id, !close_sent).await {
+                            Ok(ptr) => {
+                                h_process = ptr;
+                            }
+                            Err(err) => {
+                                h_process = NULL;
+                                log::error!("Failed to launch server: {}", err);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    close_session_host(h_process).await;
+
+    status_handle.set_service_status(ServiceStatus {
+        service_type: SERVICE_TYPE,
+        current_state: ServiceState::Stopped,
+        controls_accepted: ServiceControlAccept::empty(),
+        exit_code: ServiceExitCode::Win32(0),
+        checkpoint: 0,
+        wait_hint: Duration::default(),
+        process_id: None,
+    })?;
+
+    Ok(())
+}
+
+async fn close_session_host(process: HANDLE) {
+    if process.is_null() {
+        return;
+    }
+    if let Err(err) = send_close_async("").await {
+        log::debug!("Could not close session host: {err}");
+    }
+    // Wait for the old listener and executable to be released before an upgrade or session switch.
+    for _ in 0..40 {
+        let mut code = 0;
+        if unsafe { GetExitCodeProcess(process, &mut code) } != TRUE || code != STILL_ACTIVE {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    unsafe { CloseHandle(process) };
+}
+
+async fn replace_session_host(process: HANDLE, session_id: DWORD) -> HANDLE {
+    close_session_host(process).await;
+    launch_server(session_id, false).await.unwrap_or_else(|err| {
+        log::warn!("Cannot launch host in session {session_id}: {err}");
+        NULL
+    })
+}
+
+async fn launch_server(session_id: DWORD, close_first: bool) -> ResultType<HANDLE> {
+    if close_first {
+        // in case started some elsewhere
+        if let Err(err) = send_close_async("").await {
+            log::debug!("No previous host to close: {err}");
+        }
+    }
+    let mut cmd = format!("\"{}\" --server", std::env::current_exe()?.display());
+    // Pass the resolved service profile through session changes and explicit --data-dir overrides.
+    if let Some(paths) = hbb_common::app_paths::get() {
+        cmd.push_str(&format!(" \"--data-dir={}\"", paths.root.display()));
+    }
+    launch_privileged_process(session_id, &cmd)
+}
+
 pub fn launch_privileged_process(session_id: DWORD, cmd: &str) -> ResultType<HANDLE> {
     use std::os::windows::ffi::OsStrExt;
     let wstr: Vec<u16> = std::ffi::OsStr::new(&cmd)
@@ -636,7 +863,7 @@ pub fn launch_privileged_process(session_id: DWORD, cmd: &str) -> ResultType<HAN
 }
 
 pub fn run_as_user(arg: Vec<&str>) -> ResultType<Option<std::process::Child>> {
-    run_exe_in_cur_session(std::env::current_exe()?.to_str().unwrap_or(""), arg, false)
+    run_exe_in_cur_session(std::env::current_exe()?.display(), arg, false)
 }
 
 pub fn run_exe_direct(
@@ -712,11 +939,6 @@ pub fn run_exe_in_session(
         );
     }
     Ok(None)
-}
-
-#[tokio::main(flavor = "current_thread")]
-async fn send_close(postfix: &str) -> ResultType<()> {
-    send_close_async(postfix).await
 }
 
 async fn send_close_async(postfix: &str) -> ResultType<()> {
@@ -1100,8 +1322,6 @@ pub fn lock_screen() {
     }
 }
 
-const IS1: &str = "{54E86BC2-6C85-41F3-A9EB-1A94AC9B1F93}_is1";
-
 fn get_subkey(name: &str, wow: bool) -> String {
     let tmp = format!(
         "HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{}",
@@ -1115,20 +1335,20 @@ fn get_subkey(name: &str, wow: bool) -> String {
 }
 
 fn get_valid_subkey() -> String {
-    let subkey = get_subkey(IS1, false);
-    if !get_reg_of(&subkey, "InstallLocation").is_empty() {
-        return subkey;
-    }
-    let subkey = get_subkey(IS1, true);
-    if !get_reg_of(&subkey, "InstallLocation").is_empty() {
-        return subkey;
-    }
     let app_name = crate::get_app_name();
     let subkey = get_subkey(&app_name, true);
     if !get_reg_of(&subkey, "InstallLocation").is_empty() {
         return subkey;
     }
-    return get_subkey(&app_name, false);
+    let subkey = get_subkey(&app_name, false);
+    if !get_reg_of(&subkey, "InstallLocation").is_empty() {
+        return subkey;
+    }
+    let win7 = get_subkey("SubnetDeskWin7", false);
+    if !get_reg_of(&win7, "InstallLocation").is_empty() {
+        return win7;
+    }
+    subkey
 }
 
 // Return install options other than InstallLocation.
@@ -1241,7 +1461,11 @@ fn get_install_info_with_subkey(subkey: String) -> (String, String, String, Stri
         "%ProgramData%\\Microsoft\\Windows\\Start Menu\\Programs\\{}",
         crate::get_app_name()
     );
-    let exe = format!("{}\\{}.exe", path, crate::get_app_name());
+    let exe = if subkey.ends_with("\\SubnetDeskWin7") {
+        format!("{path}\\app\\SubnetDesk.exe")
+    } else {
+        format!("{}\\{}.exe", path, crate::get_app_name())
+    };
     (subkey, path, start_menu, exe)
 }
 
@@ -1463,7 +1687,7 @@ if exist \"{tmp_path}\\Uninstall {app_name}.lnk\" del /f /q \"{tmp_path}\\Uninst
 if exist \"{tmp_path}\\{app_name} Tray.lnk\" del /f /q \"{tmp_path}\\{app_name} Tray.lnk\"
         "
     );
-    let src_exe = std::env::current_exe()?.to_str().unwrap_or("").to_string();
+    let src_exe = std::env::current_exe()?.display().to_string();
 
     let tray_shortcuts = if config::is_outgoing_only() {
         "".to_owned()
@@ -1738,8 +1962,8 @@ fn get_public_base_dir() -> PathBuf {
 #[inline]
 pub fn get_custom_client_staging_dir() -> PathBuf {
     get_public_base_dir()
-        .join("RustDesk")
-        .join("RustDeskCustomClientStaging")
+        .join("SubnetDesk")
+        .join("CustomClientStaging")
 }
 
 /// Removes the custom client staging directory.
@@ -2002,7 +2226,7 @@ pub fn create_shortcut(id: &str) -> ResultType<()> {
         bail!("Invalid peer id for shortcut");
     }
 
-    let exe = std::env::current_exe()?.to_str().unwrap_or("").to_owned();
+    let exe = std::env::current_exe()?.display().to_owned();
     // https://github.com/rustdesk/rustdesk/issues/13735
     // Replace ':' with '_' for filename since ':' is not allowed in Windows filenames
     // https://github.com/rustdesk/hbb_common/blob/8b0e25867375ba9e6bff548acf44fe6d6ffa7c0e/src/config.rs#L1384
@@ -3900,6 +4124,11 @@ pub fn is_msi_installed() -> std::io::Result<bool> {
     Ok(1 == uninstall_key.get_value::<u32, _>("WindowsInstaller")?)
 }
 
+pub fn installed_runtime() -> bool {
+    static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *INSTALLED.get_or_init(is_cur_exe_the_installed)
+}
+
 pub fn is_cur_exe_the_installed() -> bool {
     let (_, _, _, exe) = get_install_info();
     // Check if is installed, because `exe` is the default path if is not installed.
@@ -3910,8 +4139,10 @@ pub fn is_cur_exe_the_installed() -> bool {
     if let Ok(linked) = path.read_link() {
         path = linked;
     }
-    let path = path.to_string_lossy().to_lowercase();
-    path == exe.to_lowercase()
+    match (path.canonicalize(), std::fs::canonicalize(&exe)) {
+        (Ok(current), Ok(installed)) => current == installed,
+        _ => false,
+    }
 }
 
 #[cfg(not(target_pointer_width = "64"))]

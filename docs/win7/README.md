@@ -34,7 +34,7 @@ Win7 的依赖版本和锁文件分别位于 `res/win7/flutter-dependencies.json
 
 vcpkg 依赖树独立于普通 Windows 包，固定 baseline，使用静态 CRT、
 `WINVER/_WIN32_WINNT=0x0601` 和软件编解码。不启用 `hwcodec`、`vram`，
-不携带现代 Windows 的显示器驱动、注入工具或系统服务。
+不携带现代 Windows 的显示器驱动或注入工具。安装版注册 SubnetDesk 系统服务。
 Flutter runner 和目录包启动器均声明 Win7 支持及旧系统 DPI 回退，并保留管理员权限。
 
 ## GitHub runner 构建
@@ -65,15 +65,15 @@ Windows ARM64 仍使用现代 Windows 构建，不属于 Win7 支持范围。
 `subnetdesk-<版本>-win7-x64-flutter-setup.exe`。
 安装版使用同一份已检查的 Flutter 运行文件，默认安装到 `Program Files\SubnetDesk`，
 需要管理员权限，提供简体中文/英文界面、桌面/开始菜单快捷方式和系统卸载入口。
-安装、重装和卸载均不覆盖或删除安装目录中的 `userdata/`；重装前需从托盘退出程序。
-安装版不自动迁移绿色版配置；如需沿用原设备身份，先退出程序，再自行备份并复制原
-`userdata/` 到安装目录。`*-setup.json` 记录安装器哈希、来源和逐文件哈希。
+安装版由系统服务启动被控端，界面和服务分别在各自账户的 `%LOCALAPPDATA%\SubnetDesk` 下保存配置。
+重装前请从托盘退出程序。旧版 `userdata/` 会保留，系统服务不会自动导入其中的身份和密码。
+切换后请重新设置访问密码并核对被控端指纹。`*-setup.json` 记录安装器哈希、来源和逐文件哈希。
 
-解压整个目录后运行顶层 `SubnetDesk.exe`；`app/` 存放运行文件，`userdata/` 存放独立配置、
+绿色包仅支持发起连接。解压整个目录后运行顶层 `SubnetDesk.exe`；`app/` 存放运行文件，`userdata/` 存放独立配置、
 身份和日志。测试 ZIP 不覆盖现有配置。配套 `*-provenance.json` 提供源码、引擎和包的哈希，
 `*-imports.json` 提供逐个 PE 文件的检查结果，`*-aot.json` 记录 Dart 快照检查。
 
-新保存的 LAN 设备密码和登录身份密码由当前 Windows 用户的 DPAPI 加密，文件位于
+绿色包中新保存的 LAN 设备密码和登录身份密码由当前 Windows 用户的 DPAPI 加密，文件位于
 `userdata/config/lan-credentials/`。将目录复制到其他电脑或 Windows 用户后，可能需要重新输入密码。
 旧版保存在 Windows 凭据管理器中的密码仍可读取，重新保存时使用当前目录的加密配置。
 

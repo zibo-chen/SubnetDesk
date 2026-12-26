@@ -432,11 +432,10 @@ pub async fn start_server(_is_server: bool) {
 ///
 /// * `is_server` - Whether the current client is definitely the server.
 /// If true, the server will be started.
-/// Otherwise, client will check if there's already a server and start one if not.
-/// * `no_server` - If `is_server` is false, whether to start a server if not found.
+/// Clients may synchronize with an existing service but never create a listener.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[tokio::main]
-pub async fn start_server(is_server: bool, no_server: bool) {
+pub async fn start_server(is_server: bool, _no_server: bool) {
     use std::sync::Once;
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
@@ -521,16 +520,7 @@ pub async fn start_server(is_server: bool, no_server: bool) {
                 #[cfg(any(target_os = "windows", target_os = "linux"))]
                 crate::ipc::client_get_hwcodec_config_thread(0);
             }
-            Err(err) => {
-                log::info!("server not started: {err:?}, no_server: {no_server}");
-                if no_server {
-                    hbb_common::sleep(1.0).await;
-                    std::thread::spawn(|| start_server(false, true));
-                } else {
-                    log::info!("try start server");
-                    std::thread::spawn(|| start_server(true, false));
-                }
-            }
+            Err(err) => log::warn!("Background service unavailable: {err}"),
         }
     }
 }

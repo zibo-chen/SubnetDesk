@@ -26,7 +26,7 @@ iOS 版本目前作为控制端连接其他设备，不支持将 iPhone / iPad �
 
 手机和目标电脑需要处于可以互通的网络，目标电脑需运行 SubnetDesk 并允许连接。出现本地网络授权提示时选择允许；如果之前拒绝，可在“设置 → 隐私与安全性 → 本地网络”中重新开启 SubnetDesk 权限。访客 Wi-Fi 的客户端隔离、防火墙或 VPN 路由也可能阻止连接。
 
-目前 iOS 设备发现使用 UDP 广播，没有接入桌面端的 mDNS 浏览。Apple 要求 iOS 真机的 UDP 广播 / 组播使用包含 `com.apple.developer.networking.multicast` 的有效签名及 provisioning profile。普通免费账号自签不保证具备该权限，因此实验版不保证自动发现可用；列表为空时，请手动输入目标电脑的 IP 地址和端口，默认连接端口为 `21118`。允许“本地网络”访问并不等于获得广播 / 组播权限。参见 [Apple 本地网络隐私说明](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy) 和 [网络 API 说明](https://developer.apple.com/documentation/technotes/tn3151-choosing-the-right-networking-api)。
+目前 iOS 设备发现使用 UDP 广播，没有接入桌面端的 mDNS 浏览。Apple 要求 iOS 真机的 UDP 广播 / 组播使用包含 `com.apple.developer.networking.multicast` 的有效签名及 provisioning profile。普通免费账号自签不保证具备该权限，因此实验版不保证自动发现可用；列表为空时，请手动输入目标电脑的 IP 地址和端口，默认连接端口为 `22118`。允许“本地网络”访问并不等于获得广播 / 组播权限。参见 [Apple 本地网络隐私说明](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy) 和 [网络 API 说明](https://developer.apple.com/documentation/technotes/tn3151-choosing-the-right-networking-api)。
 
 当前工程只声明连接所需的本地网络用途，没有申请推送通知、Wi-Fi 信息或受限的 multicast entitlement，也没有声明未使用的 Bonjour 服务。需要验证广播发现的开发者，应先取得对应能力并配置匹配的签名 profile，再自行构建和签名；仅在 entitlement 文件中添加一个键不能获得该权限。
 

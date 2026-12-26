@@ -355,7 +355,10 @@ pub enum Data {
     UserSid(Option<u32>),
     OnlineStatus(Option<(i64, bool)>),
     LanServerStatus(Option<(String, String)>),
+    ApplyLanSettings(Box<crate::lan_ui::LanSettings>),
+    LanSettingsResult(String),
     Config((String, Option<String>)),
+    SetOption(String, String),
     Options(Option<HashMap<String, String>>),
     RawMessage(Vec<u8>),
     FS(FS),
@@ -566,6 +569,10 @@ pub async fn start(postfix: &str) -> ResultType<()> {
                                     break;
                                 }
                                 Ok(Some(data)) => {
+                                    if !postfix.is_empty() && matches!(&data, Data::ApplyLanSettings(_)) {
+                                        log::warn!("Rejected host settings on non-main IPC channel {postfix}");
+                                        break;
+                                    }
                                     // On Linux/macOS, the protected `_service` channel is used only for
                                     // syncing config between root service and the active user process.
                                     //
@@ -620,8 +627,18 @@ pub async fn start(postfix: &str) -> ResultType<()> {
     }
 }
 
+fn ipc_path(postfix: &str) -> String {
+    // An installed Windows host runs as SYSTEM, so its AppData hash differs
+    // from the GUI's. Keep portable/test namespaces scoped to their profile.
+    #[cfg(windows)]
+    if crate::platform::windows::installed_runtime() {
+        return format!(r"\\.\pipe\SubnetDesk\query{postfix}");
+    }
+    Config::ipc_path(postfix)
+}
+
 pub async fn new_listener(postfix: &str) -> ResultType<Incoming> {
-    let path = Config::ipc_path(postfix);
+    let path = ipc_path(postfix);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let should_scrub_parent_entries = ensure_secure_ipc_parent_dir(&path, postfix)?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -789,6 +806,13 @@ async fn handle(data: Data, stream: &mut Connection) {
             };
             allow_err!(stream.send(&Data::OnlineStatus(Some((status, true)))).await);
         }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        Data::ApplyLanSettings(settings) if crate::is_server() => {
+            let result = tokio::task::spawn_blocking(move || settings.apply())
+                .await
+                .unwrap_or_else(|err| format!("Cannot apply LAN settings: {err}"));
+            allow_err!(stream.send(&Data::LanSettingsResult(result)).await);
+        }
         Data::LanServerStatus(_) => {
             let status = crate::lan_server::LanServer::runtime_status();
             allow_err!(
@@ -814,15 +838,26 @@ async fn handle(data: Data, stream: &mut Connection) {
             None => {
                 let value;
                 if name == LAN_SERVER_RUNTIME_KEY {
-                    value = match serde_json::to_string(
-                        &crate::lan_server::LanServer::runtime_status(),
-                    ) {
+                    let mut status = crate::lan_server::LanServer::runtime_status();
+                    status.host_info = Some(crate::lan_ui::lan_server_info_with_runtime(status.clone()));
+                    value = match serde_json::to_string(&status) {
                         Ok(snapshot) => Some(snapshot),
                         Err(err) => {
                             log::warn!("Could not serialize LAN server status: {err}");
                             None
                         }
                     };
+                } else if name == "wayland-request-control" {
+                    #[cfg(target_os = "linux")]
+                    {
+                        value = Some(match tokio::task::spawn_blocking(crate::host_permissions::request).await {
+                            Ok(Ok(())) => String::new(),
+                            Ok(Err(err)) => err.to_string(),
+                            Err(err) => err.to_string(),
+                        });
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    { value = None; }
                 } else if name == "fingerprint" {
                     value = Some(hbb_common::lan::device_fingerprint(
                         &Config::get_key_pair().1,
@@ -866,6 +901,18 @@ async fn handle(data: Data, stream: &mut Connection) {
                 }
             }
         },
+        Data::SetOption(key, value) if crate::is_server() => {
+            // A toggle from the GUI must not replace recently saved host settings
+            // with its previous polling snapshot.
+            {
+                let _restart = CheckIfRestart::new();
+                if key == "privacy-mode-impl-key" {
+                    crate::privacy_mode::switch(&value);
+                }
+                Config::set_option(key, value);
+            }
+            allow_err!(stream.send(&Data::Options(Some(Config::get_options()))).await);
+        }
         Data::Options(value) => match value {
             None => {
                 let v = Config::get_options();
@@ -1209,12 +1256,12 @@ pub async fn connect(ms_timeout: u64, postfix: &str) -> ResultType<ConnectionTmp
             let path = Config::ipc_path_for_uid(uid, postfix);
             return connect_with_path(ms_timeout, &path).await;
         }
-        let path = Config::ipc_path(postfix);
+        let path = ipc_path(postfix);
         return connect_with_path(ms_timeout, &path).await;
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let path = Config::ipc_path(postfix);
+        let path = ipc_path(postfix);
         connect_with_path(ms_timeout, &path).await
     }
 }
@@ -1379,11 +1426,13 @@ where
 
 #[tokio::main(flavor = "current_thread")]
 pub async fn get_config(name: &str) -> ResultType<Option<String>> {
-    get_config_async(name, 1_000).await
+    // Portal consent can take much longer than a normal config lookup.
+    let timeout = if name == "wayland-request-control" { 120_000 } else { 1_000 };
+    get_config_async(name, timeout).await
 }
 
 async fn get_config_async(name: &str, ms_timeout: u64) -> ResultType<Option<String>> {
-    let mut c = connect(ms_timeout, "").await?;
+    let mut c = connect(1_000, "").await?;
     c.send(&Data::Config((name.to_owned(), None))).await?;
     if let Some(Data::Config((name2, value))) = c.next_timeout(ms_timeout).await? {
         if name == name2 {
@@ -1487,6 +1536,17 @@ pub async fn get_option_async(key: &str) -> String {
     }
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[tokio::main(flavor = "current_thread")]
+pub(crate) async fn set_host_option(key: &str, value: &str) -> ResultType<HashMap<String, String>> {
+    let mut connection = connect(1_000, "").await?;
+    connection.send(&Data::SetOption(key.to_owned(), value.to_owned())).await?;
+    match connection.next_timeout(2_000).await? {
+        Some(Data::Options(Some(options))) => Ok(options),
+        _ => bail!("Host did not acknowledge option update"),
+    }
+}
+
 pub fn set_option(key: &str, value: &str) {
     let mut options = get_options();
     if value.is_empty() {
@@ -1508,23 +1568,36 @@ pub async fn set_options(value: HashMap<String, String>) -> ResultType<()> {
     Ok(())
 }
 
-fn is_sync_config_ack(data: Option<Data>) -> bool {
-    matches!(data, Some(Data::SyncConfig(None)))
-}
-
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[tokio::main(flavor = "current_thread")]
-pub async fn sync_current_config_to_server(ms_timeout: u64) -> ResultType<()> {
-    let mut connection = connect(ms_timeout, "").await?;
-    connection
-        .send(&Data::SyncConfig(Some(
-            (Config::get(), Config2::get()).into(),
-        )))
-        .await?;
-    let response = connection.next_timeout(ms_timeout).await?;
-    if !is_sync_config_ack(response) {
-        bail!("Background server did not acknowledge the configuration update");
+pub async fn apply_host_settings(settings: crate::lan_ui::LanSettings) -> ResultType<String> {
+    let mut connection = connect(2_000, "").await?;
+    // Authenticate the host before sending access credentials over local IPC.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    ipc_auth::ensure_peer_executable_matches_current_by_pid_opt(connection.peer_pid(), "")?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::{Foundation::HANDLE, System::Pipes::GetNamedPipeServerProcessId};
+        let handle = connection.inner.get_ref().as_raw_handle();
+        let mut pid = 0;
+        // SAFETY: connection owns the live pipe and pid is a valid out parameter.
+        unsafe { GetNamedPipeServerProcessId(HANDLE(handle), &mut pid) }?;
+        if !crate::platform::windows::is_process_running_as_system(pid)? {
+            bail!("Expected a LocalSystem host");
+        }
+        ipc_auth::ensure_peer_executable_matches_current_by_pid_opt(Some(pid), "")?;
     }
-    Ok(())
+    let mut request = Data::ApplyLanSettings(Box::new(settings));
+    let sent = connection.send(&request).await;
+    if let Data::ApplyLanSettings(settings) = &mut request {
+        settings.clear_password();
+    }
+    sent?;
+    match connection.next_timeout(10_000).await? {
+        Some(Data::LanSettingsResult(error)) => Ok(error),
+        _ => bail!("Background server did not acknowledge the configuration update"),
+    }
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -1776,13 +1849,6 @@ mod test {
     fn verify_ffi_enum_data_size() {
         println!("{}", std::mem::size_of::<Data>());
         assert!(std::mem::size_of::<Data>() <= 120);
-    }
-
-    #[test]
-    fn sync_config_ack_requires_the_expected_response() {
-        assert!(is_sync_config_ack(Some(Data::SyncConfig(None))));
-        assert!(!is_sync_config_ack(Some(Data::Empty)));
-        assert!(!is_sync_config_ack(None));
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

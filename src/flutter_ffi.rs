@@ -17,7 +17,7 @@ use flutter_rust_bridge::{StreamSink, SyncReturn};
 use hbb_common::allow_err;
 use base::fs;
 use hbb_common::{
-    config::{self, Config, LocalConfig},
+    config::{self, LocalConfig},
     lazy_static, log,
     rendezvous_proto::ConnType,
     ResultType,
@@ -28,7 +28,6 @@ use std::{
         atomic::{AtomicI32, Ordering},
         Arc, Mutex,
     },
-    time::Duration,
 };
 use zeroize::Zeroize;
 
@@ -1392,26 +1391,6 @@ pub fn main_save_lan_proxy(endpoint: String, username: String, password: String)
         .map_or_else(|err| err.to_string(), |_| String::new())
 }
 
-pub fn main_save_easy_tier_proxy(
-    executable: String,
-    peer: String,
-    network: String,
-    ipv4: String,
-    secret: String,
-) -> String {
-    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-    {
-        let secret = zeroize::Zeroizing::new(secret);
-        crate::lan_proxy::ProxySettings::save_easytier(executable, peer, network, ipv4, &secret)
-            .map_or_else(|err| err.to_string(), |_| String::new())
-    }
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    {
-        let _ = (executable, peer, network, ipv4, secret);
-        "EasyTier core is available for desktop only".to_owned()
-    }
-}
-
 pub fn main_get_use_texture_render() -> SyncReturn<bool> {
     SyncReturn(use_texture_render())
 }
@@ -1914,7 +1893,7 @@ pub fn get_voice_call_input_device(_is_cm: bool) -> String {
 pub fn main_get_last_remote_id() -> String {
     let endpoint = LocalConfig::get_remote_id();
     if crate::lan_devices::valid_fingerprint(&endpoint) { return endpoint.to_ascii_lowercase(); }
-    hbb_common::lan::Endpoint::parse(&endpoint)
+    crate::lan::parse_endpoint(&endpoint)
         .map(|endpoint| endpoint.authority().to_owned())
         .unwrap_or_default()
 }
@@ -1928,7 +1907,7 @@ pub fn main_get_langs() -> String {
 }
 
 pub fn main_get_fingerprint() -> String {
-    crate::lan_protocol::fingerprint(&Config::get_key_pair().1)
+    crate::ui_interface::get_fingerprint()
 }
 
 pub fn main_update_lan_device_address(id: String, address: String, automatic: bool, revision: i64) -> String {
@@ -2488,9 +2467,7 @@ pub fn main_is_installed_lower_version() -> SyncReturn<bool> {
 }
 
 pub fn main_is_installed_daemon(prompt: bool) -> SyncReturn<bool> {
-    let _ = prompt;
-    // Kept for bridge ABI compatibility; the application no longer installs a daemon.
-    SyncReturn(true)
+    SyncReturn(is_installed_daemon(prompt))
 }
 
 pub fn main_is_process_trusted(prompt: bool) -> SyncReturn<bool> {

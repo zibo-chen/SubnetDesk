@@ -136,7 +136,9 @@ class _LanServerInfoPanelState extends State<LanServerInfoPanel> {
       windowsPortable: windowsPortable,
       installationDisabled: bind.isDisableInstallation(),
     );
-    final runtimeError = info['runtime_error']?.toString() ?? '';
+    final runtimeError = windowsPortable
+        ? subnetText(context, '请安装 SubnetDesk 安装版以接收远程连接。', 'Install SubnetDesk to receive remote connections.')
+        : info['runtime_error']?.toString() ?? '';
     final displayStatus = lanServerDisplayStatus(
       configured: configured,
       running: running,
@@ -163,7 +165,7 @@ class _LanServerInfoPanelState extends State<LanServerInfoPanel> {
             final priority = _addressPriority(a).compareTo(_addressPriority(b));
             return priority == 0 ? a.compareTo(b) : priority;
           });
-    final port = info['port']?.toString() ?? '21118';
+    final port = info['port']?.toString() ?? '22118';
     final preferredAddresses = addresses
         .where((address) => _addressPriority(address) < 3)
         .toList();
@@ -281,8 +283,8 @@ class _LanServerInfoPanelState extends State<LanServerInfoPanel> {
             LocalAccessRequirement(
               id: 'host-permissions',
               icon: isWindows ? Icons.admin_panel_settings_outlined : Icons.screen_share_outlined,
-              actionLabel: permissionsReady ? '' : t('授权', 'Allow'),
-              label: isWindows ? t('管理员权限', 'Administrator access')
+              actionLabel: permissionsReady ? '' : isWindows ? t('检查', 'Check') : t('授权', 'Allow'),
+              label: isWindows ? t('系统服务', 'System service')
                   : t('录屏与输入控制', 'Screen sharing and input control'),
               status: _authorizingHost ? t('等待授权', 'Waiting for permission')
                   : requirementStatus(permissionsReady),
@@ -1373,7 +1375,7 @@ Future<void> showLanSettingsDialog(
     text: info['listen_addresses']?.toString() ?? '',
   );
   final listenPort = TextEditingController(
-    text: info['port']?.toString() ?? '21118',
+    text: info['port']?.toString() ?? '22118',
   );
   final allowedNetworks = TextEditingController(
     text: info['allowed_networks']?.toString() ?? '',
@@ -2070,7 +2072,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         systemError: systemError,
         outgoingOnly: bind.isOutgoingOnly(),
         serviceStopped: svcStopped.value,
-        installationDisabled: true,
+        installationDisabled: bind.isDisableInstallation(),
         appInstalled: appInstalled,
         canScreenRecord: !isMac || bind.mainIsCanScreenRecording(prompt: false),
         processTrusted: !isMac || bind.mainIsProcessTrusted(prompt: false),
@@ -2078,7 +2080,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         localNetworkDenied:
             isMac &&
             _localNetworkPermission == LocalNetworkPermissionStatus.denied,
-        daemonInstalled: true,
+        daemonInstalled: !isMac || bind.mainIsInstalledDaemon(prompt: false),
         selinuxEnforcing: isLinuxPlatform && bind.isSelinuxEnforcing(),
         showSelinuxWarning:
             !isLinuxPlatform ||

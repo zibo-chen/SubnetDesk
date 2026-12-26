@@ -27,7 +27,7 @@ class DebianArchitectureTests(unittest.TestCase):
             binaries = [
                 stage / "usr/share/subnetdesk/subnetdesk",
                 stage / "usr/share/subnetdesk/lib/librustdesk.so",
-                stage / "usr/lib/rustdesk/libdrmtap.so.0.5.4",
+                stage / "usr/lib/subnetdesk/libdrmtap.so.0.5.4",
             ]
             elf64 = b"\x7fELF\x02\x01" + bytes(12)
             for binary in binaries:

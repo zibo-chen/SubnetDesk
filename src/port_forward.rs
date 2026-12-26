@@ -67,10 +67,9 @@ pub async fn listen(
                 let mut forward = Framed::new(forward, BytesCodec::new());
                 let mut close_port_forward = false;
                 match connect_and_login(&id, &mut ui_receiver, interface.clone(), &mut forward, is_rdp, &mut close_port_forward).await {
-                    Ok(Some((stream, proxy))) => {
+                    Ok(Some(stream)) => {
                         let interface = interface.clone();
                         tokio::spawn(async move {
-                            let _proxy = proxy;
                             if let Err(err) = run_forward(forward, stream).await {
                                 interface.msgbox("error", "Error", &err.to_string(), "");
                             }
@@ -110,13 +109,13 @@ async fn connect_and_login(
     forward: &mut Framed<TcpStream, BytesCodec>,
     is_rdp: bool,
     close_port_forward: &mut bool,
-) -> ResultType<Option<(Stream, Option<crate::lan_proxy::ActiveProxy>)>> {
+) -> ResultType<Option<Stream>> {
     let conn_type = if is_rdp {
         ConnType::RDP
     } else {
         ConnType::PORT_FORWARD
     };
-    let (mut stream, device_public_key, connected_endpoint, proxy, previous_fingerprint) =
+    let (mut stream, device_public_key, connected_endpoint, _, previous_fingerprint) =
         Client::start(id, conn_type, interface.clone()).await?;
     if device_public_key.is_empty()
         || !crate::client::confirm_lan_device(
@@ -203,7 +202,7 @@ async fn connect_and_login(
     if !buffer.is_empty() {
         allow_err!(stream.send_bytes(buffer.into()).await);
     }
-    Ok(Some((stream, proxy)))
+    Ok(Some(stream))
 }
 
 async fn run_forward(forward: Framed<TcpStream, BytesCodec>, stream: Stream) -> ResultType<()> {

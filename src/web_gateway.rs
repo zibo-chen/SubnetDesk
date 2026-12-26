@@ -1494,7 +1494,7 @@ pub async fn bind(
         .parse::<u16>()
         .ok()
         .filter(|value| *value > 0)
-        .unwrap_or(hbb_common::lan::DEFAULT_PORT);
+        .unwrap_or(crate::lan::DEFAULT_PORT);
     if port == native_port {
         bail!("Web listen port must differ from the native LAN port");
     }

@@ -141,7 +141,7 @@ pub fn refresh_options() {
 #[inline]
 pub fn get_option<T: AsRef<str>>(key: T) -> String {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    if crate::desktop_runtime::is_host() {
+    if crate::is_server() {
         return Config::get_option(key.as_ref());
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -312,7 +312,7 @@ fn store_peer_option(id: &str, name: String, value: String) {
 #[inline]
 pub fn get_options() -> String {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    if crate::desktop_runtime::is_host() {
+    if crate::is_server() {
         return serde_json::to_string(&Config::get_options()).unwrap_or_default();
     }
     let options = {
@@ -386,7 +386,7 @@ pub fn get_sound_inputs() -> Vec<String> {
 #[inline]
 pub fn set_options(m: HashMap<String, String>) {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    if crate::desktop_runtime::is_host() {
+    if crate::is_server() {
         let _restart = ipc::CheckIfRestart::new();
         Config::set_options(m);
         return;
@@ -407,20 +407,23 @@ pub fn set_option(key: String, value: String) {
         crate::audio_service::restart();
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    if crate::desktop_runtime::is_host() {
+    if crate::is_server() {
         let _restart = ipc::CheckIfRestart::new();
         Config::set_option(key, value);
         return;
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        let mut options = OPTIONS.lock().unwrap();
-        if value.is_empty() {
-            options.remove(&key);
-        } else {
-            options.insert(key.clone(), value.clone());
+        match ipc::set_host_option(&key, &value) {
+            Ok(options) => *OPTIONS.lock().unwrap() = options,
+            Err(err) => {
+                log::warn!("Cannot update host option {key}: {err}");
+                if crate::desktop_runtime::is_portable() {
+                    Config::set_option(key, value);
+                    *OPTIONS.lock().unwrap() = Config::get_options();
+                }
+            }
         }
-        ipc::set_options(options.clone()).ok();
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
@@ -501,7 +504,7 @@ pub fn check_mouse_time() {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn get_connect_status() -> UiStatus {
     let mut status = UI_STATUS.lock().unwrap().clone();
-    if crate::desktop_runtime::is_host() {
+    if crate::is_server() {
         status.status_num = if crate::lan_server::LanServer::is_running() { 1 } else { -1 };
         #[cfg(feature = "flutter")]
         { status.video_conn_count = crate::server::AUTHED_CONNS.lock().unwrap().iter()
@@ -513,7 +516,7 @@ pub fn get_connect_status() -> UiStatus {
 #[inline]
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub(crate) fn get_lan_server_runtime_status() -> crate::lan_server::LanServerRuntimeStatus {
-    if crate::desktop_runtime::is_host() {
+    if crate::is_server() {
         return crate::lan_server::LanServer::runtime_status();
     }
     LAN_SERVER_RUNTIME_STATUS.lock().unwrap().clone()
@@ -1056,7 +1059,7 @@ pub fn new_remote(id: String, remote_type: String, _force_relay: bool) {
 #[inline]
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn start_option_status_sync() {
-    if crate::desktop_runtime::is_host() {
+    if crate::is_server() {
         *OPTION_SYNCED.lock().unwrap() = true;
         return;
     }
@@ -1085,7 +1088,7 @@ pub fn get_user_default_option(key: String) -> String {
 
 pub fn get_fingerprint() -> String {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    if crate::desktop_runtime::is_host() {
+    if crate::is_server() {
         return hbb_common::lan::device_fingerprint(&Config::get_key_pair().1);
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]

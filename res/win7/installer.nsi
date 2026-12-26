@@ -24,7 +24,6 @@ Icon "${ICON}"
 !define MUI_UNICON "${ICON}"
 !define MUI_ABORTWARNING
 !insertmacro MUI_PAGE_WELCOME
-!insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
@@ -37,8 +36,8 @@ LangString UnsupportedOS ${LANG_SIMPCHINESE} "需要 Windows 7 SP1 或更高版�
 LangString UnsupportedOS ${LANG_ENGLISH} "Windows 7 SP1 or later, 64-bit Windows is required."
 LangString CloseApp ${LANG_SIMPCHINESE} "请先从托盘退出 SubnetDesk，再运行安装或卸载程序。"
 LangString CloseApp ${LANG_ENGLISH} "Exit SubnetDesk from the system tray before installing or uninstalling."
-LangString KeepData ${LANG_SIMPCHINESE} "卸载将保留安装目录下的 userdata 文件夹，其中包含设置和设备身份。"
-LangString KeepData ${LANG_ENGLISH} "Uninstall keeps the userdata folder containing settings and device identity."
+LangString KeepData ${LANG_SIMPCHINESE} "卸载将保留 SubnetDesk 设置和设备身份。"
+LangString KeepData ${LANG_ENGLISH} "Uninstall keeps SubnetDesk settings and device identity."
 
 !macro CheckAppRunning
   System::Call 'kernel32::OpenMutexW(i 0x100000, i 0, w "Local\SubnetDesk-InteractiveRuntime") p.r0'
@@ -80,9 +79,17 @@ Function un.onInit
   MessageBox MB_OK|MB_ICONINFORMATION "$(KeepData)"
 FunctionEnd
 
+!macro StopService
+  nsExec::ExecToStack '"$SYSDIR\net.exe" stop SubnetDesk'
+  Pop $0
+  Pop $1
+!macroend
+
 Section "SubnetDesk"
+  ; LocalSystem must run the installed runtime, never the portable launcher.
+  StrCpy $INSTDIR "$PROGRAMFILES64\SubnetDesk"
+  !insertmacro StopService
   !include "${INSTALL_FILES}"
-  CreateDirectory "$INSTDIR\userdata"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateDirectory "$SMPROGRAMS\SubnetDesk"
   SetOutPath "$INSTDIR"
@@ -99,9 +106,31 @@ Section "SubnetDesk"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\SubnetDeskWin7" "QuietUninstallString" '$\"$INSTDIR\Uninstall.exe$\" /S'
   WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\SubnetDeskWin7" "NoModify" 1
   WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\SubnetDeskWin7" "NoRepair" 1
+  nsExec::ExecToStack '"$SYSDIR\sc.exe" create SubnetDesk binPath= "\"$INSTDIR\app\SubnetDesk.exe\" --service" start= auto DisplayName= "SubnetDesk Service"'
+  Pop $0
+  Pop $1
+  ${If} $0 == 1073
+    nsExec::ExecToStack '"$SYSDIR\sc.exe" config SubnetDesk binPath= "\"$INSTDIR\app\SubnetDesk.exe\" --service" start= auto'
+    Pop $0
+    Pop $1
+  ${EndIf}
+  ${If} $0 == 0
+    nsExec::ExecToStack '"$SYSDIR\sc.exe" start SubnetDesk'
+    Pop $0
+    Pop $1
+  ${EndIf}
+  ${If} $0 != 0
+    DetailPrint "$1"
+    SetErrorLevel 3
+    Abort
+  ${EndIf}
 SectionEnd
 
 Section "Uninstall"
+  !insertmacro StopService
+  nsExec::ExecToStack '"$SYSDIR\sc.exe" delete SubnetDesk'
+  Pop $0
+  Pop $1
   !include "${UNINSTALL_FILES}"
   Delete "$INSTDIR\Uninstall.exe"
   Delete "$DESKTOP\SubnetDesk.lnk"

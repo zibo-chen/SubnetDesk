@@ -71,7 +71,7 @@ presents) but reuses RustDesk's own hardened IPC.
   and no capture group in this deployment. Being precise about what that does
   and does not guarantee: an empty `helper_path` is not by itself a "helper
   disabled" switch in the C. `find_helper` (`privilege_helper.c`) searches six
-  hardcoded paths, one of which is `/usr/lib/rustdesk/drmtap-helper`, the
+  hardcoded paths, one of which is `/usr/lib/subnetdesk/drmtap-helper`, the
   directory this package installs into, and `fork`/`exec`s the first executable
   it finds if the direct export ever returns `EACCES`/`EPERM`. Here that path is
   unreachable for two independent reasons: the root service holds
@@ -214,8 +214,8 @@ presents) but reuses RustDesk's own hardened IPC.
   enabling consent-free capture is an explicit install choice.
 - **Bundled library, no capabilities.** The package installs the versioned
   `libdrmtap.so.0.<minor>.<patch>` plus a `libdrmtap.so.0` soname symlink under
-  `/usr/lib/rustdesk/`, and the in-process `dlopen` names that absolute path
-  (`/usr/lib/rustdesk/libdrmtap.so.0`). The package deliberately does **not**
+  `/usr/lib/subnetdesk/`, and the in-process `dlopen` names that absolute path
+  (`/usr/lib/subnetdesk/libdrmtap.so.0`). The package deliberately does **not**
   register the directory with the dynamic linker: no
   `/etc/ld.so.conf.d/` drop-in and no `ldconfig` trigger are shipped, so a
   private library cannot shadow a system one for unrelated binaries
@@ -243,13 +243,13 @@ presents) but reuses RustDesk's own hardened IPC.
 
 ```bash
 # the bundled capture library and its soname symlink — no capabilities are set on either
-ls -l /usr/lib/rustdesk/libdrmtap.so.0*
+ls -l /usr/lib/subnetdesk/libdrmtap.so.0*
 # the dlopen names the symlink by absolute path, so what matters is where the symlink points:
-readlink /usr/lib/rustdesk/libdrmtap.so.0   # expect: the versioned object shipped by the package
+readlink /usr/lib/subnetdesk/libdrmtap.so.0   # expect: the versioned object shipped by the package
 # and there should be no other object left beside it (a leftover is not loaded on its own, but it
 # is what a stray ldconfig over this directory would repoint the symlink to):
-ls /usr/lib/rustdesk/libdrmtap.so.0.*       # expect: exactly one versioned object
+ls /usr/lib/subnetdesk/libdrmtap.so.0.*       # expect: exactly one versioned object
 ls /etc/ld.so.conf.d/ | grep -i rustdesk               # expect: no output (none is shipped)
 # confirm no privileged helper is present (there should be none)
-getcap -r /usr/lib/rustdesk 2>/dev/null                  # expect: no output
+getcap -r /usr/lib/subnetdesk 2>/dev/null                  # expect: no output
 ```

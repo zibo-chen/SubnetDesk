@@ -150,7 +150,7 @@ jobs:
         run: |
           python scripts/build_win7.py --arch x64 --flutter-sdk "${{ steps.flutter.outputs['CACHE-PATH'] }}"
           if ($LASTEXITCODE -ne 0) { throw 'Win7 Flutter build or PE compatibility checks failed' }
-      - name: Verify the packaged host keeps TCP 21118 listening after window startup
+      - name: Verify the packaged host keeps TCP 22118 listening after window startup
         run: |
           $package = Get-ChildItem target/win7-dist/subnetdesk-*-win7-x64-flutter -Directory | Select-Object -First 1
           python scripts/smoke_windows_host.py --executable "$($package.FullName)/app/SubnetDesk.exe" --output target/win7-dist/host-runtime-smoke.json

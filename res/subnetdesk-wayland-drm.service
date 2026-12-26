@@ -1,7 +1,8 @@
 [Unit]
 Description=SubnetDesk experimental Wayland DRM capture
 Wants=systemd-logind.service
-After=systemd-logind.service
+Requires=subnetdesk.service
+After=systemd-logind.service subnetdesk.service
 
 [Service]
 ExecStart=/usr/share/subnetdesk/subnetdesk --wayland-drm-service

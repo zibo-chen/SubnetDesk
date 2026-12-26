@@ -53,7 +53,7 @@ class WorkspaceDevice {
 
   String get displayAddress {
     final match = RegExp(
-      r'^([^:]+|\[[^\]]+\]):21118$',
+      r'^([^:]+|\[[^\]]+\]):22118$',
     ).firstMatch(connectionAddress);
     return match?.group(1) ?? connectionAddress;
   }
@@ -378,7 +378,7 @@ class _LanWorkspacePageState extends State<LanWorkspacePage>
               'Allow accessibility and screen recording',
             )
           : isWindows
-          ? subnetText(context, '授予管理员权限', 'Allow administrator access')
+          ? subnetText(context, '检查系统服务', 'Check system service')
           : isLinux && bind.mainCurrentIsWayland()
           ? subnetText(
               context,

@@ -12,6 +12,10 @@ rust-version = "1.75"
 name = "librustdesk"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
+[[bin]]
+name = "service"
+path = "src/service.rs"
+
 [features]
 inline = []
 use_samplerate = ["samplerate"]
@@ -148,6 +152,7 @@ windows = { version = "0.61", features = [
     "Win32_UI_Shell",
 ] }
 winreg = "0.11"
+windows-service = "0.6"
 virtual_display = { path = "libs/virtual_display" }
 legacy_printer_cleanup = { path = "libs/remote_printer" }
 tauri-winrt-notification = "0.1"

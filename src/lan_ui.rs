@@ -12,6 +12,28 @@ pub(crate) fn lan_server_info() -> String {
     let runtime = get_lan_server_runtime_status();
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let runtime = crate::lan_server::LanServer::runtime_status();
+    if let Some(info) = runtime.host_info {
+        return info;
+    }
+    if should_sync_lan_settings_to_background() {
+        // The GUI profile can contain credentials from an earlier installation.
+        // They say nothing about the current host, especially under LocalSystem.
+        return serde_json::json!({
+            "configured": false,
+            "running": false,
+            "service_stopped": true,
+            "host_permissions_ready": false,
+            "discovery_enabled": false,
+            "runtime_state": runtime.state,
+            "runtime_error": runtime.last_error,
+            "device_name": crate::lan::device_display_name(),
+            "system_device_name": crate::hostname(),
+            "device_type": crate::device_type::local(),
+            "addresses": [],
+            "port": crate::lan::DEFAULT_PORT,
+            "fingerprint": "",
+        }).to_string();
+    }
     lan_server_info_with_runtime(runtime)
 }
 
@@ -35,7 +57,7 @@ pub(crate) fn lan_server_info_with_runtime(
                 .parse::<u16>()
                 .ok()
                 .filter(|value| *value > 0)
-                .unwrap_or(hbb_common::lan::DEFAULT_PORT),
+                .unwrap_or(crate::lan::DEFAULT_PORT),
         ),
     };
     let addresses: Vec<String> = addresses
@@ -101,30 +123,61 @@ pub(crate) fn lan_server_running_for_ui(runtime_state: &str) -> bool {
 
 pub(crate) fn should_sync_lan_settings_to_background() -> bool {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    if crate::desktop_runtime::is_host() { return false; }
-    #[cfg(target_os = "macos")]
-    {
-        true
+    if crate::is_server() {
+        return false;
     }
-    #[cfg(target_os = "windows")]
-    {
-        // Portable builds run the background host as a user process instead of
-        // an SCM service. It still owns an independent in-memory Config snapshot,
-        // so LAN credentials and listener options must always be synchronized.
-        true
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        false
-    }
+    !cfg!(any(target_os = "android", target_os = "ios"))
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct LanWebOptions {
     pub listen_addresses: String,
     pub allowed_networks: String,
     pub allowed_hosts: String,
     pub permission_profile: String,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct LanSettings {
+    username: String,
+    password: String,
+    listen_addresses: String,
+    listen_port: String,
+    allowed_networks: String,
+    discovery_enabled: bool,
+    web_access_enabled: bool,
+    web_listen_port: String,
+    web_certificate_path: String,
+    web_private_key_path: String,
+    web_options: Option<LanWebOptions>,
+}
+
+impl std::fmt::Debug for LanSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LanSettings(<redacted>)")
+    }
+}
+
+impl LanSettings {
+    pub(crate) fn clear_password(&mut self) {
+        self.password.zeroize();
+    }
+
+    pub(crate) fn apply(self) -> String {
+        apply_lan_settings(
+            self.username,
+            self.password,
+            self.listen_addresses,
+            self.listen_port,
+            self.allowed_networks,
+            self.discovery_enabled,
+            self.web_access_enabled,
+            self.web_listen_port,
+            self.web_certificate_path,
+            self.web_private_key_path,
+            self.web_options,
+        )
+    }
 }
 
 pub(crate) fn apply_lan_settings(
@@ -140,6 +193,28 @@ pub(crate) fn apply_lan_settings(
     web_private_key_path: String,
     web_options: Option<LanWebOptions>,
 ) -> String {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if should_sync_lan_settings_to_background() {
+        // Apply in the host process. Never replace the service identity or its
+        // trusted peers with the foreground user's entire configuration.
+        let settings = LanSettings {
+            username,
+            password,
+            listen_addresses,
+            listen_port,
+            allowed_networks,
+            discovery_enabled,
+            web_access_enabled,
+            web_listen_port,
+            web_certificate_path,
+            web_private_key_path,
+            web_options,
+        };
+        return crate::ipc::apply_host_settings(settings).unwrap_or_else(|err| {
+            log::error!("Cannot update the background service: {err}");
+            "Cannot reach the SubnetDesk system service. Check that it is installed and running.".to_owned()
+        });
+    }
     let result = (|| -> ResultType<()> {
         let username = hbb_common::lan::validate_username(&username)?;
         let port = listen_port
@@ -274,14 +349,6 @@ pub(crate) fn apply_lan_settings(
         return err.to_string();
     }
 
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    if should_sync_lan_settings_to_background() {
-        if let Err(err) = crate::ipc::sync_current_config_to_server(2_000) {
-            log::error!("Failed to synchronize LAN settings to the background service: {err}");
-            return "Failed to update the background service. Please retry.".to_owned();
-        }
-    }
-
     String::new()
 }
 
@@ -336,6 +403,69 @@ mod lan_server_info_tests {
         ));
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn service_applies_settings_without_replacing_its_identity() {
+        use hbb_common::config::Config;
+        const PROFILE: &str = "SUBNETDESK_TEST_HOST_IPC";
+        if std::env::var_os(PROFILE).is_none() {
+            let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "lan_ui::lan_server_info_tests::service_applies_settings_without_replacing_its_identity"])
+                .env(PROFILE, "1")
+                .env("SUBNETDESK_DATA_DIR", &dir)
+                .output().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert!(child.status.success(), "{}{}", String::from_utf8_lossy(&child.stdout), String::from_utf8_lossy(&child.stderr));
+            return;
+        }
+
+        hbb_common::app_paths::initialize("SubnetDesk", "com.zibochen").unwrap();
+        assert!(!crate::is_server());
+        let offline: serde_json::Value = serde_json::from_str(&super::lan_server_info()).unwrap();
+        assert_eq!(offline["host_permissions_ready"], false);
+        assert_eq!(offline["fingerprint"], "");
+        assert_eq!(offline["running"], false);
+        assert!(crate::desktop_runtime::claim().unwrap());
+        let identity = Config::get_key_pair().1;
+        std::thread::spawn(|| crate::ipc::start("").unwrap());
+        for _ in 0..100 {
+            if std::path::Path::new(&Config::ipc_path("")).exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let settings = super::LanSettings {
+            username: "ipc-test".into(),
+            password: "test-only-credential".into(),
+            listen_addresses: "127.0.0.1".into(),
+            listen_port: crate::lan::DEFAULT_PORT.to_string(),
+            allowed_networks: "127.0.0.0/8".into(),
+            discovery_enabled: false,
+            web_access_enabled: false,
+            web_listen_port: "18123".into(),
+            web_certificate_path: String::new(),
+            web_private_key_path: String::new(),
+            web_options: None,
+        };
+        assert!(!format!("{settings:?}").contains("test-only-credential"));
+        assert_eq!(crate::ipc::apply_host_settings(settings).unwrap(), "");
+        assert_eq!(Config::get_key_pair().1, identity);
+        let response = crate::ipc::get_config(crate::ipc::LAN_SERVER_RUNTIME_KEY).unwrap().unwrap();
+        let status: crate::lan_server::LanServerRuntimeStatus = serde_json::from_str(&response).unwrap();
+        let info: serde_json::Value = serde_json::from_str(&status.host_info.unwrap()).unwrap();
+        assert_eq!(info["username"], "ipc-test");
+        assert_eq!(info["configured"], true);
+        assert_eq!(info["port"], 22118);
+        assert_eq!(info["discovery_enabled"], false);
+        assert!(!response.contains("test-only-credential"));
+        let options = crate::ipc::set_host_option("stop-service", "Y").unwrap();
+        assert_eq!(options["stop-service"], "Y");
+        assert_eq!(options["lan-listen-port"], "22118");
+        assert_eq!(options["lan-discovery-enabled"], "N");
+        assert_eq!(Config::get_key_pair().1, identity);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_lan_settings_are_synchronized_to_the_background_host() {
@@ -344,7 +474,7 @@ mod lan_server_info_tests {
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn windows_portable_lan_settings_are_synchronized_to_the_background_host() {
+    fn windows_lan_settings_are_synchronized_to_the_background_host() {
         assert!(should_sync_lan_settings_to_background());
     }
 }

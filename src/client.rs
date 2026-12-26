@@ -303,7 +303,7 @@ impl Client {
         Stream,
         Vec<u8>,
         String,
-        Option<crate::lan_proxy::ActiveProxy>,
+        bool,
         Option<String>,
     )> {
         if config::is_incoming_only() {
@@ -322,7 +322,7 @@ impl Client {
         let requested = if saved_device_requested {
             peer.to_ascii_lowercase()
         } else {
-            hbb_common::lan::Endpoint::parse(peer)?.authority().to_owned()
+            crate::lan::parse_endpoint(peer)?.authority().to_owned()
         };
         let crate::lan::ConnectionCandidates {
             fingerprint: expected_fingerprint,
@@ -332,10 +332,7 @@ impl Client {
         if saved_device_requested && candidates.is_empty() {
             bail!("Saved device address is unavailable");
         }
-        let mut proxy = match tokio::task::spawn_blocking(crate::lan_proxy::ProxySettings::load).await?? {
-            Some(settings) => Some(settings.activate().await?),
-            None => None,
-        };
+        let proxy = tokio::task::spawn_blocking(crate::lan_proxy::ProxySettings::load).await??;
         interface.update_direct(Some(proxy.is_none()));
         let mut discovery = expected_fingerprint
             .as_ref()
@@ -357,7 +354,7 @@ impl Client {
             let race_direct = saved_device_requested && allow_discovery && proxy.is_none();
             let mut endpoints = Vec::new();
             for candidate in std::mem::take(&mut candidates) {
-                match hbb_common::lan::Endpoint::parse(&candidate) {
+                match crate::lan::parse_endpoint(&candidate) {
                     Ok(endpoint) => {
                         if attempted.insert(endpoint.authority().to_owned()) {
                             endpoints.push(endpoint);
@@ -382,7 +379,7 @@ impl Client {
                         _ = tokio::time::sleep_until(start_at), if direct_attempts.len() < 2 && endpoints.peek().is_some() => {
                             let Some(endpoint) = endpoints.next() else { break; };
                             direct_attempts.push(async move {
-                                let result = crate::lan_proxy::ActiveProxy::connect_lan(
+                                let result = crate::lan_proxy::ProxySettings::connect_lan(
                                     None, &endpoint, timeout,
                                 ).await;
                                 (endpoint, result)
@@ -396,8 +393,8 @@ impl Client {
                     let Some(endpoint) = endpoints.next() else {
                         break;
                     };
-                    let result = crate::lan_proxy::ActiveProxy::connect_lan(
-                        proxy.as_mut(),
+                    let result = crate::lan_proxy::ProxySettings::connect_lan(
+                        proxy.as_ref(),
                         &endpoint,
                         timeout,
                     )
@@ -464,7 +461,7 @@ impl Client {
                     stream,
                     identity.device_public_key,
                     connected_endpoint,
-                    proxy,
+                    proxy.is_none(),
                     previous_fingerprint,
                 ));
             }
@@ -3311,7 +3308,7 @@ pub async fn confirm_lan_device(
     device_public_key: &[u8],
     previous_fingerprint: Option<String>,
 ) -> bool {
-    let endpoint = match hbb_common::lan::Endpoint::parse(endpoint) {
+    let endpoint = match crate::lan::parse_endpoint(endpoint) {
         Ok(value) => value,
         Err(err) => {
             log::error!("Invalid LAN endpoint during trust check: {err}");
