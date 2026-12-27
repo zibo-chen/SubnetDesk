@@ -711,6 +711,7 @@ message VirtualDisplayModeRequest {
   string request_id = 3;
   uint32 scale_percent = 4; // Zero leaves the Windows scale as configured.
   string display_name = 5; // Empty opens a virtual display.
+  bool physical_display = 6; // Only for a named output on hosts advertising physical_display_scale_request.
 }
 
 message VirtualDisplayModeResult {

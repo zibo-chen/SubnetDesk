@@ -24,6 +24,10 @@ pub fn get_cur_device_string() -> &'static str {
     }
 }
 
+pub fn supports_physical_display_scale() -> bool {
+    is_windows_version_or_greater(10, 0, 0, 0, 0)
+}
+
 pub fn is_virtual_display_supported() -> bool {
     #[cfg(target_os = "windows")]
     {
@@ -53,6 +57,10 @@ pub(crate) fn headless_driver_missing() -> ResultType<bool> {
 pub fn get_platform_additions() -> serde_json::Map<String, serde_json::Value> {
     let mut map = serde_json::Map::new();
     map.insert("idd_impl".into(), serde_json::json!(IDD_IMPL));
+    map.insert(
+        "physical_display_scale_request".into(),
+        serde_json::json!(supports_physical_display_scale()),
+    );
     match IDD_IMPL {
         IDD_IMPL_RUSTDESK => {
             let virtual_displays = rustdesk_idd::get_virtual_displays();

@@ -1476,6 +1476,7 @@ class RustdeskImpl {
       required int height,
       required int scalePercent,
       required String displayName,
+      required bool physicalDisplay,
       dynamic hint}) async {
     throw UnsupportedError(
         'Virtual display resolution requires a desktop session');

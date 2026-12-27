@@ -29,6 +29,7 @@ class _VirtualDisplayBridge extends Fake implements RustdeskImpl {
   final customReadStarted = Completer<void>();
   final writes = <int>[];
   late String requestId;
+  bool physical = false;
 
   @override
   Future<void> sessionOpenVirtualDisplay({
@@ -38,8 +39,10 @@ class _VirtualDisplayBridge extends Fake implements RustdeskImpl {
     required int height,
     required int scalePercent,
     required String displayName,
+    required bool physicalDisplay,
     dynamic hint,
   }) async {
+    physical = physicalDisplay;
     this.requestId = requestId;
   }
 
@@ -487,7 +490,7 @@ void main() {
             onPressed: () async {
               result = await showDialog(
                 context: context,
-                builder: (_) => VirtualDisplaySettings(
+                builder: (_) => WindowsDisplaySettings(
                   localMode: monitor.virtualMode,
                   localScale: monitor.scalePercent,
                 ),
@@ -593,12 +596,104 @@ void main() {
   });
 
   test('virtual display quality uses the LAN default as a minimum', () {
-    expect(virtualDisplayQualityOverride(kRemoteImageQualityBest, null), 100);
-    expect(virtualDisplayQualityOverride(kRemoteImageQualityCustom, 50), 100);
-    expect(virtualDisplayQualityOverride(kRemoteImageQualityCustom, 100), isNull);
+    expect(virtualDisplayQualityOverride(kRemoteImageQualityBest, null), 200);
+    expect(virtualDisplayQualityOverride(kRemoteImageQualityCustom, 50), 200);
+    expect(virtualDisplayQualityOverride(kRemoteImageQualityCustom, 100), 200);
+    expect(virtualDisplayQualityOverride(kRemoteImageQualityCustom, 200), isNull);
     expect(virtualDisplayQualityOverride(kRemoteImageQualityCustom, 250), isNull);
     expect(virtualDisplayQualityOverride(kRemoteImageQualityCustom, null), isNull);
     expect(virtualDisplayQualityOverride(null, null), isNull);
+  });
+
+  test('physical scaling requires a capable host, control and the selected monitor',
+      () async {
+    final session = _ResolutionSession();
+    final model = session.ffiModel;
+    addTearDown(model.dispose);
+    final peer = model.pi
+      ..platform = kPeerPlatformWindows
+      ..displays.addAll([
+        model.evtToDisplay({'name': 'first', 'width': 3840, 'height': 2160}),
+        model.evtToDisplay({'name': 'second', 'width': 1920, 'height': 1080}),
+      ]);
+    expect(model.canConfigurePhysicalDisplay, isFalse);
+    peer.platformAdditions['physical_display_scale_request'] = true;
+    expect(model.canOpenVirtualDisplay, isFalse);
+    expect(model.canConfigurePhysicalDisplay, isTrue);
+    model.permissions['keyboard'] = false;
+    expect(model.canConfigurePhysicalDisplay, isFalse);
+    model.permissions['keyboard'] = true;
+    peer.currentDisplay = kAllDisplayValue;
+    expect(model.canConfigurePhysicalDisplay, isFalse);
+    final bridge = _VirtualDisplayBridge();
+    Future<void> apply() => model.applyDisplaySettings(Resolution(3840, 2160),
+        displayName: 'first', physicalDisplay: true, scalePercent: 175,
+        bridge: bridge);
+    peer.currentDisplay = 1;
+    await apply();
+    expect(model.openingVirtualDisplay, isFalse);
+    peer.currentDisplay = 0;
+    await apply();
+    expect(bridge.physical, isTrue);
+    expect(model.openingVirtualDisplay, isTrue);
+    final onEvent = model.startEventListener(session.sessionId, 'windows-host');
+    await onEvent({
+      'name': 'virtual_display_mode_result',
+      'request_id': bridge.requestId,
+      'display_name': 'first',
+      'applied_scale_percent': '175',
+    });
+    expect(model.openingVirtualDisplay, isFalse);
+    expect(bridge.writes, isEmpty);
+    expect(peer.currentDisplay, 0);
+  });
+
+  testWidgets('physical display can scale alone or resize without changing quality',
+      (tester) async {
+    ({Resolution resolution, int scalePercent, bool preferImageQuality})? result;
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: Builder(builder: (context) {
+          return TextButton(
+            onPressed: () async {
+              result = await showDialog(
+                context: context,
+                builder: (_) => WindowsDisplaySettings(
+                  physicalDisplay: true,
+                  localMode: Resolution(3024, 1964),
+                  localScale: 200,
+                  currentMode: Resolution(3840, 2160),
+                  supportedModes: [Resolution(2560, 1440)],
+                ),
+              );
+            },
+            child: const Text('Settings'),
+          );
+        }),
+      ),
+    ));
+    for (final resize in [false, true]) {
+      await tester.tap(find.text('Settings'));
+      await tester.pumpAndSettle();
+      expect(find.text('Keep the remote scale'), findsOneWidget);
+      expect(find.byType(DropdownButton<bool>), findsNothing);
+      if (resize) {
+        await tester.tap(find.byType(DropdownButton<Resolution>));
+        await tester.pumpAndSettle();
+        expect(find.text('3024 × 1964'), findsNothing);
+        await tester.tap(find.text('2560 × 1440').last);
+        await tester.pumpAndSettle();
+      }
+      await tester.tap(find.byType(DropdownButton<int>));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('150%').last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Apply'));
+      await tester.pumpAndSettle();
+      expect(result!.resolution.width, resize ? 2560 : 3840);
+      expect(result!.scalePercent, 150);
+      expect(result!.preferImageQuality, isFalse);
+    }
   });
 
   test('an opened virtual display keeps a monitor selected during the request',
@@ -617,7 +712,7 @@ void main() {
       ..currentDisplay = 0;
     final bridge = _VirtualDisplayBridge();
     final onEvent = model.startEventListener(session.sessionId, 'windows-host');
-    await model.openVirtualDisplay(Resolution(3840, 2160),
+    await model.applyDisplaySettings(Resolution(3840, 2160),
         preferImageQuality: true, bridge: bridge);
     expect(model.openingVirtualDisplay, isTrue);
 
@@ -662,7 +757,7 @@ void main() {
     final applied = model.applyVirtualDisplayImageQuality('', bridge: retained);
     retained.mode.complete(kRemoteImageQualityBalanced);
     await applied;
-    expect(retained.writes, [100]);
+    expect(retained.writes, [200]);
   });
 
   test('only an advertised Amyuni display exposes the apply action', () {
@@ -737,7 +832,7 @@ void main() {
             onPressed: () async {
               result = await showDialog(
                 context: context,
-                builder: (_) => VirtualDisplaySettings(
+                builder: (_) => WindowsDisplaySettings(
                   localMode: Resolution(3024, 1964),
                   localScale: 150,
                 ),
@@ -786,7 +881,7 @@ void main() {
             onPressed: () async {
               result = await showDialog(
                 context: context,
-                builder: (_) => VirtualDisplaySettings(
+                builder: (_) => WindowsDisplaySettings(
                   localMode: Resolution(3024, 1964),
                   localScale: 150,
                   currentMode: Resolution(3440, 1440),
@@ -854,7 +949,7 @@ void main() {
             onPressed: () async {
               result = await showDialog(
                 context: context,
-                builder: (_) => VirtualDisplaySettings(
+                builder: (_) => WindowsDisplaySettings(
                   localMode: Resolution(3840, 2160),
                   localScale: 150,
                   supportedModes: peer.configuredVirtualDisplayModes,

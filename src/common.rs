@@ -114,7 +114,18 @@ impl Drop for SimpleCallOnReturn {
     }
 }
 
+pub(crate) const LAN_DEFAULT_QUALITY: i32 = 200;
+
+pub(crate) fn init_display_defaults() {
+    config::DEFAULT_DISPLAY_SETTINGS
+        .write()
+        .unwrap()
+        .entry(keys::OPTION_CUSTOM_IMAGE_QUALITY.to_owned())
+        .or_insert_with(|| LAN_DEFAULT_QUALITY.to_string());
+}
+
 pub fn global_init() -> bool {
+    init_display_defaults();
     #[cfg(all(target_os = "linux", feature = "drm"))]
     crate::platform::linux::dispatch_wayland_display_probe();
     #[cfg(target_os = "linux")]

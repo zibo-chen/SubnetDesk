@@ -78,6 +78,8 @@ That makes it a good fit for home labs, offices, classrooms, on-site support, an
 | Local access controls | Control discovery and incoming remote access separately; see password, system permission, and access readiness in one place. |
 | Remote tools | Remote control, file transfer, terminal, clipboard, and audio, subject to platform support and host permissions. |
 | Session windows | Switch between session tabs; drag, pin, or automatically hide the floating remote toolbar. |
+| LAN video | New connections default to 200% bitrate and 60 FPS. Saved quality preferences take precedence. |
+| High DPI | In the remote toolbar, choose **Display Settings → Resolution and scaling → Configure this monitor** to change resolution and system scaling on supported Windows 10/11 hosts. SubnetDesk attempts to restore both when the last remote session ends. Use custom zoom to enlarge only the local view. |
 | Access protection | Username/password authentication, device fingerprint verification, and CIDR source allowlists. The host stores its access password as an Argon2id hash. |
 | Browser access | Optional HTTPS access to desktop hosts from a WebCodecs-capable browser. |
 | Desktop updates | Windows/macOS support signature-verified updates when configured in the release build; manual downloads remain available. |

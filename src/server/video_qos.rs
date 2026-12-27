@@ -6,7 +6,7 @@ use std::{
 };
 
 /*
-SubnetDesk is LAN/VPN-only, so its default video profile starts at 100% custom
+SubnetDesk is LAN/VPN-only, so its default video profile starts at 200% custom
 quality and 60 FPS without WAN-style delay-based downshifts. Explicit client
 quality/FPS choices and decoder capacity feedback are still respected.
 
@@ -25,7 +25,7 @@ const BR_MAX: f32 = 40.0; // 2000 * 2 / 100
 const BR_MIN: f32 = 0.2;
 const BR_MIN_HIGH_RESOLUTION: f32 = 0.1; // For high resolution, BR_MIN is still too high, so we set a lower limit
 const MAX_BR_MULTIPLE: f32 = 1.0;
-const LAN_DEFAULT_BITRATE_RATIO: f32 = 2.0; // 100% in the custom quality UI
+const LAN_DEFAULT_BITRATE_RATIO: f32 = crate::common::LAN_DEFAULT_QUALITY as f32 / 50.0;
 
 const HISTORY_DELAY_LEN: usize = 2;
 const ADJUST_RATIO_INTERVAL: usize = 3; // Adjust quality ratio every 3 seconds
@@ -462,11 +462,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lan_profile_starts_with_full_quality_and_sixty_fps() {
+    fn lan_profile_starts_at_200_percent_and_sixty_fps() {
         let qos = VideoQoS::default();
 
         assert_eq!(qos.frame_rates([].into_iter()), (60, 60));
+        assert_eq!(qos.latest_quality().ratio(), 4.0);
+    }
+
+    #[test]
+    fn explicit_bitrate_overrides_the_lan_default() {
+        let mut qos = VideoQoS::default();
+        qos.on_connection_open(1);
+        qos.user_image_quality(1, 100 << 8);
         assert_eq!(qos.latest_quality().ratio(), 2.0);
+        qos.user_image_quality(1, 250 << 8);
+        assert_eq!(qos.latest_quality().ratio(), 5.0);
     }
 
     #[test]

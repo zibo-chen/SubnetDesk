@@ -1136,8 +1136,8 @@ customImageQualityDialog(SessionID sessionId, String id, FFI ffi) async {
       ? quality[0].toDouble()
       : kDefaultQuality;
   if (initQuality < kMinQuality ||
-      initQuality > (!hideMoreQuality ? kMaxMoreQuality : kMaxQuality)) {
-    initQuality = kDefaultQuality;
+      initQuality > (hideMoreQuality ? kLegacyMaxQuality : kMaxMoreQuality)) {
+    initQuality = hideMoreQuality ? kLegacyMaxQuality : kDefaultQuality;
   }
   // fps
   final fpsOption = await bind.sessionGetOption(

@@ -248,8 +248,9 @@ const double kDefaultFps = 60;
 const double kMaxFps = 120;
 
 const double kMinQuality = 10;
-const double kDefaultQuality = 100;
-const double kMaxQuality = 100;
+const double kDefaultQuality = 200;
+const double kMaxQuality = 400;
+const double kLegacyMaxQuality = 100;
 const double kMaxMoreQuality = 2000;
 
 // trackpad speed

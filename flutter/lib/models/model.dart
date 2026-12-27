@@ -147,6 +147,7 @@ class FfiModel with ChangeNotifier {
     Resolution resolution,
     int scalePercent,
     bool preferImageQuality,
+    bool physicalDisplay,
     String displayName,
     Object selectedDisplay,
   })? _virtualDisplayRequest;
@@ -412,6 +413,21 @@ class FfiModel with ChangeNotifier {
   bool get canOpenVirtualDisplay =>
       isDesktop && keyboard && !viewOnly && _pi.supportsVirtualDisplayMode;
 
+  bool get canConfigurePhysicalDisplay {
+    final display = _pi.tryGetDisplayIfNotAllDisplay();
+    return isDesktop &&
+        keyboard &&
+        !viewOnly &&
+        _pi.platform == kPeerPlatformWindows &&
+        _pi.platformAdditions['physical_display_scale_request'] == true &&
+        display != null &&
+        display.name.isNotEmpty &&
+        display.width > 0 &&
+        display.height > 0 &&
+        !display.isVirtualDisplayResolution &&
+        !_pi.isAmyuniVirtualDisplay(display.name);
+  }
+
   bool get openingVirtualDisplay => _virtualDisplayRequest != null;
 
   Object get _selectedDisplayIdentity {
@@ -419,13 +435,22 @@ class FfiModel with ChangeNotifier {
     return name != null && name.isNotEmpty ? name : _pi.currentDisplay;
   }
 
-  Future<void> openVirtualDisplay(Resolution resolution,
+  Future<void> applyDisplaySettings(Resolution resolution,
       {int scalePercent = 0,
+      bool physicalDisplay = false,
       bool preferImageQuality = false,
       String displayName = '',
       RustdeskImpl? bridge}) async {
-    if (!canOpenVirtualDisplay || openingVirtualDisplay) return;
-    if (displayName.isNotEmpty && !_pi.isAmyuniVirtualDisplay(displayName)) {
+    if (openingVirtualDisplay) return;
+    if (physicalDisplay) {
+      if (!canConfigurePhysicalDisplay ||
+          _pi.tryGetDisplayIfNotAllDisplay()?.name != displayName) {
+        return;
+      }
+    } else if (!canOpenVirtualDisplay) {
+      return;
+    } else if (displayName.isNotEmpty &&
+        !_pi.isAmyuniVirtualDisplay(displayName)) {
       showToast(translate('No Displays'));
       return;
     }
@@ -434,6 +459,7 @@ class FfiModel with ChangeNotifier {
       resolution: resolution,
       scalePercent: scalePercent,
       preferImageQuality: preferImageQuality,
+      physicalDisplay: physicalDisplay,
       displayName: displayName,
       selectedDisplay: _selectedDisplayIdentity,
     );
@@ -451,12 +477,13 @@ class FfiModel with ChangeNotifier {
         width: resolution.width,
         height: resolution.height,
         scalePercent: scalePercent,
+        physicalDisplay: physicalDisplay,
         displayName: displayName,
       );
     } catch (e) {
       if (_virtualDisplayRequest?.id != request.id) return;
       _clearVirtualDisplayRequest();
-      showToast('${translate('Virtual display')} · $e');
+      showToast('${translate('Resolution')} · $e');
       notifyListeners();
     }
   }
@@ -488,12 +515,12 @@ class FfiModel with ChangeNotifier {
     if (error.isNotEmpty) {
       showToast(error);
     } else if (index >= 0) {
-      // Opening or editing a virtual display can finish after the user switches monitors.
+      // A request can finish after the user switches monitors.
       final shouldSelectDisplay =
           _selectedDisplayIdentity == request.selectedDisplay &&
           (request.displayName.isEmpty ||
               _pi.tryGetDisplayIfNotAllDisplay()?.name == request.displayName);
-      if (shouldSelectDisplay) {
+      if (shouldSelectDisplay && !request.physicalDisplay) {
         openMonitorInTheSameTab(index, ffi, _pi, restoreResolution: false);
       }
       final scaleError = evt['scale_error'] as String? ?? '';
@@ -502,7 +529,7 @@ class FfiModel with ChangeNotifier {
       if (scaleError.isNotEmpty) {
         showToast(scaleError);
       } else if (appliedScale > 0 && appliedScale != request.scalePercent) {
-        showToast('${translate('Virtual display')} · $appliedScale%');
+        showToast('${translate('Resolution')} · $appliedScale%');
       }
       if (request.preferImageQuality && shouldSelectDisplay) {
         await applyVirtualDisplayImageQuality(name);

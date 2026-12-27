@@ -16,9 +16,10 @@ Widget customImageQualityWidget({
 }) {
   var quality = initQuality.clamp(
     kMinQuality,
-    showMoreQuality ? kMaxMoreQuality : kMaxQuality,
+    showMoreQuality ? kMaxMoreQuality : kLegacyMaxQuality,
   );
   var fps = initFps.clamp(kMinFps, kMaxFps);
+  final normalMax = showMoreQuality ? kMaxQuality : kLegacyMaxQuality;
   var moreQuality = quality > kMaxQuality;
   final qualityDebouncer = Debouncer<double>(
     const Duration(seconds: 1),
@@ -41,11 +42,11 @@ Widget customImageQualityWidget({
               child: SafeSlider(
                 value: quality,
                 min: kMinQuality,
-                max: moreQuality ? kMaxMoreQuality : kMaxQuality,
+                max: moreQuality ? kMaxMoreQuality : normalMax,
                 semanticLabel: translate('Bitrate'),
                 divisions: moreQuality
                     ? ((kMaxMoreQuality - kMinQuality) / 10).round()
-                    : ((kMaxQuality - kMinQuality) / 5).round(),
+                    : ((normalMax - kMinQuality) / 5).round(),
                 onChanged: setQuality == null
                     ? null
                     : (value) {

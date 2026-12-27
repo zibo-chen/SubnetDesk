@@ -64,7 +64,7 @@ jobs:
           gh release create "$GITHUB_REF_NAME" "$prefix-aarch64.dmg" "$prefix-x86_64.msi" \
             --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --latest=false \
             --title "SubnetDesk $version" \
-            --notes "Desktop preview for Apple Silicon and Windows x64. Incoming access runs through a system service. New defaults are TCP 22118 and UDP 22119. EasyTier integration has been removed. Windows users moving from a portable host should set an access password and check the new device fingerprint."
+            --notes "Desktop preview for Apple Silicon and Windows x64. LAN sessions now default to 200% bitrate at 60 FPS. Saved settings take precedence. Use Display Settings → Resolution and scaling to change the resolution and Windows scale together on supported monitors. Upgrade both ends for this feature. SubnetDesk attempts to restore the original settings after the last remote desktop session ends."
 
   verify-release:
     if: ${{ !contains(github.ref_name, '-desktop.') }}

@@ -530,6 +530,7 @@ impl<T: InvokeUiSession> Session<T> {
         height: i32,
         scale_percent: u32,
         display_name: String,
+        physical_display: bool,
     ) {
         let mut misc = Misc::new();
         misc.set_virtual_display_mode_request(VirtualDisplayModeRequest {
@@ -537,6 +538,7 @@ impl<T: InvokeUiSession> Session<T> {
             request_id,
             scale_percent,
             display_name,
+            physical_display,
             resolution: Some(Resolution {
                 width,
                 height,
@@ -2164,7 +2166,7 @@ async fn start_one_port_forward<T: InvokeUiSession>(
 
 #[cfg(all(test, feature = "flutter"))]
 #[test]
-fn virtual_display_request_carries_the_selected_output() {
+fn virtual_display_request_carries_the_selected_output_and_kind() {
     use hbb_common::protobuf::Message as _;
 
     let session = Session::<crate::flutter::FlutterHandler>::default();
@@ -2172,7 +2174,11 @@ fn virtual_display_request_carries_the_selected_output() {
     *session.sender.write().unwrap() = Some(sender);
     let session_id = "11111111-1111-1111-1111-111111111111";
     let request_id = "22222222-2222-2222-2222-222222222222";
-    for display in [r"\\.\DISPLAY2", ""] {
+    for (display, physical) in [
+        (r"\\.\DISPLAY2", false),
+        ("", false),
+        (r"\\.\DISPLAY1", true),
+    ] {
         session.open_virtual_display(
             session_id.to_owned(),
             request_id.to_owned(),
@@ -2180,6 +2186,7 @@ fn virtual_display_request_carries_the_selected_output() {
             2160,
             200,
             display.to_owned(),
+            physical,
         );
         let Data::Message(message) = receiver.try_recv().unwrap() else {
             panic!("Expected a virtual display mode request");
@@ -2188,6 +2195,7 @@ fn virtual_display_request_carries_the_selected_output() {
         let message = Message::parse_from_bytes(&bytes).unwrap();
         let request = message.misc().virtual_display_mode_request();
         assert_eq!(request.display_name, display);
+        assert_eq!(request.physical_display, physical);
         assert_eq!(request.session_id, session_id);
         assert_eq!(request.request_id, request_id);
         assert_eq!(request.scale_percent, 200);

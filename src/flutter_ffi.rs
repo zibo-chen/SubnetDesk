@@ -38,6 +38,7 @@ lazy_static::lazy_static! {
 }
 
 fn initialize(app_dir: &str, custom_client_config: &str) {
+    crate::common::init_display_defaults();
     // `APP_DIR` is set in `main_get_data_dir_ios()` on iOS.
     #[cfg(not(target_os = "ios"))]
     {
@@ -1009,6 +1010,7 @@ pub fn session_open_virtual_display(
     height: i32,
     scale_percent: u32,
     display_name: String,
+    physical_display: bool,
 ) {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
         session.open_virtual_display(
@@ -1018,6 +1020,7 @@ pub fn session_open_virtual_display(
             height,
             scale_percent,
             display_name,
+            physical_display,
         );
     }
 }

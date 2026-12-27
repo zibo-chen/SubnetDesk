@@ -2562,36 +2562,41 @@ List<Resolution> virtualDisplayModes(Resolution? unmatchedLocalMode) {
 }
 
 @visibleForTesting
-class VirtualDisplaySettings extends StatefulWidget {
-  const VirtualDisplaySettings({
+class WindowsDisplaySettings extends StatefulWidget {
+  const WindowsDisplaySettings({
     super.key,
     required this.localMode,
     required this.localScale,
     this.currentMode,
     this.supportedModes = const [],
-  });
+    this.physicalDisplay = false,
+  }) : assert(!physicalDisplay || currentMode != null);
 
   final Resolution? localMode;
   final int localScale;
   final Resolution? currentMode;
   final List<Resolution> supportedModes;
+  final bool physicalDisplay;
 
   @override
-  State<VirtualDisplaySettings> createState() => _VirtualDisplaySettingsState();
+  State<WindowsDisplaySettings> createState() => _WindowsDisplaySettingsState();
 }
 
-class _VirtualDisplaySettingsState extends State<VirtualDisplaySettings> {
+class _WindowsDisplaySettingsState extends State<WindowsDisplaySettings> {
   late final _supportedModes =
-      widget.supportedModes.where(_isVirtualDisplayMode).toList();
+      widget.supportedModes.where(_validMode).toList();
+  bool _validMode(Resolution mode) => widget.physicalDisplay
+      ? mode.width > 0 && mode.height > 0
+      : _isVirtualDisplayMode(mode);
   late final _modes = {
     for (final mode in [
-      if (_supportedModes.isEmpty) ...[
+      if (_supportedModes.isEmpty && !widget.physicalDisplay) ...[
         Resolution(1920, 1080),
         Resolution(2560, 1440),
         ...virtualDisplayModes(widget.localMode),
       ] else
         ..._supportedModes,
-      if (widget.currentMode case final mode? when _isVirtualDisplayMode(mode))
+      if (widget.currentMode case final mode? when _validMode(mode))
         mode,
     ])
       (mode.width, mode.height): mode,
@@ -2612,7 +2617,9 @@ class _VirtualDisplaySettingsState extends State<VirtualDisplaySettings> {
     String label(String zh, String en) => subnetText(context, zh, en);
     final localScale = widget.localScale;
     return AlertDialog(
-      title: Text(label('虚拟屏设置', 'Virtual display settings')),
+      title: Text(widget.physicalDisplay
+          ? label('分辨率与缩放', 'Resolution and scaling')
+          : label('虚拟屏设置', 'Virtual display settings')),
       content: SizedBox(
         width: 380,
         child: SingleChildScrollView(
@@ -2660,24 +2667,32 @@ class _VirtualDisplaySettingsState extends State<VirtualDisplaySettings> {
                 },
               ),
               const SizedBox(height: 12),
-              Text(label('画质', 'Image Quality')),
-              DropdownButton<bool>(
-                value: _preferImageQuality,
-                isExpanded: true,
-                items: [
-                  DropdownMenuItem(
-                    value: true,
-                    child: Text(label('画质优先', 'Good image quality')),
-                  ),
-                  DropdownMenuItem(
-                    value: false,
-                    child: Text(label('保留当前画质', 'Keep current quality')),
-                  ),
-                ],
-                onChanged: (value) {
-                  if (value != null) setState(() => _preferImageQuality = value);
-                },
-              ),
+              if (widget.physicalDisplay)
+                Text(
+                  label('缩放会改变远端的文字和窗口大小。最后一个远程连接断开后将尝试恢复原设置。',
+                      'Scaling changes text and window sizes on the remote monitor. SubnetDesk will try to restore its settings when the last session ends.'),
+                  style: Theme.of(context).textTheme.bodySmall,
+                )
+              else ...[
+                Text(label('画质', 'Image Quality')),
+                DropdownButton<bool>(
+                  value: _preferImageQuality,
+                  isExpanded: true,
+                  items: [
+                    DropdownMenuItem(
+                      value: true,
+                      child: Text(label('画质优先', 'Good image quality')),
+                    ),
+                    DropdownMenuItem(
+                      value: false,
+                      child: Text(label('保留当前画质', 'Keep current quality')),
+                    ),
+                  ],
+                  onChanged: (value) {
+                    if (value != null) setState(() => _preferImageQuality = value);
+                  },
+                ),
+              ],
             ],
           ),
         ),
@@ -2691,7 +2706,7 @@ class _VirtualDisplaySettingsState extends State<VirtualDisplaySettings> {
           onPressed: () => Navigator.of(context).pop((
             resolution: _mode,
             scalePercent: _scale == -1 ? localScale : _scale,
-            preferImageQuality: _preferImageQuality,
+            preferImageQuality: !widget.physicalDisplay && _preferImageQuality,
           )),
           child: Text(_editing
               ? label('应用', 'Apply')
@@ -2729,8 +2744,12 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
     final isVirtualDisplay = ffiModel.isVirtualDisplayResolution;
     final canOpenVirtualDisplay =
         context.watch<FfiModel>().canOpenVirtualDisplay;
+    final physical = ffiModel.canConfigurePhysicalDisplay;
     final visible = ffiModel.keyboard &&
-        (isVirtualDisplay || resolutions.length > 1 || canOpenVirtualDisplay) &&
+        (isVirtualDisplay ||
+            resolutions.length > 1 ||
+            canOpenVirtualDisplay ||
+            physical) &&
         pi.currentDisplay != kAllDisplayValue;
     if (!visible) return Offstage();
     final showOriginalBtn =
@@ -2749,11 +2768,22 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
       ffi: widget.ffi,
       onOpen: () => unawaited(_refreshLocalResolution()),
       menuChildren: <Widget>[
+            if (physical)
+              MenuButton(
+                ffi: ffi,
+                onPressed: _canChangeDisplay()
+                    ? () => _showDisplaySettings(context,
+                        selected: pi.tryGetDisplayIfNotAllDisplay(),
+                        physicalDisplay: true)
+                    : null,
+                child: Text(subnetText(
+                    context, '调整当前屏幕', 'Configure this monitor')),
+              ),
             _OriginalResolutionMenuButton(context, showOriginalBtn),
             if (matchingVirtualDisplay != null)
               MenuButton(
                 ffi: ffi,
-                onPressed: _canChangeVirtualDisplay()
+                onPressed: _canChangeDisplay()
                     ? () => _openMatchingVirtualDisplay(
                           displayName: selectedName,
                         )
@@ -2777,11 +2807,13 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
             _menuDivider(showOriginalBtn, showFitLocalBtn, isVirtualDisplay),
           ] +
           _supportedResolutionMenuButtons(),
-      child: Text(translate("Resolution")),
+      child: Text(physical || pi.supportsVirtualDisplayScale
+          ? subnetText(context, '分辨率与缩放', 'Resolution and scaling')
+          : translate('Resolution')),
     );
   }
 
-  bool _canChangeVirtualDisplay() =>
+  bool _canChangeDisplay() =>
       !ffiModel.openingVirtualDisplay &&
       PrivacyModeState.find(widget.id).isEmpty;
 
@@ -2798,14 +2830,14 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
     final supportsScale = pi.supportsVirtualDisplayScale;
     final canMatchScale =
         supportsScale && (_localMonitor?.scalePercent ?? 0) > 0;
-    final enabled = _canChangeVirtualDisplay();
+    final enabled = _canChangeDisplay();
     final selected = pi.tryGetDisplayIfNotAllDisplay();
     return [
       if (selected != null && pi.isAmyuniVirtualDisplay(selected.name))
         MenuButton(
           ffi: ffi,
           onPressed: enabled
-              ? () => _showVirtualDisplaySettings(context, selected: selected)
+              ? () => _showDisplaySettings(context, selected: selected)
               : null,
           child: Text(subnetText(
               context, '调整当前虚拟屏', 'Configure this virtual display')),
@@ -2813,7 +2845,7 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
       if (supportsScale)
         MenuButton(
           ffi: ffi,
-          onPressed: enabled ? () => _showVirtualDisplaySettings(context) : null,
+          onPressed: enabled ? () => _showDisplaySettings(context) : null,
           child: Text(subnetText(context, '虚拟屏设置', 'Virtual display settings')),
         ),
       for (final mode in modes)
@@ -2829,7 +2861,7 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
         else
           MenuButton(
             ffi: ffi,
-            onPressed: enabled ? () => ffiModel.openVirtualDisplay(mode) : null,
+            onPressed: enabled ? () => ffiModel.applyDisplaySettings(mode) : null,
             child: Text(
               '${translate('Virtual display')} · ${mode.width} × ${mode.height}',
             ),
@@ -2849,16 +2881,18 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
       displayName,
     );
     if (settings == null) return;
-    await model.openVirtualDisplay(
+    await model.applyDisplaySettings(
       settings.mode,
       scalePercent: settings.scalePercent,
       displayName: displayName,
     );
   }
 
-  Future<void> _showVirtualDisplaySettings(BuildContext context,
-      {Display? selected}) async {
+  Future<void> _showDisplaySettings(BuildContext context,
+      {Display? selected, bool physicalDisplay = false}) async {
+    if (physicalDisplay && selected == null) return;
     final session = ffi;
+    final privacyMode = PrivacyModeState.find(widget.id);
     final displayName = selected?.name ?? '';
     final currentMode = selected == null
         ? null
@@ -2872,16 +2906,21 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
     final result = await showDialog<
         ({Resolution resolution, int scalePercent, bool preferImageQuality})>(
       context: context,
-      builder: (_) => VirtualDisplaySettings(
+      builder: (_) => WindowsDisplaySettings(
         localMode: monitor?.virtualMode,
         localScale: monitor?.scalePercent ?? 0,
         currentMode: currentMode,
+        physicalDisplay: physicalDisplay,
         supportedModes: supportedModes,
       ),
     );
-    if (result != null && !session.closed) {
-      await session.ffiModel.openVirtualDisplay(
+    if (result != null &&
+        !session.closed &&
+        privacyMode.isEmpty &&
+        identical(session.ffiModel.pi, peer)) {
+      await session.ffiModel.applyDisplaySettings(
         result.resolution,
+        physicalDisplay: physicalDisplay,
         scalePercent: result.scalePercent,
         preferImageQuality: result.preferImageQuality,
         displayName: displayName,

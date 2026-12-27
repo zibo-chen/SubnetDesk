@@ -27,7 +27,79 @@ fn reported_scale(minimum: i32, current: i32, maximum: i32) -> Option<u32> {
 }
 
 #[cfg(windows)]
+fn same_output(a: &DISPLAYCONFIG_PATH_INFO, b: &DISPLAYCONFIG_PATH_INFO) -> bool {
+    a.sourceInfo.adapterId == b.sourceInfo.adapterId
+        && a.sourceInfo.id == b.sourceInfo.id
+        && a.targetInfo.adapterId == b.targetInfo.adapterId
+        && a.targetInfo.id == b.targetInfo.id
+}
+
+#[cfg(windows)]
+pub(crate) struct ScaleChange {
+    path: DISPLAYCONFIG_PATH_INFO,
+    original: u32,
+}
+
+#[cfg(windows)]
+static CHANGES: std::sync::Mutex<std::collections::BTreeMap<String, ScaleChange>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(windows)]
 pub fn apply(device_name: &str, requested: u32) -> hbb_common::ResultType<u32> {
+    configure_scale(device_name, Some(requested), &find_path(device_name)?)
+}
+
+#[cfg(windows)]
+pub fn snapshot(name: &str) -> hbb_common::ResultType<ScaleChange> {
+    let path = find_path(name)?;
+    // Capture the original percentage before a resolution change can alter
+    // Windows' recommended DPI and relative offsets.
+    let original = configure_scale(name, None, &path)?;
+    Ok(ScaleChange { path, original })
+}
+
+#[cfg(windows)]
+pub fn apply_temporary(
+    name: &str,
+    requested: u32,
+    before: ScaleChange,
+) -> hbb_common::ResultType<u32> {
+    let path = before.path;
+    // Keep the first scale for this output even after repeated changes or a
+    // timeout while waiting for Windows to confirm the new scale.
+    {
+        let mut changes = CHANGES.lock().unwrap();
+        if !changes
+            .get(name)
+            .is_some_and(|old| same_output(&old.path, &path))
+        {
+            changes.insert(name.to_owned(), before);
+        }
+    }
+    configure_scale(name, Some(requested), &path)
+}
+
+#[cfg(windows)]
+pub fn restore_scales() {
+    let changes = std::mem::take(&mut *CHANGES.lock().unwrap());
+    for (name, change) in changes {
+        match configure_scale(&name, Some(change.original), &change.path) {
+            Ok(actual) if actual == change.original => {}
+            Ok(actual) => hbb_common::log::warn!(
+                "Windows restored {name} to {actual}% instead of {}%",
+                change.original
+            ),
+            Err(err) => hbb_common::log::warn!("Failed to restore scaling on {name}: {err}"),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn configure_scale(
+    device_name: &str,
+    requested: Option<u32>,
+    path: &DISPLAYCONFIG_PATH_INFO,
+) -> hbb_common::ResultType<u32> {
     use hbb_common::anyhow::bail;
     use windows::Win32::Devices::Display::{
         DisplayConfigGetDeviceInfo, DisplayConfigSetDeviceInfo, DISPLAYCONFIG_DEVICE_INFO_HEADER,
@@ -50,17 +122,12 @@ pub fn apply(device_name: &str, requested: u32) -> hbb_common::ResultType<u32> {
         relative: i32,
     }
 
-    let path = find_path(device_name)?;
     let source = path.sourceInfo;
     let verify_path = || -> hbb_common::ResultType<()> {
         // The active path list can be temporarily unavailable while Windows applies a mode.
         let current = find_path(device_name)?;
-        if current.sourceInfo.adapterId != source.adapterId
-            || current.sourceInfo.id != source.id
-            || current.targetInfo.adapterId != path.targetInfo.adapterId
-            || current.targetInfo.id != path.targetInfo.id
-        {
-            bail!("The Windows virtual display changed while applying scaling.");
+        if !same_output(&current, path) {
+            bail!("The Windows display changed while applying scaling.");
         }
         Ok(())
     };
@@ -83,15 +150,21 @@ pub fn apply(device_name: &str, requested: u32) -> hbb_common::ResultType<u32> {
         let status = unsafe { DisplayConfigGetDeviceInfo(&mut scale.header) };
         if status != 0 {
             if attempt == 0 {
-                bail!("Windows did not report virtual display scaling (error {status}).");
+                bail!("Windows did not report display scaling (error {status}).");
             }
         } else if (scale.minimum..=scale.maximum).contains(&scale.current) {
+            let actual = reported_scale(scale.minimum, scale.current, scale.maximum);
+            let Some(requested) = requested else {
+                verify_path()?;
+                return actual.ok_or_else(|| {
+                    hbb_common::anyhow::anyhow!("Unsupported Windows scale range.")
+                });
+            };
             let Some((relative, percentage)) =
                 supported_scale(requested, scale.minimum, scale.maximum)
             else {
                 bail!("Windows reported an unsupported display scale range.");
             };
-            let actual = reported_scale(scale.minimum, scale.current, scale.maximum);
             if actual == Some(percentage) {
                 verify_path()?;
                 return Ok(percentage);
@@ -107,18 +180,18 @@ pub fn apply(device_name: &str, requested: u32) -> hbb_common::ResultType<u32> {
                 verify_path()?;
                 let status = unsafe { DisplayConfigSetDeviceInfo(&target.header) };
                 if status != 0 {
-                    bail!("Windows rejected virtual display scaling (error {status}).");
+                    bail!("Windows rejected display scaling (error {status}).");
                 }
                 last_request = Some(request);
             }
         } else if attempt == 0 {
-            bail!("The virtual display is using a custom Windows scale.");
+            bail!("The display is using a custom Windows scale.");
         }
         if attempt < MAX_SCALE_RECHECKS {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
     }
-    bail!("Windows did not confirm the new virtual display scale.")
+    bail!("Windows did not confirm the new display scale.")
 }
 
 #[cfg(windows)]
@@ -133,7 +206,7 @@ fn find_path(device_name: &str) -> hbb_common::ResultType<DISPLAYCONFIG_PATH_INF
             return Ok(path);
         }
         if Instant::now() >= deadline {
-            bail!("The virtual display has no active Windows source.");
+            bail!("The display has no active Windows source.");
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -168,7 +241,7 @@ fn query_path(device_name: &str) -> hbb_common::ResultType<Option<DISPLAYCONFIG_
                 .eq_ignore_ascii_case(device_name.trim_end_matches('\0'))
         {
             if found.is_some() {
-                bail!("Scaling a mirrored virtual display is unavailable.");
+                bail!("Scaling a mirrored display is unavailable.");
             }
             found = Some(path);
         }

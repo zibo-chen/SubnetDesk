@@ -1345,16 +1345,20 @@ mod frame_rate_tests {
         }
 
         hbb_common::app_paths::initialize("SubnetDesk", "com.zibochen").unwrap();
+        crate::common::init_display_defaults();
         let key = keys::OPTION_CUSTOM_FPS;
         crate::ui_interface::set_user_default_option(key.to_owned(), "120.0".into());
         let id = "legacy-fps-test";
         let mut config = PeerConfig::default();
+        assert_eq!(config.custom_image_quality, [200]);
         config.options.remove(key);
         config.store(id);
 
         let mut handler = LoginConfigHandler::default();
         handler.initialize(id.to_owned(), ConnType::DEFAULT_CONN, None);
-        assert_eq!(handler.get_option_message(true).unwrap().custom_fps, 120);
+        let options = handler.get_option_message(true).unwrap();
+        assert_eq!(options.custom_image_quality, 200 << 8);
+        assert_eq!(options.custom_fps, 120);
         assert_eq!(handler.get_option(key), "120");
         assert_eq!(*handler.custom_fps.lock().unwrap(), Some(120));
 
@@ -1364,10 +1368,13 @@ mod frame_rate_tests {
         assert_eq!(handler.get_option(key), "60");
         assert_eq!(handler.get_option_message(true).unwrap().custom_fps, 60);
 
+        config.custom_image_quality = vec![100];
         config.options.insert(key.to_owned(), "90.0".into());
         config.store(id);
         handler.initialize(id.to_owned(), ConnType::DEFAULT_CONN, None);
-        assert_eq!(handler.get_option_message(true).unwrap().custom_fps, 90);
+        let options = handler.get_option_message(true).unwrap();
+        assert_eq!(options.custom_image_quality, 100 << 8);
+        assert_eq!(options.custom_fps, 90);
         assert_eq!(handler.get_option(key), "90");
         assert_eq!(*handler.custom_fps.lock().unwrap(), Some(90));
     }
@@ -1857,7 +1864,7 @@ impl LoginConfigHandler {
         } else if q == "custom" {
             let config = self.load_config();
             let quality = if config.custom_image_quality.is_empty() {
-                100
+                crate::common::LAN_DEFAULT_QUALITY
             } else {
                 config.custom_image_quality[0]
             };

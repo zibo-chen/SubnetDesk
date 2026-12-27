@@ -436,6 +436,65 @@ pub(super) fn check_display_changed(
     }
 }
 
+// Multiple controllers can target the same output. Serialize mode and DPI
+// changes so the last disconnect restores the same original settings.
+#[cfg(windows)]
+static PHYSICAL_DISPLAY_CHANGES: Mutex<()> = Mutex::new(());
+
+#[cfg(windows)]
+pub(super) fn configure_physical_display(
+    name: &str,
+    width: i32,
+    height: i32,
+    scale: u32,
+) -> ResultType<ResultType<u32>> {
+    use crate::{platform, virtual_display_dpi};
+    use hbb_common::anyhow::bail;
+
+    if !virtual_display_manager::supports_physical_display_scale()
+        || name.is_empty()
+        || width <= 0
+        || height <= 0
+        || (scale != 0 && !(50..=500).contains(&scale))
+    {
+        bail!("Invalid Windows display settings.");
+    }
+    let _change = PHYSICAL_DISPLAY_CHANGES.lock().unwrap();
+    // Never pass an arbitrary peer-supplied name to the Windows display APIs.
+    let displays = try_get_displays()?;
+    let mut matching = displays.iter().filter(|d| d.is_online() && d.name() == name);
+    if matching.next().is_none()
+        || matching.next().is_some()
+        || virtual_display_manager::amyuni_idd::is_my_display(name)
+        || virtual_display_manager::rustdesk_idd::is_virtual_display(name)
+    {
+        bail!("The selected monitor is no longer available.");
+    }
+    let original = platform::current_resolution(name)?;
+    let resized = (width, height) != (original.width, original.height);
+    if resized
+        && !platform::resolutions(name)
+            .iter()
+            .any(|mode| (mode.width, mode.height) == (width, height))
+    {
+        bail!("This resolution is unavailable on the selected monitor.");
+    }
+    // Bind the scale request to this exact source and target before the mode change.
+    let snapshot = if scale == 0 {
+        None
+    } else {
+        Some(virtual_display_dpi::snapshot(name)?)
+    };
+    if resized {
+        platform::change_resolution(name, width as usize, height as usize)?;
+        set_last_changed_resolution(name, (original.width, original.height), (width, height));
+    }
+    Ok(match snapshot {
+        Some(before) => virtual_display_dpi::apply_temporary(name, scale, before),
+        None => Ok(0),
+    })
+}
+
 #[inline]
 pub fn set_last_changed_resolution(display_name: &str, original: (i32, i32), changed: (i32, i32)) {
     let mut lock = CHANGED_RESOLUTIONS.write().unwrap();
@@ -453,6 +512,8 @@ pub fn set_last_changed_resolution(display_name: &str, original: (i32, i32), cha
 #[inline]
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn restore_resolutions() {
+    #[cfg(windows)]
+    let _change = PHYSICAL_DISPLAY_CHANGES.lock().unwrap();
     for (name, res) in CHANGED_RESOLUTIONS.read().unwrap().iter() {
         let (w, h) = res.original;
         log::info!("Restore resolution of display '{}' to ({}, {})", name, w, h);
@@ -468,6 +529,8 @@ pub fn restore_resolutions() {
     }
     // Can be cleared because restore resolutions is called when there is no client connected.
     CHANGED_RESOLUTIONS.write().unwrap().clear();
+    #[cfg(windows)]
+    crate::virtual_display_dpi::restore_scales();
 }
 
 #[inline]

@@ -3002,7 +3002,7 @@ impl Connection {
                     }
                     #[cfg(windows)]
                     Some(misc::Union::VirtualDisplayModeRequest(request)) => {
-                        self.open_virtual_display_with_mode(request).await;
+                        self.apply_display_settings(request).await;
                     }
                     Some(misc::Union::TogglePrivacyMode(t)) => {
                         if !self.view_camera {
@@ -3852,7 +3852,7 @@ impl Connection {
     }
 
     #[cfg(windows)]
-    async fn open_virtual_display_with_mode(&mut self, request: VirtualDisplayModeRequest) {
+    async fn apply_display_settings(&mut self, request: VirtualDisplayModeRequest) {
         if self.authed_conn_type() != Some(AuthConnType::Remote)
             || request.session_id.len() != 36
             || request.request_id.len() != 36
@@ -3864,45 +3864,53 @@ impl Connection {
             request_id: request.request_id,
             ..Default::default()
         };
-        if !self.keyboard
-            || !virtual_display_manager::is_amyuni_idd()
-            || !virtual_display_manager::is_virtual_display_supported()
+        let physical = request.physical_display;
+        if !self.keyboard {
+            result.error = "Display changes require keyboard and mouse permission.".into();
+        } else if !physical
+            && (!virtual_display_manager::is_amyuni_idd()
+                || !virtual_display_manager::is_virtual_display_supported())
         {
             result.error = "Virtual display is unavailable on this host.".into();
         } else if privacy_mode::is_in_privacy_mode() {
-            result.error = "Turn off privacy mode before opening a virtual display.".into();
+            result.error = "Turn off privacy mode before changing display settings.".into();
         } else {
             let (width, height) = (request.resolution.width, request.resolution.height);
             let scale_percent = request.scale_percent;
             let display_name = request.display_name;
             let display = hbb_common::tokio::task::spawn_blocking(move || -> ResultType<_> {
-                let (name, scale, displays) = virtual_display_manager::amyuni_idd::open_with_settings(
-                    width,
-                    height,
-                    scale_percent,
-                    &display_name,
-                    |name| {
-                        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-                        loop {
-                            if let Ok(displays) = display_service::try_get_displays() {
-                                if displays.iter().any(|d| {
-                                    d.name().trim_end_matches('\0') == name
-                                        && d.is_online()
-                                        && d.width() == width as usize
-                                        && d.height() == height as usize
-                                }) {
-                                    return Ok(displays);
-                                }
+                let confirm_display = |name: &str| -> ResultType<_> {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                    loop {
+                        if let Ok(displays) = display_service::try_get_displays() {
+                            if displays.iter().any(|d| {
+                                d.name().trim_end_matches('\0') == name
+                                    && d.is_online()
+                                    && d.width() == width as usize
+                                    && d.height() == height as usize
+                            }) {
+                                return Ok(displays);
                             }
-                            if std::time::Instant::now() >= deadline {
-                                bail!(
-                                    "The virtual display at {width} × {height} did not become available for capture."
-                                );
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(100));
                         }
-                    },
-                )?;
+                        if std::time::Instant::now() >= deadline {
+                            bail!(
+                                "The display at {width} × {height} did not become available for capture."
+                            );
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                };
+                let (name, scale, displays) = if physical {
+                    let scale = display_service::configure_physical_display(
+                        &display_name, width, height, scale_percent,
+                    )?;
+                    let displays = confirm_display(&display_name)?;
+                    (display_name, scale, displays)
+                } else {
+                    virtual_display_manager::amyuni_idd::open_with_settings(
+                        width, height, scale_percent, &display_name, confirm_display,
+                    )?
+                };
                 Ok((name, display_service::update_sync_displays(&displays), scale))
             })
             .await;
@@ -3915,10 +3923,13 @@ impl Connection {
                     }
                     self.send(display_service::displays_to_msg(displays)).await;
                 }
-                Ok(Err(err)) => result.error = err.to_string(),
+                Ok(Err(err)) => {
+                    log::warn!("Failed to apply display settings: {err}");
+                    result.error = err.to_string();
+                }
                 Err(err) => {
-                    log::error!("Virtual display worker failed: {err}");
-                    result.error = "Could not open the virtual display.".into();
+                    log::error!("Display settings worker failed: {err}");
+                    result.error = "Could not apply display settings.".into();
                 }
             }
         }
